@@ -26,6 +26,7 @@
 #include <float.h>
 #include <math.h>
 #include <stddef.h>
+#include <string.h>
 
 typedef struct {
 	float v_cell;
@@ -51,10 +52,12 @@ static const ocv_point_t m_lifepo4_ocv_table[] = {
 };
 
 static float clamp_unit(float x) {
-	if (!isfinite(x)) {
+	if (!isfinite(x) || x <= 0.0f) {
 		return 0.0f;
 	}
-	utils_truncate_number(&x, 0.0f, 1.0f);
+	if (x >= 1.0f) {
+		return 1.0f;
+	}
 	return x;
 }
 
@@ -81,6 +84,20 @@ static float interp_ocv_table(const ocv_point_t *pts, size_t count, float v_cell
 	}
 
 	return pts[count - 1].soc;
+}
+
+batt_soc_policy_t batt_soc_chemistry_policy(BATTERY_TYPE type) {
+	switch (type) {
+	case BATTERY_TYPE_LIION_3_0__4_2:
+		return BATT_SOC_POLICY_FULL_HYBRID;
+
+	case BATTERY_TYPE_LIIRON_2_6__3_6:
+		return BATT_SOC_POLICY_KNEE_ONLY;
+
+	case BATTERY_TYPE_LEAD_ACID:
+	default:
+		return BATT_SOC_POLICY_VOLTAGE_ONLY;
+	}
 }
 
 float batt_soc_ocv_to_soc(BATTERY_TYPE type, float v_cell) {
@@ -120,7 +137,7 @@ float batt_soc_ocv_to_soc(BATTERY_TYPE type, float v_cell) {
 	}
 }
 
-static float batt_soc_usable_ah(BATTERY_TYPE type, float si_battery_ah) {
+float batt_soc_usable_ah(BATTERY_TYPE type, float si_battery_ah) {
 	if (!isfinite(si_battery_ah) || si_battery_ah <= 0.0f) {
 		return 0.0f;
 	}
@@ -161,6 +178,38 @@ static bool batt_soc_wh_voltage_window(BATTERY_TYPE type, float *v_min_cell, flo
 	}
 }
 
+static float batt_soc_wh_level_from_ocv(float v_min_cell, float v_max_cell,
+		float v_cell_clamped, float soc, int cells, float ah_left, float *wh_left) {
+	const float v_avg_cell = (v_min_cell + v_max_cell) * 0.5f;
+	const float v_left_cell = (v_min_cell + v_cell_clamped) * 0.5f;
+	if (wh_left) {
+		const float wh = ah_left * v_left_cell * (float)cells;
+		*wh_left = (wh > 0.0f) ? (isfinite(wh) ? wh : FLT_MAX) : 0.0f;
+	}
+	return soc * (v_left_cell / v_avg_cell);
+}
+
+static float batt_soc_soc_to_ocv(BATTERY_TYPE type, float soc) {
+	float v_min_cell = 0.0f;
+	float v_max_cell = 0.0f;
+	if (!batt_soc_wh_voltage_window(type, &v_min_cell, &v_max_cell)) {
+		return 0.0f;
+	}
+
+	soc = clamp_unit(soc);
+	float low = v_min_cell;
+	float high = v_max_cell;
+	for (int i = 0; i < 24; i++) {
+		const float mid = (low + high) * 0.5f;
+		if (batt_soc_ocv_to_soc(type, mid) < soc) {
+			low = mid;
+		} else {
+			high = mid;
+		}
+	}
+	return (low + high) * 0.5f;
+}
+
 float batt_soc_voltage_level(BATTERY_TYPE type, int cells, float si_battery_ah,
 		float v_in, float *wh_left) {
 	if (cells <= 0 || !isfinite(v_in)) {
@@ -183,16 +232,166 @@ float batt_soc_voltage_level(BATTERY_TYPE type, int cells, float si_battery_ah,
 	const float soc = batt_soc_ocv_to_soc(type, v_cell);
 	float v_cell_wh = v_cell;
 	utils_truncate_number(&v_cell_wh, v_min_cell, v_max_cell);
+	const float ah_usable = batt_soc_usable_ah(type, si_battery_ah);
+	return batt_soc_wh_level_from_ocv(v_min_cell, v_max_cell, v_cell_wh,
+			soc, cells, soc * ah_usable, wh_left);
+}
 
-	const float v_avg_cell = (v_min_cell + v_max_cell) * 0.5f;
-	const float v_left_cell = (v_min_cell + v_cell_wh) * 0.5f;
-	const float level = soc * (v_left_cell / v_avg_cell);
+void batt_soc_init(batt_soc_state_t *st) {
+	if (st) {
+		memset(st, 0, sizeof(*st));
+	}
+}
 
-	if (wh_left) {
-		const float ah_usable = batt_soc_usable_ah(type, si_battery_ah);
-		const float wh = soc * ah_usable * (v_left_cell * (float)cells);
-		*wh_left = (wh > 0.0f) ? (isfinite(wh) ? wh : FLT_MAX) : 0.0f;
+void batt_soc_reset(batt_soc_state_t *st) {
+	batt_soc_init(st);
+}
+
+void batt_soc_set_soc(batt_soc_state_t *st, float soc) {
+	if (!st || !isfinite(soc) || st->ah_usable <= 0.0f) {
+		return;
 	}
 
-	return level;
+	st->soc = clamp_unit(soc);
+	st->ah_left = st->soc * st->ah_usable;
+	st->ah_comp = 0.0f;
+	st->boot_anchored = true;
+	st->initialized = true;
+	st->boot_settle_s = BATT_SOC_BOOT_SETTLE_S;
+}
+
+static void apply_ah_delta(batt_soc_state_t *st, float delta_ah_net) {
+	if (isfinite(delta_ah_net)) {
+		const float adj = delta_ah_net + st->ah_comp;
+		const float next = st->ah_left - adj;
+		st->ah_comp = adj - (st->ah_left - next);
+		st->ah_left = next;
+	}
+	if (!isfinite(st->ah_left) || st->ah_left <= 0.0f) {
+		st->ah_left = 0.0f;
+		if (st->ah_comp >= 0.0f || !isfinite(st->ah_comp)) {
+			st->ah_comp = 0.0f;
+		}
+	} else if (st->ah_left >= st->ah_usable) {
+		st->ah_left = st->ah_usable;
+		if (st->ah_comp <= 0.0f || !isfinite(st->ah_comp)) {
+			st->ah_comp = 0.0f;
+		}
+	}
+	st->soc = clamp_unit(st->ah_left / st->ah_usable);
+}
+
+void batt_soc_step(batt_soc_state_t *st, BATTERY_TYPE type, int cells,
+		float si_battery_ah, float v_in, float i_batt_tot, float delta_ah_net,
+		float dt, int batt_filter_const) {
+	if (!st) {
+		return;
+	}
+	(void)batt_filter_const;
+
+	const float usable = batt_soc_usable_ah(type, si_battery_ah);
+	if (cells <= 0 || usable <= 0.0f ||
+			batt_soc_chemistry_policy(type) == BATT_SOC_POLICY_VOLTAGE_ONLY) {
+		batt_soc_reset(st);
+		st->type = type;
+		st->cells = cells;
+		st->ah_config = si_battery_ah;
+		return;
+	}
+
+	const float dt_pos = (isfinite(dt) && dt > 0.0f) ? dt : 0.0f;
+
+	if (st->initialized && (type != st->type || cells != st->cells)) {
+		if (isfinite(v_in)) {
+			const float soc_ocv = batt_soc_ocv_to_soc(type, v_in / (float)cells);
+			st->ah_usable = usable;
+			st->soc = soc_ocv;
+			st->ah_left = soc_ocv * usable;
+			st->ah_comp = 0.0f;
+			st->boot_anchored = true;
+			st->boot_settle_s = BATT_SOC_BOOT_SETTLE_S;
+			st->type = type;
+			st->cells = cells;
+			st->ah_config = si_battery_ah;
+		} else {
+			batt_soc_reset(st);
+		}
+		return;
+	}
+
+	if (st->initialized && fabsf(usable - st->ah_usable) > 1e-6f) {
+		st->ah_usable = usable;
+		st->ah_left = st->soc * usable;
+		st->ah_comp = 0.0f;
+		st->ah_config = si_battery_ah;
+	}
+
+	if (!st->initialized) {
+		if (st->cells > 0 && (type != st->type || cells != st->cells)) {
+			st->boot_settle_s = 0.0f;
+			st->boot_anchored = false;
+		}
+		const bool idle_boot = isfinite(i_batt_tot) &&
+				fabsf(i_batt_tot) < BATT_SOC_BOOT_IDLE_THRESH_A;
+		if (!st->boot_anchored || idle_boot) {
+			if (!isfinite(v_in)) {
+				return;
+			}
+			const float soc_ocv = batt_soc_ocv_to_soc(type, v_in / (float)cells);
+			st->ah_usable = usable;
+			st->soc = soc_ocv;
+			st->ah_left = soc_ocv * usable;
+			st->ah_comp = 0.0f;
+			st->boot_anchored = true;
+			st->type = type;
+			st->cells = cells;
+			st->ah_config = si_battery_ah;
+		} else {
+			if (fabsf(usable - st->ah_usable) > 1e-6f) {
+				st->ah_usable = usable;
+				st->ah_left = st->soc * usable;
+				st->ah_comp = 0.0f;
+				st->ah_config = si_battery_ah;
+			}
+			apply_ah_delta(st, delta_ah_net);
+		}
+		st->boot_settle_s += dt_pos;
+		if (st->boot_settle_s >= BATT_SOC_BOOT_SETTLE_S) {
+			st->initialized = true;
+		}
+		return;
+	}
+
+	apply_ah_delta(st, delta_ah_net);
+}
+
+float batt_soc_get_level(const batt_soc_state_t *st, BATTERY_TYPE type, int cells,
+		float si_battery_ah, float v_in, float *wh_left) {
+	if (!st || !st->initialized || cells <= 0 ||
+			!isfinite(si_battery_ah) || si_battery_ah <= 0.0f ||
+			st->ah_usable <= 0.0f || st->type != type || st->cells != cells ||
+			batt_soc_chemistry_policy(type) == BATT_SOC_POLICY_VOLTAGE_ONLY) {
+		return batt_soc_voltage_level(type, cells, si_battery_ah, v_in, wh_left);
+	}
+
+	const float soc = clamp_unit(st->soc);
+	float v_min_cell = 0.0f;
+	float v_max_cell = 0.0f;
+	if (!batt_soc_wh_voltage_window(type, &v_min_cell, &v_max_cell)) {
+		if (wh_left) {
+			*wh_left = 0.0f;
+		}
+		return 0.0f;
+	}
+
+	const float v_soc_cell = batt_soc_soc_to_ocv(type, soc);
+	float ah_left = 0.0f;
+	if (wh_left) {
+		const float usable = batt_soc_usable_ah(type, si_battery_ah);
+		ah_left = (fabsf(usable - st->ah_usable) > 1e-6f) ?
+				(soc * usable) : st->ah_left;
+		utils_truncate_number(&ah_left, 0.0f, usable);
+	}
+	return batt_soc_wh_level_from_ocv(v_min_cell, v_max_cell, v_soc_cell,
+			soc, cells, ah_left, wh_left);
 }
