@@ -1,4 +1,5 @@
 CSRC += \
+	util/batt_soc.c \
 	util/buffer.c \
 	util/crc.c \
 	util/digital_filter.c \
