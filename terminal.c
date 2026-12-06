@@ -69,6 +69,18 @@ static terminal_callback_struct callbacks[CALLBACK_LEN];
 static int callback_write = 0;
 
 // Private functions
+static const char *batt_soc_mode_name(mc_batt_soc_mode_t mode) {
+	switch (mode) {
+	case MC_BATT_SOC_MODE_VOLTAGE:
+		return "voltage";
+	case MC_BATT_SOC_MODE_COULOMB:
+		return "coulomb";
+	case MC_BATT_SOC_MODE_ESR:
+	default:
+		return "esr";
+	}
+}
+
 static const char *batt_can_save_note(mc_batt_can_save_res_t res) {
 	switch (res) {
 	case MC_BATT_CAN_SAVE_OK:
@@ -84,6 +96,7 @@ static __attribute__((noinline)) void cmd_batt_soc(int argc, char **argv) {
 	if (argc == 1) {
 		mc_batt_soc_status_t st;
 		mc_interface_get_batt_soc_status(&st);
+		commands_printf("Mode       : %s", batt_soc_mode_name(st.mode));
 		commands_printf("V_in       : %.2f V%s", (double)st.v_in,
 				st.meas_valid ? "" : " (INVALID)");
 		commands_printf("V_comp     : %.2f V (%s)", (double)st.v_comp,
@@ -100,8 +113,13 @@ static __attribute__((noinline)) void cmd_batt_soc(int argc, char **argv) {
 				(st.status_flags & BATT_ESR_STATUS_DEGRADED) ? " DEGRADED" : "",
 				(st.status_flags & BATT_ESR_STATUS_LEARNING_STARVED) ? " LEARNING_STARVED" : "",
 				!st.compensated ? " UNCOMPENSATED" : " OK");
+		commands_printf("Coulomb    : %s (%.3f / %.3f Ah, %.1f %% SoC, %.1f %% Wh, %.1f Wh)",
+				st.coulomb_initialized ? "active" : "unsettled",
+				(double)st.coulomb_ah_left, (double)st.coulomb_ah_usable,
+				(double)(st.coulomb_soc * 100.0f),
+				(double)(st.coulomb_level * 100.0f), (double)st.coulomb_wh_left);
 		commands_printf("Level raw  : %.1f %%", (double)(st.raw_level * 100.0f));
-		commands_printf("Level comp : %.1f %% (%.1f Wh left)",
+		commands_printf("Level      : %.1f %% (%.1f Wh left)",
 				(double)(st.level * 100.0f), (double)st.wh_left);
 		commands_printf("CAN peers  : %d / %d active",
 				st.can_active_peers, st.can_configured_peers);
@@ -119,6 +137,39 @@ static __attribute__((noinline)) void cmd_batt_soc(int argc, char **argv) {
 			commands_printf("  Warning: CAN allowlist not saved to EEPROM (run 'batt_soc can save')");
 		}
 		commands_printf("");
+	} else if (argc == 3 && strcmp(argv[1], "mode") == 0) {
+		if (strcmp(argv[2], "voltage") == 0) {
+			mc_interface_batt_soc_set_mode(MC_BATT_SOC_MODE_VOLTAGE);
+			commands_printf("Battery SoC mode set to voltage\n");
+		} else if (strcmp(argv[2], "esr") == 0) {
+			mc_interface_batt_soc_set_mode(MC_BATT_SOC_MODE_ESR);
+			commands_printf("Battery SoC mode set to esr\n");
+		} else if (strcmp(argv[2], "coulomb") == 0) {
+			mc_interface_batt_soc_set_mode(MC_BATT_SOC_MODE_COULOMB);
+			commands_printf("Battery SoC mode set to coulomb\n");
+		} else {
+			commands_printf("Unknown mode. Usage: batt_soc mode <voltage|esr|coulomb>\n");
+		}
+	} else if (argc == 2 && strcmp(argv[1], "reset") == 0) {
+		mc_interface_batt_esr_reset();
+		mc_interface_batt_soc_reset();
+		commands_printf("Battery ESR and coulomb SoC state reset\n");
+	} else if (argc == 3 && strcmp(argv[1], "set") == 0) {
+		float pct = -1.0f;
+		char extra = 0;
+		if (sscanf(argv[2], "%f %c", &pct, &extra) == 1 && isfinite(pct) &&
+				pct >= 0.0f && pct <= 100.0f) {
+			if (pct == 0.0f) {
+				pct = 0.0f;
+			}
+			if (mc_interface_batt_soc_set_soc(pct * 0.01f)) {
+				commands_printf("Coulomb Ah SoC override requested: %.1f %%\n", (double)pct);
+			} else {
+				commands_printf("Cannot calibrate Coulomb SoC (check chemistry, cells > 0, Ah > 0, and CAN peers)\n");
+			}
+		} else {
+			commands_printf("Invalid SoC. Usage: batt_soc set <0..100>\n");
+		}
 	} else if (argc == 3 && strcmp(argv[1], "esr") == 0 && strcmp(argv[2], "reset") == 0) {
 		mc_interface_batt_esr_reset();
 		commands_printf("Battery ESR estimator reset\n");
@@ -169,13 +220,13 @@ static __attribute__((noinline)) void cmd_batt_soc(int argc, char **argv) {
 			commands_printf("Failed to save shared-pack CAN peer allowlist to EEPROM\n");
 		}
 	} else {
-		commands_printf("Usage: batt_soc | batt_soc esr reset|auto|set <mohm> | batt_soc can add|del <id> | batt_soc can clear|save\n");
+		commands_printf("Usage: batt_soc | batt_soc mode <voltage|esr|coulomb> | batt_soc reset | batt_soc set <0..100> | batt_soc esr reset|auto|set <mohm> | batt_soc can add|del <id> | batt_soc can clear|save\n");
 	}
 }
 
 static __attribute__((noinline)) void cmd_batt_soc_help(void) {
-	commands_printf("batt_soc [esr reset|auto|set <mohm> | can add|del <id> | can clear|save]");
-	commands_printf("  Print battery sag-compensation status or configure ESR/CAN peer overrides.");
+	commands_printf("batt_soc [mode <voltage|esr|coulomb>|reset|set <0..100>|esr reset|auto|set <mohm>|can add|del <id>|clear|save]");
+	commands_printf("  Print battery SoC/ESR status, switch SoC mode, or configure ESR/CAN overrides.");
 }
 __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 	// Echo command so user can see what they previously ran
