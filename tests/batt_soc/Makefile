@@ -1,39 +1,31 @@
-BUILD_DIR ?= build/default
-TARGET = $(BUILD_DIR)/test
+TARGET = test
 LIBS = -lm -std=gnu99
 CC = gcc
 CFLAGS = -O2 -g -Wall -Wextra -Wundef -Werror -std=gnu99 -I. -I../.. -I../../util -DNO_STM32
-SOURCES = main.c ../../util/batt_soc.c ../../util/utils_math.c
-HEADERS = ch.h ../../datatypes.h ../../util/batt_soc.h ../../util/utils_math.h
-OBJECTS = $(addprefix $(BUILD_DIR)/,$(notdir $(SOURCES:.c=.o)))
+SOURCES = main.c ../../util/batt_esr.c ../../util/batt_soc.c ../../util/utils_math.c
+HEADERS = ch.h ../../datatypes.h ../../util/batt_esr.h ../../util/batt_soc.h ../../util/ema.h ../../util/utils_math.h
+OBJECTS = $(notdir $(SOURCES:.c=.o))
 
-.PHONY: default all clean run check sanitize
+.PHONY: default all clean run check
 
 default: $(TARGET)
 all: default
 
-$(BUILD_DIR):
-	mkdir -p $@
-
-$(BUILD_DIR)/%.o: %.c $(HEADERS) | $(BUILD_DIR)
+%.o: %.c $(HEADERS)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/%.o: ../../util/%.c $(HEADERS) | $(BUILD_DIR)
+%.o: ../../util/%.c $(HEADERS)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 .PRECIOUS: $(TARGET) $(OBJECTS)
 
-$(TARGET): $(OBJECTS) | $(BUILD_DIR)
+$(TARGET): $(OBJECTS)
 	$(CC) $(OBJECTS) -Wall $(LIBS) -o $@
 
 clean:
-	rm -rf build $(BUILD_DIR) $(notdir $(SOURCES:.c=.o)) test
+	rm -f $(OBJECTS) $(TARGET)
 
 run: $(TARGET)
 	./$(TARGET)
 
 check: run
-
-sanitize:
-	$(MAKE) BUILD_DIR=build/sanitize CFLAGS="$(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer" LIBS="$(LIBS) -fsanitize=address,undefined" check
-
