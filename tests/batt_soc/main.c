@@ -1,5 +1,6 @@
 #include "batt_esr.h"
 #include "batt_soc.h"
+#include "batt_soc_can.h"
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
@@ -488,6 +489,623 @@ static void test_esr_zero_voltage_and_can_outage_decay(void) {
 	ASSERT_TRUE(batt_esr_get_confidence(&esr) < 0.15f);
 }
 
+static void test_can_peer_aggregation_and_topology(void) {
+	batt_soc_can_state_t st;
+	batt_soc_can_mask_t mask;
+	batt_soc_can_init(&st);
+	batt_soc_can_mask_clear(&mask);
+	batt_soc_can_mask_set(&mask, 2, true);
+	batt_soc_can_mask_set(&mask, 3, true);
+	ASSERT_TRUE(batt_soc_can_mask_count(&mask) == 2);
+
+	// Configured peer never appears -> incomplete pack detected immediately.
+	batt_soc_can_result_t r = batt_soc_can_step(&st, &mask, NULL, 0, 0.01f);
+	ASSERT_TRUE(r.configured_peers == 2 && r.active_peers == 0 && !r.pack_complete);
+
+	batt_soc_can_peer_input_t peers[3] = {
+		{ .id = 2, .msg4_fresh = true, .current_in = 10.0f, .msg4_rx_time = 10U, .msg4_age_s = 0.0f },
+		{ .id = 3, .msg4_fresh = true, .current_in = 36.0f, .msg4_rx_time = 10U, .msg4_age_s = 0.0f },
+		{ .id = 99, .msg4_fresh = true, .current_in = 50.0f, .msg4_rx_time = 10U, .msg4_age_s = 0.0f }, // Unlisted
+	};
+
+	r = batt_soc_can_step(&st, &mask, peers, 3, 0.01f);
+	ASSERT_TRUE(r.configured_peers == 2 && r.active_peers == 2 && r.pack_complete);
+	ASSERT_NEAR(r.current_in_sum, 46.0f, 1e-5f); // Unlisted peer 99 excluded
+
+	// Peer 2 exceeds tight compensation freshness (0.25 s) -> incomplete pack detected.
+	peers[0].msg4_age_s = BATT_SOC_CAN_COMP_FRESH_S + 0.02f;
+	r = batt_soc_can_step(&st, &mask, peers, 2, 0.01f);
+	ASSERT_TRUE(r.active_peers == 1 && !r.pack_complete && r.peer_set_changed);
+	ASSERT_NEAR(r.current_in_sum, 36.0f, 1e-5f);
+
+	// Edge cases: duplicate ID, non-finite current, >10 peers slot churn.
+	batt_soc_can_state_t can;
+	batt_soc_can_mask_t all_mask;
+	batt_soc_can_init(&can);
+	batt_soc_can_mask_clear(&all_mask);
+	for (int id = 1; id <= 11; id++) {
+		batt_soc_can_mask_set(&all_mask, id, true);
+	}
+	batt_soc_can_peer_input_t dup[4] = {
+		{ .id = -1, .msg4_fresh = true, .current_in = 99.0f },
+		{ .id = 5, .msg4_fresh = true, .current_in = 10.0f },
+		{ .id = 5, .msg4_fresh = true, .current_in = 20.0f },
+		{ .id = 6, .msg4_fresh = true, .current_in = NAN },
+	};
+	r = batt_soc_can_step(&can, &all_mask, dup, 4, 0.01f);
+	ASSERT_TRUE(r.active_peers == 1);
+	ASSERT_NEAR(r.current_in_sum, 10.0f, 1e-5f);
+
+	batt_soc_can_init(&can);
+	batt_soc_can_peer_input_t many[11];
+	for (int i = 0; i < 11; i++) {
+		memset(&many[i], 0, sizeof(many[i]));
+		many[i].id = i + 1;
+		many[i].msg4_fresh = true;
+		many[i].current_in = 1.0f;
+	}
+	r = batt_soc_can_step(&can, &all_mask, many, 11, 0.01f);
+	ASSERT_TRUE(r.active_peers == BATT_SOC_CAN_MAX_PEERS);
+	ASSERT_NEAR(r.current_in_sum, 10.0f, 1e-5f);
+
+	batt_soc_can_peer_input_t churn[10];
+	for (int i = 0; i < 9; i++) {
+		churn[i] = many[i + 1];
+	}
+	churn[9] = many[10];
+	r = batt_soc_can_step(&can, &all_mask, churn, 10, 0.01f);
+	ASSERT_TRUE(r.active_peers == BATT_SOC_CAN_MAX_PEERS);
+	ASSERT_NEAR(r.current_in_sum, 10.0f, 1e-5f);
+	ASSERT_TRUE(r.peer_set_changed);
+}
+
+static void test_can_peer_allowlist_and_status5_transition(void) {
+	batt_soc_can_mask_t mask;
+	batt_soc_can_mask_clear(&mask);
+
+	ASSERT_TRUE(!batt_soc_can_mask_has(&mask, 5));
+	ASSERT_TRUE(!batt_soc_can_mask_set(&mask, -1, true));
+	ASSERT_TRUE(!batt_soc_can_mask_set(&mask, 256, true));
+	ASSERT_TRUE(batt_soc_can_mask_set(&mask, 0, true));
+	ASSERT_TRUE(batt_soc_can_mask_set(&mask, 255, true));
+	ASSERT_TRUE(batt_soc_can_mask_set(&mask, 5, true));
+	ASSERT_TRUE(batt_soc_can_mask_has(&mask, 0));
+	ASSERT_TRUE(batt_soc_can_mask_has(&mask, 255));
+	ASSERT_TRUE(batt_soc_can_mask_has(&mask, 5));
+
+	// Unlisted controllers are rejected even when voltage matches or STATUS_5 is absent.
+	ASSERT_TRUE(!batt_soc_can_peer_compatible(false, true, 48.0f, 48.0f));
+	ASSERT_TRUE(!batt_soc_can_peer_compatible(false, false, 0.0f, 48.0f));
+
+	// Allowlisted peer with matching STATUS_5 is admitted; mismatched voltage vetoes it.
+	ASSERT_TRUE(batt_soc_can_peer_compatible(true, true, 49.0f, 48.0f));
+	ASSERT_TRUE(!batt_soc_can_peer_compatible(true, true, 60.0f, 48.0f));
+	ASSERT_TRUE(!batt_soc_can_peer_compatible(true, true, NAN, 48.0f));
+	ASSERT_TRUE(!batt_soc_can_peer_compatible(true, false, 0.0f, 4.0f));
+
+	// Disabling or expiring STATUS_5 mid-run preserves an explicitly allowlisted peer.
+	ASSERT_TRUE(batt_soc_can_peer_compatible(true, false, 60.0f, 48.0f));
+
+	ASSERT_TRUE(batt_soc_can_mask_set(&mask, 5, false));
+	ASSERT_TRUE(!batt_soc_can_mask_has(&mask, 5));
+	batt_soc_can_mask_clear(&mask);
+	ASSERT_TRUE(!batt_soc_can_mask_has(&mask, 0));
+	ASSERT_TRUE(!batt_soc_can_mask_has(&mask, 255));
+
+	// CAN capacity & CAN-enabled admission gates: reject !CAN_ENABLE and > BATT_SOC_CAN_MAX_PEERS.
+	batt_soc_can_mask_t cap_mask;
+	batt_soc_can_mask_clear(&cap_mask);
+	ASSERT_TRUE(!batt_soc_can_mask_add_peer(&cap_mask, 5, false));
+	for (int id = 10; id < 10 + BATT_SOC_CAN_MAX_PEERS; id++) {
+		ASSERT_TRUE(batt_soc_can_mask_add_peer(&cap_mask, id, true));
+	}
+	ASSERT_TRUE(batt_soc_can_mask_add_peer(&cap_mask, 10, true));
+	ASSERT_TRUE(!batt_soc_can_mask_add_peer(&cap_mask, 99, true));
+	ASSERT_TRUE(batt_soc_can_mask_count(&cap_mask) == BATT_SOC_CAN_MAX_PEERS);
+}
+
+static void test_esr_delayed_can_peer_sync(void) {
+	// 1) Single 5 Hz CAN peer: step happens 10 ms after a frame (worst-case 190 ms skew
+	// before STATUS_4 updates), followed by an inter-frame pulse and a single-frame-caught pulse.
+	batt_esr_state_t esr;
+	batt_soc_can_state_t can;
+	batt_soc_can_mask_t mask1;
+	batt_esr_init(&esr);
+	batt_soc_can_init(&can);
+	batt_soc_can_mask_clear(&mask1);
+	batt_soc_can_mask_set(&mask1, 1, true);
+
+	const int cells = 12;
+	const float r_true = 0.08f;
+	const float v_ocv = 50.0f;
+	const float dt = 0.01f;
+	float i_held = 0.0f;
+	uint32_t rx_time = 100U;
+
+	// Seed local ESR + admit peer 1 at t = 0 -> holdoff expires after 0.5 s.
+	batt_soc_can_peer_input_t p = {
+		.id = 1, .msg4_fresh = true, .current_in = 0.0f,
+		.msg4_rx_time = rx_time, .msg4_age_s = 0.0f,
+	};
+	batt_soc_can_result_t cr = batt_soc_can_step(&can, &mask1, &p, 1, dt);
+	ASSERT_TRUE(cr.pack_complete && cr.peer_set_changed && !cr.all_msg4_updated);
+	batt_esr_step_synced(&esr, v_ocv, 0.0f, cells, dt,
+			cr.configured_peers > 0, cr.pack_complete, cr.all_msg4_updated, cr.learning_starved);
+
+	// 8 load cycles where peer steps 10 ms after each 200 ms CAN frame (t = 2.0 s period).
+	for (int tick = 1; tick <= 1600; tick++) {
+		int cycle_tick = tick % 200;
+		float i_true = (cycle_tick >= 1 && cycle_tick < 101) ? 40.0f : 0.0f;
+		float v_in = v_ocv - i_true * r_true;
+
+		if ((tick % 20) == 0) {
+			i_held = i_true;
+			rx_time += 20U;
+			p.msg4_age_s = 0.0f;
+		} else {
+			p.msg4_age_s += dt;
+		}
+		p.current_in = i_held;
+		p.msg4_rx_time = rx_time;
+		cr = batt_soc_can_step(&can, &mask1, &p, 1, dt);
+		ASSERT_TRUE(cr.all_msg4_updated == ((tick % 20) == 0));
+		batt_esr_step_synced(&esr, v_in, cr.current_in_sum, cells, dt,
+				cr.configured_peers > 0, cr.pack_complete, cr.all_msg4_updated, cr.learning_starved);
+	}
+	ASSERT_NEAR(batt_esr_get_resistance(&esr), r_true, 0.008f);
+	ASSERT_TRUE(batt_esr_get_confidence(&esr) > 0.85f);
+
+	// Remote peer expires under load: learning suspends immediately and retains trustworthy ESR.
+	uint32_t updates_before_expire = esr.update_count;
+	float r_before_expire = batt_esr_get_resistance(&esr);
+	p.msg4_age_s = BATT_SOC_CAN_COMP_FRESH_S + 0.05f;
+	cr = batt_soc_can_step(&can, &mask1, &p, 1, dt);
+	ASSERT_TRUE(!cr.pack_complete);
+	float v_fallback = batt_esr_step_synced(&esr, 47.0f, 20.0f + cr.current_in_sum, cells, dt,
+			cr.configured_peers > 0, cr.pack_complete, cr.all_msg4_updated, cr.learning_starved);
+	ASSERT_NEAR(v_fallback, 47.0f, 1e-5f);
+	ASSERT_TRUE((esr.status_flags & BATT_ESR_STATUS_DEGRADED) != 0U && !esr.compensated);
+	ASSERT_TRUE(esr.update_count == updates_before_expire);
+	ASSERT_NEAR(batt_esr_get_resistance(&esr), r_before_expire, 1e-6f);
+
+	// Remote peer releases 80 A throttle between 5 Hz frames while V_in recovers immediately:
+	// aligned-sample compensation prevents +6..8 V bogus overshoot between frames.
+	batt_esr_set_override(&esr, true, 0.10f);
+	p.msg4_age_s = 0.0f;
+	p.msg4_rx_time = ++rx_time;
+	p.current_in = 80.0f;
+	cr = batt_soc_can_step(&can, &mask1, &p, 1, dt);
+	p.msg4_rx_time = ++rx_time; // Aligned tick under 80 A draw -> 42 + 80*0.10 = 50 V (clamped +3 V -> 45 V for 12S)
+	float v_at_load = batt_esr_step_synced(&esr, 47.0f, 30.0f, cells, dt,
+			true, true, true, false);
+	ASSERT_NEAR(v_at_load, 50.0f, 0.1f);
+	// Next tick (10 ms): throttle releases to 0 A -> V_in jumps to 50 V, cached I still says 80 A (unaligned).
+	// Un-aligned compensation stays anchored at 50 V rather than jumping to 53 V (+3 V/8 V overshoot).
+	float v_inter = batt_esr_step_synced(&esr, 50.0f, 80.0f, cells, dt,
+			true, true, false, false);
+	ASSERT_NEAR(v_inter, 50.0f, 0.1f);
+	batt_esr_set_override(&esr, false, 0.0f);
+
+	// Verify short inter-frame pulses and single-frame-caught pulses do not bias learned ESR.
+	batt_esr_init(&esr);
+	batt_soc_can_init(&can);
+	rx_time = 100U;
+	p.current_in = 0.0f;
+	p.msg4_rx_time = rx_time;
+	p.msg4_age_s = 0.0f;
+	cr = batt_soc_can_step(&can, &mask1, &p, 1, dt);
+	batt_esr_step_synced(&esr, v_ocv, 0.0f, cells, dt,
+			cr.configured_peers > 0, cr.pack_complete, cr.all_msg4_updated, cr.learning_starved);
+	for (int tick = 1; tick <= 1200; tick++) {
+		int cycle_tick = tick % 200;
+		float i_true = (cycle_tick >= 1 && cycle_tick < 101) ? 40.0f : 0.0f;
+		if ((tick % 20) == 0) {
+			i_held = i_true;
+			rx_time += 20U;
+			p.msg4_age_s = 0.0f;
+		} else {
+			p.msg4_age_s += dt;
+		}
+		p.current_in = i_held;
+		p.msg4_rx_time = rx_time;
+		cr = batt_soc_can_step(&can, &mask1, &p, 1, dt);
+		batt_esr_step_synced(&esr, v_ocv - i_true * r_true, cr.current_in_sum, cells, dt,
+				cr.configured_peers > 0, cr.pack_complete, cr.all_msg4_updated, cr.learning_starved);
+	}
+	for (int tick = 1; tick <= 800; tick++) {
+		int mod = tick % 200;
+		float i_true = 0.0f;
+		if (mod >= 2 && mod <= 14) {
+			i_true = 40.0f; // Pure inter-frame pulse (0..200 ms)
+		} else if (mod >= 115 && mod <= 121) {
+			i_true = 40.0f; // Single-frame pulse sampled at tick 120
+		}
+		float v_in = v_ocv - i_true * r_true;
+		if ((tick % 20) == 0) {
+			i_held = i_true;
+			rx_time += 20U;
+			p.msg4_age_s = 0.0f;
+		} else {
+			p.msg4_age_s += dt;
+		}
+		p.current_in = i_held;
+		p.msg4_rx_time = rx_time;
+		cr = batt_soc_can_step(&can, &mask1, &p, 1, dt);
+		batt_esr_step_synced(&esr, v_in, cr.current_in_sum, cells, dt,
+				cr.configured_peers > 0, cr.pack_complete, cr.all_msg4_updated, cr.learning_starved);
+	}
+	ASSERT_NEAR(batt_esr_get_resistance(&esr), r_true, 0.008f);
+
+	// Verify post-holdoff stale join baseline reseeds on first aligned sample without adapting.
+	batt_esr_init(&esr);
+	esr.r_esr_ohm = r_true;
+	esr.confidence = 1.0f;
+	esr.initialized = true;
+	esr.v_fast = v_ocv;
+	esr.v_slow = v_ocv;
+	batt_esr_notify_discontinuity(&esr, v_ocv, 0.0f);
+	for (int tick = 1; tick <= 55; tick++) {
+		batt_esr_step_synced(&esr, v_ocv - 30.0f * r_true, 0.0f, cells, dt,
+				true, true, false, false);
+	}
+	batt_esr_step_synced(&esr, v_ocv - 30.0f * r_true, 30.0f, cells, dt,
+			true, true, true, false);
+	ASSERT_TRUE(esr.update_count == 0);
+	ASSERT_NEAR(batt_esr_get_resistance(&esr), r_true, 1e-6f);
+
+	// 2) Permanently staggered 5 Hz CAN peers from boot: skips adaptation cleanly AND surfaces
+	// LEARNING_STARVED diagnostic after 0.5 s rather than failing silently.
+	batt_soc_can_mask_t mask2;
+	batt_soc_can_mask_clear(&mask2);
+	batt_soc_can_mask_set(&mask2, 1, true);
+	batt_soc_can_mask_set(&mask2, 2, true);
+	batt_esr_init(&esr);
+	batt_soc_can_init(&can);
+	batt_soc_can_peer_input_t p_stag[2] = {
+		{ .id = 1, .msg4_fresh = true, .current_in = 0.0f, .msg4_rx_time = 100U, .msg4_age_s = 0.0f },
+		{ .id = 2, .msg4_fresh = true, .current_in = 0.0f, .msg4_rx_time = 100U, .msg4_age_s = 0.10f },
+	};
+	cr = batt_soc_can_step(&can, &mask2, p_stag, 2, dt);
+	ASSERT_TRUE(cr.pack_complete && cr.peer_set_changed && !cr.all_msg4_updated);
+	batt_esr_step_synced(&esr, v_ocv, 0.0f, cells, dt, true, true, false, false);
+
+	bool observed_starved = false;
+	for (int tick = 1; tick <= 800; tick++) {
+		int mod = tick % 200;
+		float i1 = (mod >= 25 && mod < 125) ? 35.0f : 0.0f;
+		float i2 = (mod >= 28 && mod < 128) ? 25.0f : 0.0f;
+		float v_in = v_ocv - (i1 + i2) * r_true;
+
+		if ((tick % 20) == 0) {
+			p_stag[0].current_in = i1;
+			p_stag[0].msg4_rx_time += 20U;
+			p_stag[0].msg4_age_s = 0.0f;
+		} else {
+			p_stag[0].msg4_age_s += dt;
+		}
+		if ((tick % 20) == 10) {
+			p_stag[1].current_in = i2;
+			p_stag[1].msg4_rx_time += 20U;
+			p_stag[1].msg4_age_s = 0.0f;
+		} else {
+			p_stag[1].msg4_age_s += dt;
+		}
+		cr = batt_soc_can_step(&can, &mask2, p_stag, 2, dt);
+		ASSERT_TRUE(!cr.all_msg4_updated);
+		if (cr.learning_starved) {
+			observed_starved = true;
+		}
+		batt_esr_step_synced(&esr, v_in, cr.current_in_sum, cells, dt,
+				true, cr.pack_complete, cr.all_msg4_updated, cr.learning_starved);
+	}
+	ASSERT_TRUE(observed_starved);
+	ASSERT_TRUE((esr.status_flags & BATT_ESR_STATUS_LEARNING_STARVED) != 0U);
+	ASSERT_TRUE(esr.update_count == 0);
+	ASSERT_NEAR(batt_esr_get_resistance(&esr), 0.0f, 1e-6f);
+
+	// 3) Time-aligned two-peer 5 Hz frames (arriving within 10 ms) converge cleanly.
+	batt_esr_init(&esr);
+	batt_soc_can_init(&can);
+	batt_soc_can_peer_input_t p2[2] = {
+		{ .id = 1, .msg4_fresh = true, .current_in = 0.0f, .msg4_rx_time = 100U, .msg4_age_s = 0.0f },
+		{ .id = 2, .msg4_fresh = true, .current_in = 0.0f, .msg4_rx_time = 100U, .msg4_age_s = 0.0f },
+	};
+	cr = batt_soc_can_step(&can, &mask2, p2, 2, dt);
+	ASSERT_TRUE(cr.pack_complete && cr.peer_set_changed && !cr.all_msg4_updated);
+	batt_esr_step_synced(&esr, v_ocv, 0.0f, cells, dt, true, true, false, false);
+
+	for (int tick = 1; tick <= 1600; tick++) {
+		int mod = tick % 200;
+		float i1 = (mod >= 15 && mod < 115) ? 20.0f : 0.0f;
+		float i2 = (mod >= 18 && mod < 118) ? 25.0f : 0.0f;
+		float v_in = v_ocv - (i1 + i2) * r_true;
+
+		if ((tick % 20) == 0) {
+			p2[0].current_in = i1;
+			p2[0].msg4_rx_time += 20U;
+			p2[0].msg4_age_s = 0.0f;
+		} else {
+			p2[0].msg4_age_s += dt;
+		}
+		if ((tick % 20) == 1) {
+			p2[1].current_in = i2;
+			p2[1].msg4_rx_time += 20U;
+			p2[1].msg4_age_s = 0.0f;
+		} else {
+			p2[1].msg4_age_s += dt;
+		}
+		cr = batt_soc_can_step(&can, &mask2, p2, 2, dt);
+		ASSERT_TRUE(cr.all_msg4_updated == ((tick % 20) == 1 && tick > 1));
+		ASSERT_TRUE(!cr.learning_starved);
+		batt_esr_step_synced(&esr, v_in, cr.current_in_sum, cells, dt,
+				true, cr.pack_complete, cr.all_msg4_updated, cr.learning_starved);
+	}
+	ASSERT_NEAR(batt_esr_get_resistance(&esr), r_true, 0.008f);
+
+	// 4) Large scheduling gap (400 ms > 300 ms hold) must immediately expire CAN hold
+	// and advance starvation timer using real elapsed time rather than a 200 ms cap.
+	batt_esr_set_override(&esr, true, r_true);
+	batt_soc_can_init(&can);
+	batt_soc_can_peer_input_t p_gap[2] = {
+		{ .id = 1, .msg4_fresh = true, .current_in = 20.0f, .msg4_rx_time = 200U, .msg4_age_s = 0.0f },
+		{ .id = 2, .msg4_fresh = true, .current_in = 10.0f, .msg4_rx_time = 200U, .msg4_age_s = 0.0f },
+	};
+	cr = batt_soc_can_step(&can, &mask2, p_gap, 2, dt);
+	batt_esr_step_synced(&esr, v_ocv - 30.0f * r_true, cr.current_in_sum, cells, dt,
+			true, cr.pack_complete, false, cr.learning_starved);
+	p_gap[0].msg4_rx_time = 220U;
+	p_gap[1].msg4_rx_time = 220U;
+	cr = batt_soc_can_step(&can, &mask2, p_gap, 2, dt);
+	ASSERT_TRUE(cr.pack_complete && cr.all_msg4_updated);
+	float v_aligned = batt_esr_step_synced(&esr, v_ocv - 30.0f * r_true, cr.current_in_sum, cells, dt,
+			true, cr.pack_complete, cr.all_msg4_updated, cr.learning_starved);
+	ASSERT_NEAR(v_aligned, v_ocv, 0.05f);
+	ASSERT_TRUE(esr.compensated);
+
+	// 400 ms scheduling gap where peers remain fresh-ish but unaligned (only peer 1 updated).
+	p_gap[0].msg4_rx_time = 260U;
+	p_gap[0].msg4_age_s = 0.01f;
+	p_gap[1].msg4_age_s = 0.20f;
+	cr = batt_soc_can_step(&can, &mask2, p_gap, 2, 0.40f);
+	ASSERT_TRUE(cr.pack_complete && !cr.all_msg4_updated && !cr.learning_starved);
+	float v_post_gap = batt_esr_step_synced(&esr, v_ocv - 5.0f, cr.current_in_sum, cells, 0.40f,
+			true, cr.pack_complete, cr.all_msg4_updated, cr.learning_starved);
+	ASSERT_NEAR(v_post_gap, v_ocv - 5.0f, 1e-5f);
+	ASSERT_TRUE(!esr.compensated && (esr.status_flags & BATT_ESR_STATUS_DEGRADED) != 0U);
+	// One more 150 ms unaligned interval crosses 0.50 s real wall time -> learning_starved.
+	cr = batt_soc_can_step(&can, &mask2, p_gap, 2, 0.15f);
+	ASSERT_TRUE(cr.learning_starved);
+
+	// 5) Updating ESR override invalidates cached CAN aligned v_comp immediately instead of
+	// holding the old override value across unaligned ticks.
+	batt_esr_set_override(&esr, true, r_true);
+	batt_soc_can_init(&can);
+	p_gap[0].msg4_rx_time = 300U;
+	p_gap[0].msg4_age_s = 0.0f;
+	p_gap[1].msg4_rx_time = 300U;
+	p_gap[1].msg4_age_s = 0.0f;
+	cr = batt_soc_can_step(&can, &mask2, p_gap, 2, dt);
+	p_gap[0].msg4_rx_time = 320U;
+	p_gap[1].msg4_rx_time = 320U;
+	cr = batt_soc_can_step(&can, &mask2, p_gap, 2, dt);
+	ASSERT_TRUE(cr.all_msg4_updated);
+	ASSERT_NEAR(batt_esr_step_synced(&esr, v_ocv - 30.0f * r_true, cr.current_in_sum, cells, dt,
+			true, cr.pack_complete, cr.all_msg4_updated, cr.learning_starved), v_ocv, 0.05f);
+	batt_esr_set_override(&esr, true, 0.0f);
+	float v_after_ovr = batt_esr_step_synced(&esr, v_ocv - 3.0f, cr.current_in_sum, cells, dt,
+			true, cr.pack_complete, false, false);
+	ASSERT_NEAR(v_after_ovr, v_ocv - 3.0f, 1e-5f);
+	ASSERT_TRUE(!esr.compensated && (esr.status_flags & BATT_ESR_STATUS_UNCOMPENSATED) != 0U);
+}
+
+typedef struct {
+	bool override_enabled;
+	float r_override_ohm;
+	uint32_t reset_gen;
+	uint32_t invalidate_gen;
+	uint32_t override_gen;
+} host_ctrl_state_t;
+
+static void apply_ctrl_transition(batt_esr_state_t *esr, host_ctrl_state_t *timer_ctrl,
+		const host_ctrl_state_t *published) {
+	if (published->invalidate_gen != timer_ctrl->invalidate_gen) {
+		batt_esr_invalidate_pack(esr);
+		timer_ctrl->invalidate_gen = published->invalidate_gen;
+		timer_ctrl->override_enabled = false;
+		timer_ctrl->r_override_ohm = 0.0f;
+	}
+	if (published->reset_gen != timer_ctrl->reset_gen) {
+		batt_esr_reset(esr);
+		timer_ctrl->reset_gen = published->reset_gen;
+	}
+	if (published->override_gen != timer_ctrl->override_gen ||
+			published->override_enabled != timer_ctrl->override_enabled ||
+			published->r_override_ohm != timer_ctrl->r_override_ohm) {
+		batt_esr_set_override(esr, published->override_enabled, published->r_override_ohm);
+		timer_ctrl->override_enabled = published->override_enabled;
+		timer_ctrl->r_override_ohm = published->r_override_ohm;
+		timer_ctrl->override_gen = published->override_gen;
+	}
+}
+
+static void test_ctrl_invalidation_vs_newer_override(void) {
+	batt_esr_state_t esr;
+	batt_esr_init(&esr);
+	host_ctrl_state_t timer_ctrl = {0};
+	host_ctrl_state_t published = {0};
+
+	// Pack config change followed by a newer override BEFORE timer consumes the snapshot:
+	// timer must invalidate old pack state AND preserve the newer override.
+	published.override_enabled = false;
+	published.r_override_ohm = 0.0f;
+	published.invalidate_gen++;
+	published.override_enabled = true;
+	published.r_override_ohm = 0.06f;
+	published.override_gen++;
+	apply_ctrl_transition(&esr, &timer_ctrl, &published);
+	ASSERT_TRUE(esr.override_enabled);
+	ASSERT_NEAR(batt_esr_get_resistance(&esr), 0.06f, 1e-6f);
+
+	// Subsequent pack config change without a newer override clears override.
+	published.override_enabled = false;
+	published.r_override_ohm = 0.0f;
+	published.invalidate_gen++;
+	apply_ctrl_transition(&esr, &timer_ctrl, &published);
+	ASSERT_TRUE(!esr.override_enabled);
+	ASSERT_NEAR(batt_esr_get_resistance(&esr), 0.0f, 1e-6f);
+
+	// Deliberate topology change resets learned resistance and confidence, whereas temporary
+	// telemetry dropout preserves learned resistance across discontinuity holdoff.
+	batt_esr_init(&esr);
+	batt_esr_step(&esr, 48.0f, 0.0f, 12, 0.01f);
+	for (int c = 0; c < 4; c++) {
+		for (int i = 0; i < 100; i++) {
+			batt_esr_step(&esr, 48.0f - 2.4f, 30.0f, 12, 0.01f);
+		}
+		for (int i = 0; i < 100; i++) {
+			batt_esr_step(&esr, 48.0f, 0.0f, 12, 0.01f);
+		}
+	}
+	float learned = batt_esr_get_resistance(&esr);
+	ASSERT_TRUE(learned > 0.05f && batt_esr_get_confidence(&esr) > 0.8f);
+	batt_esr_notify_discontinuity(&esr, 48.0f, 0.0f);
+	ASSERT_NEAR(batt_esr_get_resistance(&esr), learned, 1e-6f);
+	ASSERT_TRUE(batt_esr_get_confidence(&esr) > 0.8f);
+	batt_esr_reset(&esr);
+	ASSERT_NEAR(batt_esr_get_resistance(&esr), 0.0f, 1e-6f);
+	ASSERT_NEAR(batt_esr_get_confidence(&esr), 0.0f, 1e-6f);
+
+	// Production effective-mask sync: changing local controller CAN ID to match a peer (42)
+	// drops that peer and triggers real ESR + CAN state invalidation/reset.
+	batt_soc_can_state_t can;
+	batt_soc_can_init(&can);
+	batt_soc_can_mask_t stored_mask, prev_eff, eff_mask;
+	batt_soc_can_mask_clear(&stored_mask);
+	batt_soc_can_mask_set(&stored_mask, 42, true);
+	prev_eff = stored_mask;
+	ASSERT_TRUE(!batt_soc_can_sync_effective_mask(&prev_eff, &stored_mask, 10, -1, &eff_mask));
+	ASSERT_TRUE(batt_soc_can_mask_count(&eff_mask) == 1);
+
+	batt_esr_step_synced(&esr, 48.0f, 0.0f, 12, 0.01f, true, true, true, false);
+	for (int c = 0; c < 4; c++) {
+		for (int i = 0; i < 100; i++) {
+			batt_esr_step_synced(&esr, 48.0f - 2.4f, 30.0f, 12, 0.01f, true, true, true, false);
+		}
+		for (int i = 0; i < 100; i++) {
+			batt_esr_step_synced(&esr, 48.0f, 0.0f, 12, 0.01f, true, true, true, false);
+		}
+	}
+	ASSERT_TRUE(batt_esr_get_resistance(&esr) > 0.05f && batt_esr_get_confidence(&esr) > 0.8f);
+	batt_soc_can_peer_input_t p_local = {
+		.id = 42, .msg4_fresh = true, .current_in = 15.0f, .msg4_rx_time = 10U, .msg4_age_s = 0.0f
+	};
+	batt_soc_can_result_t cr = batt_soc_can_step(&can, &eff_mask, &p_local, 1, 0.01f);
+	ASSERT_TRUE(cr.active_peers == 1 && cr.pack_complete);
+
+	// Local controller ID switches from 10 to 42 -> production helper reports change & updates eff_mask.
+	ASSERT_TRUE(batt_soc_can_sync_effective_mask(&prev_eff, &stored_mask, 42, -1, &eff_mask));
+	ASSERT_TRUE(batt_soc_can_mask_count(&eff_mask) == 0);
+	batt_esr_reset(&esr);
+	batt_soc_can_init(&can);
+	ASSERT_NEAR(batt_esr_get_resistance(&esr), 0.0f, 1e-6f);
+	ASSERT_NEAR(batt_esr_get_confidence(&esr), 0.0f, 1e-6f);
+	cr = batt_soc_can_step(&can, &eff_mask, &p_local, 1, 0.01f);
+	ASSERT_TRUE(cr.configured_peers == 0 && cr.active_peers == 0);
+}
+
+typedef struct {
+	bool hi_ok[BATT_SOC_CAN_AB_SLOTS];
+	bool lo_ok[BATT_SOC_CAN_AB_SLOTS];
+	uint16_t hi[BATT_SOC_CAN_AB_SLOTS];
+	uint16_t lo[BATT_SOC_CAN_AB_SLOTS];
+	int halfwords_written;
+	int fail_after_halfwords;
+} host_halfword_ee_t;
+
+static bool host_hw_ee_read(void *ctx, int slot, uint32_t *out) {
+	const host_halfword_ee_t *ee = (const host_halfword_ee_t *)ctx;
+	if (slot < 0 || slot >= BATT_SOC_CAN_AB_SLOTS ||
+			!ee->hi_ok[slot] || !ee->lo_ok[slot]) {
+		return false;
+	}
+	*out = ((uint32_t)ee->hi[slot] << 16) | (uint32_t)ee->lo[slot];
+	return true;
+}
+
+static bool host_hw_ee_write(void *ctx, int slot, uint32_t val) {
+	host_halfword_ee_t *ee = (host_halfword_ee_t *)ctx;
+	if (slot < 0 || slot >= BATT_SOC_CAN_AB_SLOTS) {
+		return false;
+	}
+	uint16_t var0 = (uint16_t)(val >> 16);
+	uint16_t var1 = (uint16_t)(val & 0xFFFFU);
+
+	// Simulate store_eeprom_var(): two separate 16-bit halfword writes (upper first, then lower).
+	if (ee->fail_after_halfwords > 0 && ee->halfwords_written >= ee->fail_after_halfwords) {
+		return false;
+	}
+	ee->hi_ok[slot] = true;
+	ee->hi[slot] = var0;
+	ee->halfwords_written++;
+
+	if (ee->fail_after_halfwords > 0 && ee->halfwords_written >= ee->fail_after_halfwords) {
+		return false;
+	}
+	ee->lo_ok[slot] = true;
+	ee->lo[slot] = var1;
+	ee->halfwords_written++;
+	return true;
+}
+
+static void test_can_peer_ab_snapshot_power_loss_recovery(void) {
+	host_halfword_ee_t ee;
+	memset(&ee, 0, sizeof(ee));
+
+	batt_soc_can_mask_t m1, m2, m3, loaded;
+	batt_soc_can_mask_clear(&m1);
+	batt_soc_can_mask_set(&m1, 3, true);
+	batt_soc_can_mask_set(&m1, 99, true);
+	ASSERT_TRUE(batt_soc_can_ab_save(&m1, host_hw_ee_read, host_hw_ee_write, &ee));
+	batt_soc_can_ab_load(&loaded, host_hw_ee_read, &ee);
+	ASSERT_TRUE(memcmp(&loaded, &m1, sizeof(m1)) == 0);
+
+	// Save second mask cleanly via production path (commits to alternate bank).
+	batt_soc_can_mask_clear(&m2);
+	batt_soc_can_mask_set(&m2, 12, true);
+	batt_soc_can_mask_set(&m2, 200, true);
+	ASSERT_TRUE(batt_soc_can_ab_save(&m2, host_hw_ee_read, host_hw_ee_write, &ee));
+	batt_soc_can_ab_load(&loaded, host_hw_ee_read, &ee);
+	ASSERT_TRUE(memcmp(&loaded, &m2, sizeof(m2)) == 0);
+
+	// Inject failure/power-loss after EVERY individual 16-bit halfword write during m2 -> m3 update
+	// (including right between hi and lo halfwords of a single 32-bit slot!): save must return
+	// false and production load must recover intact m2 with zero mixed words.
+	batt_soc_can_mask_clear(&m3);
+	batt_soc_can_mask_set(&m3, 7, true);
+	batt_soc_can_mask_set(&m3, 140, true);
+	batt_soc_can_mask_set(&m3, 250, true);
+
+	host_halfword_ee_t ee_probe = ee;
+	ee_probe.halfwords_written = 0;
+	ASSERT_TRUE(batt_soc_can_ab_save(&m3, host_hw_ee_read, host_hw_ee_write, &ee_probe));
+	const int total_halfwords = ee_probe.halfwords_written;
+	ASSERT_TRUE(total_halfwords >= 6);
+
+	for (int fail_hw = 1; fail_hw < total_halfwords; fail_hw++) {
+		host_halfword_ee_t ee_drop = ee;
+		ee_drop.halfwords_written = 0;
+		ee_drop.fail_after_halfwords = fail_hw;
+		ASSERT_TRUE(!batt_soc_can_ab_save(&m3, host_hw_ee_read, host_hw_ee_write, &ee_drop));
+		batt_soc_can_ab_load(&loaded, host_hw_ee_read, &ee_drop);
+		ASSERT_TRUE(memcmp(&loaded, &m2, sizeof(m2)) == 0);
+	}
+
+	// Completing the save writes all halfwords and commits m3 cleanly.
+	ASSERT_TRUE(batt_soc_can_ab_save(&m3, host_hw_ee_read, host_hw_ee_write, &ee));
+	batt_soc_can_ab_load(&loaded, host_hw_ee_read, &ee);
+	ASSERT_TRUE(memcmp(&loaded, &m3, sizeof(m3)) == 0);
+}
+
 int main(void) {
 	test_liion_ocv_curve_and_bounds();
 	test_lifepo4_ocv_curve_and_plateau();
@@ -501,6 +1119,11 @@ int main(void) {
 	test_esr_discontinuity_holdoff_preserves_resistance();
 	test_esr_per_cell_dv_floor_scaling();
 	test_esr_zero_voltage_and_can_outage_decay();
+	test_can_peer_allowlist_and_status5_transition();
+	test_can_peer_aggregation_and_topology();
+	test_esr_delayed_can_peer_sync();
+	test_ctrl_invalidation_vs_newer_override();
+	test_can_peer_ab_snapshot_power_loss_recovery();
 	if (g_failures > 0) {
 		fprintf(stderr, "batt_soc tests FAILED (%d failures)\n", g_failures);
 		return 1;
