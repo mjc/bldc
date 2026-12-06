@@ -21,9 +21,48 @@
 #define BATT_SOC_H_
 
 #include "datatypes.h"
+#include <stdbool.h>
 
+#define BATT_SOC_BOOT_SETTLE_S		1.5f
+#define BATT_SOC_BOOT_IDLE_THRESH_A	0.5f
+
+typedef enum {
+	BATT_SOC_POLICY_VOLTAGE_ONLY = 0,
+	BATT_SOC_POLICY_FULL_HYBRID,
+	BATT_SOC_POLICY_KNEE_ONLY,
+} batt_soc_policy_t;
+
+typedef struct {
+	float ah_left;
+	float ah_comp;
+	float ah_usable;
+	float soc;
+	float boot_settle_s;
+	bool boot_anchored;
+	bool initialized;
+	BATTERY_TYPE type;
+	int cells;
+	float ah_config;
+} batt_soc_state_t;
+
+batt_soc_policy_t batt_soc_chemistry_policy(BATTERY_TYPE type);
 float batt_soc_ocv_to_soc(BATTERY_TYPE type, float v_cell);
+float batt_soc_usable_ah(BATTERY_TYPE type, float si_battery_ah);
 float batt_soc_voltage_level(BATTERY_TYPE type, int cells, float si_battery_ah,
 		float v_in, float *wh_left);
+
+void batt_soc_init(batt_soc_state_t *st);
+void batt_soc_reset(batt_soc_state_t *st);
+// Override Coulomb charge fraction st->soc (Ah SoC in [0, 1]).
+void batt_soc_set_soc(batt_soc_state_t *st, float soc);
+// Step coulomb state. Caller provides pre-integrated delta_ah_net (independent
+// of dt); dt governs boot settle, voltage filtering, and rest dwell timers.
+void batt_soc_step(batt_soc_state_t *st, BATTERY_TYPE type, int cells,
+		float si_battery_ah, float v_in, float i_batt_tot, float delta_ah_net,
+		float dt, int batt_filter_const);
+// Returns Wh-weighted energy fraction in [0, 1] matching batt_soc_voltage_level(),
+// converting st->soc (Ah SoC) via the inverse OCV curve when initialized.
+float batt_soc_get_level(const batt_soc_state_t *st, BATTERY_TYPE type, int cells,
+		float si_battery_ah, float v_in, float *wh_left);
 
 #endif /* BATT_SOC_H_ */
