@@ -65,7 +65,9 @@ bool enc_abi_init(ABI_config_t *cfg) {
 	EXTI_InitStructure.EXTI_Mode = EXTI_Mode_Interrupt;
 	EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Rising;
 	EXTI_InitStructure.EXTI_LineCmd = ENABLE;
+	chSysLock();
 	EXTI_Init(&EXTI_InitStructure);
+	chSysUnlock();
 
 	return true;
 }
@@ -77,7 +79,9 @@ void enc_abi_deinit(ABI_config_t *cfg) {
 	EXTI_InitStructure.EXTI_Mode = EXTI_Mode_Interrupt;
 	EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Rising;
 	EXTI_InitStructure.EXTI_LineCmd = DISABLE;
+	chSysLock();
 	EXTI_Init(&EXTI_InitStructure);
+	chSysUnlock();
 
 	TIM_DeInit(cfg->timer);
 	palSetPadMode(cfg->A_gpio, cfg->A_pin, PAL_MODE_INPUT_PULLUP);
