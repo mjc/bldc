@@ -39,6 +39,7 @@ static volatile bool output_disabled_now = false;
 
 // Private functions
 static void output_vt_cb(void *arg);
+static bool app_uses_comm_uart(app_use app);
 
 const app_configuration* app_get_configuration(void) {
 	return &appconf;
@@ -66,6 +67,9 @@ void app_set_configuration(app_configuration *conf) {
 	bool uart_changed = conf->app_uart_baudrate != appconf.app_uart_baudrate ||
 			conf->permanent_uart_enabled != appconf.permanent_uart_enabled;
 
+	bool old_ext_imu = app_imu_is_external(appconf.imu_conf.type);
+	bool new_ext_imu = app_imu_is_external(conf->imu_conf.type);
+
 	appconf = *conf;
 
 	if (app_changed) {
@@ -78,6 +82,9 @@ void app_set_configuration(app_configuration *conf) {
 #ifdef APP_CUSTOM_TO_USE
 		app_custom_stop();
 #endif
+	} else if (!old_ext_imu && new_ext_imu) {
+		// Release shared COMM-header pins before imu_init() configures the external IMU bus.
+		app_uartcomm_stop(UART_PORT_COMM_HEADER);
 	}
 
 	if (!conf_general_permanent_nrf_found) {
@@ -158,6 +165,9 @@ void app_set_configuration(app_configuration *conf) {
 		default:
 			break;
 		}
+	} else if (old_ext_imu && !new_ext_imu && app_uses_comm_uart(appconf.app_to_use)) {
+		// External IMU stopped in imu_init(); resume the COMM-header UART if the active app uses it.
+		app_uartcomm_start(UART_PORT_COMM_HEADER);
 	}
 
 	app_ppm_configure(&appconf.app_ppm_conf);
@@ -211,6 +221,10 @@ bool app_is_output_disabled(void) {
 static void output_vt_cb(void *arg) {
 	(void)arg;
 	output_disabled_now = false;
+}
+
+static bool app_uses_comm_uart(app_use app) {
+	return app == APP_UART || app == APP_PPM_UART || app == APP_ADC_UART;
 }
 
 /**
