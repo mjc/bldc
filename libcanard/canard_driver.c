@@ -263,9 +263,14 @@ static void updateParamByName(uint8_t * name, float value)
  */
 static void write_app_config(void) {
 	app_configuration *appconf = mempools_alloc_appconf();
-	*appconf = *app_get_configuration();
-
 	mc_configuration *mcconf = mempools_alloc_mcconf();
+	if (!appconf || !mcconf) {
+		mempools_free_appconf(appconf);
+		mempools_free_mcconf(mcconf);
+		return;
+	}
+
+	*appconf = *app_get_configuration();
 	*mcconf = *mc_interface_get_configuration();
 
 	appconf->can_baud_rate = (uint8_t)getParamByName("can_baud_rate")->val;

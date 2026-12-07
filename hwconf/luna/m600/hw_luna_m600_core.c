@@ -476,6 +476,9 @@ void hw_recover_encoder_offset(void) {
 		if (m600_backup->encoder_offset_calibration_done && m600_backup->encoder_offset <= 360.0) {
 			//invalid offset found in flash, but there is a valid offset backed up. Use it.
 			mc_configuration *mcconf = mempools_alloc_mcconf();
+			if (!mcconf) {
+				return;
+			}
 			*mcconf = *mc_interface_get_configuration();
 
 			mcconf->foc_encoder_offset = m600_backup->encoder_offset;
@@ -506,8 +509,13 @@ static void terminal_cmd_m600_correct_encoder_offset(int argc, const char **argv
 	(void)argv;
 
 	mc_configuration *mcconf = mempools_alloc_mcconf();
-	*mcconf = *mc_interface_get_configuration();
 	mc_configuration *mcconf_old = mempools_alloc_mcconf();
+	if (!mcconf || !mcconf_old) {
+		mempools_free_mcconf(mcconf);
+		mempools_free_mcconf(mcconf_old);
+		return;
+	}
+	*mcconf = *mc_interface_get_configuration();
 	*mcconf_old = *mcconf;
 
 	float current = 15.0;
@@ -538,6 +546,9 @@ static void terminal_cmd_m600_correct_encoder_offset(int argc, const char **argv
 static void hw_override_pairing_done(void) {
 	if( app_get_configuration()->pairing_done == true) {
 		app_configuration *appconf = mempools_alloc_appconf();
+		if (!appconf) {
+			return;
+		}
 		*appconf = *app_get_configuration();
 		appconf->pairing_done = false;
 

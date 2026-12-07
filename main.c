@@ -374,16 +374,20 @@ int main(void) {
 
 	app_uartcomm_initialize();
 	app_configuration *appconf = mempools_alloc_appconf();
-	if (cfg_reset) {
-		confgenerator_set_defaults_appconf(appconf);
-		conf_general_store_app_configuration(appconf);
-	} else {
-		conf_general_read_app_configuration(appconf);
+	if (appconf) {
+		if (cfg_reset) {
+			confgenerator_set_defaults_appconf(appconf);
+			conf_general_store_app_configuration(appconf);
+		} else {
+			conf_general_read_app_configuration(appconf);
+		}
 	}
 
 	app_uartcomm_start(UART_PORT_BUILTIN);
 	app_uartcomm_start(UART_PORT_EXTRA_HEADER);
-	app_set_configuration(appconf);
+	if (appconf) {
+		app_set_configuration(appconf);
+	}
 
 	// This reads the appconf, that must be initialized first.
 #if CAN_ENABLE
@@ -413,7 +417,9 @@ int main(void) {
 	chThdCreateStatic(flash_integrity_check_thread_wa, sizeof(flash_integrity_check_thread_wa), LOWPRIO, flash_integrity_check_thread, NULL);
 
 	timeout_init();
-	timeout_configure(appconf->timeout_msec, appconf->timeout_brake_current, appconf->kill_sw_mode);
+	if (appconf) {
+		timeout_configure(appconf->timeout_msec, appconf->timeout_brake_current, appconf->kill_sw_mode);
+	}
 
 #if HAS_BLACKMAGIC
 	bm_init();
@@ -431,7 +437,7 @@ int main(void) {
 
 #ifdef CAN_ENABLE
 	// Transmit a CAN boot-frame to notify other nodes on the bus about it.
-	if (appconf->can_mode == CAN_MODE_VESC) {
+	if (appconf && appconf->can_mode == CAN_MODE_VESC) {
 		comm_can_transmit_eid(
 				app_get_configuration()->controller_id | (CAN_PACKET_NOTIFY_BOOT << 8),
 				(uint8_t *)HW_NAME, (strlen(HW_NAME) <= CAN_FRAME_MAX_PL_SIZE) ?

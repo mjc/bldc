@@ -569,6 +569,9 @@ bool hw_bbshd_has_fixed_throttle_level(void) {
 static void hw_override_pairing_done(void) {
 	if( app_get_configuration()->pairing_done == true) {
 		app_configuration *appconf = mempools_alloc_appconf();
+		if (!appconf) {
+			return;
+		}
 		*appconf = *app_get_configuration();
 		appconf->pairing_done = false;
 
