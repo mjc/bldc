@@ -54,6 +54,10 @@ static volatile int chuck_error = 0;
 static volatile chuk_config config;
 static volatile bool output_running = false;
 static volatile systime_t last_update_time;
+// DMA buffers for hardware I2C transfers; chuk_thread_wa lives in .ram4
+// (CCM SRAM), which STM32F4 DMA cannot access.
+static uint8_t chuk_i2c_rxbuf[10];
+static uint8_t chuk_i2c_txbuf[10];
 
 void app_nunchuk_configure(chuk_config *conf) {
 	config = *conf;
@@ -121,8 +125,6 @@ static THD_FUNCTION(chuk_thread, arg) {
 	chRegSetThreadName("Nunchuk i2c");
 	is_running = true;
 
-	uint8_t rxbuf[10];
-	uint8_t txbuf[10];
 	msg_t status = MSG_OK;
 	systime_t tmo = MS2ST(5);
 	i2caddr_t chuck_addr = 0x52;
@@ -140,26 +142,26 @@ static THD_FUNCTION(chuk_thread, arg) {
 			return;
 		}
 
-		txbuf[0] = 0xF0;
-		txbuf[1] = 0x55;
+		chuk_i2c_txbuf[0] = 0xF0;
+		chuk_i2c_txbuf[1] = 0x55;
 		i2cAcquireBus(&HW_I2C_DEV);
-		status = i2cMasterTransmitTimeout(&HW_I2C_DEV, chuck_addr, txbuf, 2, rxbuf, 0, tmo);
+		status = i2cMasterTransmitTimeout(&HW_I2C_DEV, chuck_addr, chuk_i2c_txbuf, 2, chuk_i2c_rxbuf, 0, tmo);
 		i2cReleaseBus(&HW_I2C_DEV);
 		is_ok = status == MSG_OK;
 
 		if (is_ok) {
-			txbuf[0] = 0xFB;
-			txbuf[1] = 0x00;
+			chuk_i2c_txbuf[0] = 0xFB;
+			chuk_i2c_txbuf[1] = 0x00;
 			i2cAcquireBus(&HW_I2C_DEV);
-			status = i2cMasterTransmitTimeout(&HW_I2C_DEV, chuck_addr, txbuf, 2, rxbuf, 0, tmo);
+			status = i2cMasterTransmitTimeout(&HW_I2C_DEV, chuck_addr, chuk_i2c_txbuf, 2, chuk_i2c_rxbuf, 0, tmo);
 			i2cReleaseBus(&HW_I2C_DEV);
 			is_ok = status == MSG_OK;
 		}
 
 		if (is_ok) {
-			txbuf[0] = 0x00;
+			chuk_i2c_txbuf[0] = 0x00;
 			i2cAcquireBus(&HW_I2C_DEV);
-			status = i2cMasterTransmitTimeout(&HW_I2C_DEV, chuck_addr, txbuf, 1, rxbuf, 0, tmo);
+			status = i2cMasterTransmitTimeout(&HW_I2C_DEV, chuck_addr, chuk_i2c_txbuf, 1, chuk_i2c_rxbuf, 0, tmo);
 			i2cReleaseBus(&HW_I2C_DEV);
 			is_ok = status == MSG_OK;
 		}
@@ -168,7 +170,7 @@ static THD_FUNCTION(chuk_thread, arg) {
 			chThdSleepMilliseconds(3);
 
 			i2cAcquireBus(&HW_I2C_DEV);
-			status = i2cMasterReceiveTimeout(&HW_I2C_DEV, chuck_addr, rxbuf, 6, tmo);
+			status = i2cMasterReceiveTimeout(&HW_I2C_DEV, chuck_addr, chuk_i2c_rxbuf, 6, tmo);
 			i2cReleaseBus(&HW_I2C_DEV);
 			is_ok = status == MSG_OK;
 		}
@@ -178,22 +180,22 @@ static THD_FUNCTION(chuk_thread, arg) {
 			int same = 1;
 
 			for (int i = 0;i < 6;i++) {
-				if (last_buffer[i] != rxbuf[i]) {
+				if (last_buffer[i] != chuk_i2c_rxbuf[i]) {
 					same = 0;
 				}
 			}
 
-			memcpy(last_buffer, rxbuf, 6);
+			memcpy(last_buffer, chuk_i2c_rxbuf, 6);
 
 			if (!same) {
 				chuck_error = 0;
-				chuck_d_tmp.js_x = rxbuf[0];
-				chuck_d_tmp.js_y = rxbuf[1];
-				chuck_d_tmp.acc_x = (rxbuf[2] << 2) | ((rxbuf[5] >> 2) & 3);
-				chuck_d_tmp.acc_y = (rxbuf[3] << 2) | ((rxbuf[5] >> 4) & 3);
-				chuck_d_tmp.acc_z = (rxbuf[4] << 2) | ((rxbuf[5] >> 6) & 3);
-				chuck_d_tmp.bt_z = !((rxbuf[5] >> 0) & 1);
-				chuck_d_tmp.bt_c = !((rxbuf[5] >> 1) & 1);
+				chuck_d_tmp.js_x = chuk_i2c_rxbuf[0];
+				chuck_d_tmp.js_y = chuk_i2c_rxbuf[1];
+				chuck_d_tmp.acc_x = (chuk_i2c_rxbuf[2] << 2) | ((chuk_i2c_rxbuf[5] >> 2) & 3);
+				chuck_d_tmp.acc_y = (chuk_i2c_rxbuf[3] << 2) | ((chuk_i2c_rxbuf[5] >> 4) & 3);
+				chuck_d_tmp.acc_z = (chuk_i2c_rxbuf[4] << 2) | ((chuk_i2c_rxbuf[5] >> 6) & 3);
+				chuck_d_tmp.bt_z = !((chuk_i2c_rxbuf[5] >> 0) & 1);
+				chuck_d_tmp.bt_c = !((chuk_i2c_rxbuf[5] >> 1) & 1);
 				chuck_d_tmp.rev_has_state = false;
 				chuck_d_tmp.is_rev = false;
 
