@@ -1,0 +1,803 @@
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "ch.h"
+#include "hal.h"
+#include "datatypes.h"
+
+/* Skip unrelated firmware headers included by lispif_c_lib.c; stub only what it uses. */
+#define HW_H_
+#define PACKET_H_
+#define MC_INTERFACE_H_
+#define COMMANDS_H_
+#define COMM_CAN_H_
+#define LISPBM_H_
+#define UTILS_H_
+#define WORKER_H_
+#define APP_H_
+#define MEMPOOLS_H_
+#define IMU_IMU_H_
+#define TERMINAL_H_
+#define TIMEOUT_H_
+#define CONF_CUSTOM_H_
+#define TIMER_H_
+#define AHRS_h
+#define ENCODER_ENCODER_H_
+#define CONF_GENERAL_H_
+#define SERVO_DEC_H_
+#define DRIVER_PWM_SERVO_H_
+#define FLASH_HELPER_H_
+#define MCPWM_FOC_H_
+#define SHUTDOWN_H_
+
+/* Minimal LispBM types and symbols referenced by lispif_c_lib.c */
+typedef uint32_t lbm_value;
+typedef uint32_t lbm_type;
+typedef uint32_t lbm_cid;
+typedef uint32_t lbm_uint;
+typedef int32_t  lbm_int;
+typedef float    lbm_float;
+
+typedef struct {
+	uint8_t *buf;
+	lbm_uint buf_size;
+	lbm_uint buf_pos;
+} lbm_flat_value_t;
+
+typedef struct {
+	lbm_uint size;
+	lbm_uint *data;
+} lbm_array_header_t;
+
+typedef lbm_value (*extension_fptr)(lbm_value *, lbm_uint);
+
+#define SYM_TRUE        1U
+#define SYM_EERROR      2U
+#define ENC_SYM_NIL     0U
+#define ENC_SYM_TRUE    1U
+#define ENC_SYM_TERROR  3U
+#define ENC_SYM_EERROR  2U
+#define ENC_SYM_MERROR  4U
+#define EVAL_CPS_STATE_PAUSED 1
+
+typedef struct {
+	void(*send_func)(unsigned char *data, unsigned int len);
+	void(*process_func)(unsigned char *data, unsigned int len);
+	unsigned int rx_read_ptr;
+	unsigned int rx_write_ptr;
+	int bytes_left;
+	unsigned char rx_buffer[520];
+	unsigned char tx_buffer[520];
+} PACKET_STATE_t;
+
+static int stub_lbm_get_eval_state(void) { return 0; }
+#define lbm_get_eval_state stub_lbm_get_eval_state
+
+static lbm_value lbm_enc_sym(lbm_uint s) { return s; }
+static lbm_uint lbm_car(lbm_value v) { return v; }
+static lbm_value lbm_cdr(lbm_value v) { return v; }
+static lbm_value lbm_cons(lbm_value a, lbm_value b) { (void)a; return b; }
+static lbm_value lbm_list_destructive_reverse(lbm_value v) { return v; }
+static bool lbm_is_array_r(lbm_value v) { (void)v; return false; }
+static bool lbm_is_cons(lbm_value v) { (void)v; return false; }
+static bool lbm_is_number(lbm_value v) { (void)v; return false; }
+static bool lbm_is_char(lbm_value v) { (void)v; return false; }
+static bool lbm_is_symbol(lbm_value v) { (void)v; return false; }
+static bool lbm_is_symbol_nil(lbm_value v) { return v == ENC_SYM_NIL; }
+static bool lbm_is_symbol_true(lbm_value v) { return v == ENC_SYM_TRUE; }
+static lbm_value lbm_enc_i(lbm_int x) { return (lbm_value)x; }
+static lbm_value lbm_enc_u(lbm_uint x) { return x; }
+static lbm_value lbm_enc_char(uint8_t x) { return x; }
+static lbm_value lbm_enc_float(float f) { (void)f; return 0; }
+static lbm_value lbm_enc_u32(uint32_t u) { return u; }
+static lbm_value lbm_enc_i32(int32_t i) { return (lbm_value)i; }
+static float lbm_dec_as_float(lbm_value v) { (void)v; return 0.0f; }
+static uint32_t lbm_dec_as_u32(lbm_value v) { return v; }
+static int32_t lbm_dec_as_i32(lbm_value v) { return (int32_t)v; }
+static uint8_t lbm_dec_char(lbm_value v) { return (uint8_t)v; }
+static char *lbm_dec_str(lbm_value v) { (void)v; return NULL; }
+static lbm_uint lbm_dec_sym(lbm_value v) { return v; }
+static bool lbm_heap_allocate_array(lbm_value *v, lbm_uint n) { (void)v; (void)n; return false; }
+static bool lbm_add_extension(char *s, extension_fptr f) { (void)s; (void)f; return false; }
+static void lbm_block_ctx_from_extension(void) {}
+static bool lbm_unblock_ctx(lbm_cid c, lbm_flat_value_t *f) { (void)c; (void)f; return false; }
+static bool lbm_unblock_ctx_unboxed(lbm_cid c, lbm_value v) { (void)c; (void)v; return false; }
+static lbm_cid lbm_get_current_cid(void) { return 0; }
+static int lbm_set_error_reason(char *s) { (void)s; return 1; }
+static void lbm_pause_eval_with_gc(uint32_t n) { (void)n; }
+static void lbm_continue_eval(void) {}
+static int lbm_send_message(lbm_cid c, lbm_value m) { (void)c; (void)m; return 0; }
+static int lbm_add_symbol_const(const char *s, lbm_uint *id) { (void)s; (void)id; return 0; }
+static int lbm_get_symbol_by_name(const char *s, lbm_uint *id) { (void)s; (void)id; return 0; }
+static bool lbm_start_flatten(lbm_flat_value_t *v, size_t n) { (void)v; (void)n; return false; }
+static bool lbm_finish_flatten(lbm_flat_value_t *v) { (void)v; return false; }
+static bool f_b(lbm_flat_value_t *v, uint8_t b) { (void)v; (void)b; return false; }
+static bool f_cons(lbm_flat_value_t *v) { (void)v; return false; }
+static bool f_float(lbm_flat_value_t *v, float f) { (void)v; (void)f; return false; }
+static bool f_i(lbm_flat_value_t *v, lbm_int i) { (void)v; (void)i; return false; }
+static bool f_i32(lbm_flat_value_t *v, int32_t w) { (void)v; (void)w; return false; }
+static bool f_i64(lbm_flat_value_t *v, int64_t w) { (void)v; (void)w; return false; }
+static bool f_lbm_array(lbm_flat_value_t *v, uint32_t n, uint8_t *d) { (void)v; (void)n; (void)d; return false; }
+static bool f_sym(lbm_flat_value_t *v, lbm_uint s) { (void)v; (void)s; return false; }
+static bool f_u32(lbm_flat_value_t *v, uint32_t w) { (void)v; (void)w; return false; }
+static bool f_u64(lbm_flat_value_t *v, uint64_t w) { (void)v; (void)w; return false; }
+
+#include "lispif.h"
+
+/* Hardware/driver/firmware macros & stubs required by lispif_c_lib.c */
+#define UTILS_AGE_S(t)              ((float)(t) * 0.0001f)
+#define ADC_VOLTS(x)                ((void)(x), 0.0f)
+#define ADC_IND_EXT                 0
+#define ADC_IND_EXT2                1
+#define HW_HALL_ENC_GPIO1           GPIOA
+#define HW_HALL_ENC_PIN1            0
+#define HW_HALL_ENC_GPIO2           GPIOA
+#define HW_HALL_ENC_PIN2            1
+#define HW_HALL_ENC_GPIO3           GPIOA
+#define HW_HALL_ENC_PIN3            2
+#define HW_UART_TX_PORT             GPIOA
+#define HW_UART_TX_PIN              9
+#define HW_UART_RX_PORT             GPIOA
+#define HW_UART_RX_PIN              10
+#define HW_UART_GPIO_AF             7
+static usart_stub_t stub_usart = {0};
+static SerialDriver stub_uart_dev = { .oqueue = 0, .usart = &stub_usart };
+#define HW_UART_DEV                 stub_uart_dev
+#define SHUTDOWN_SET_SAMPLING_DISABLED(d) ((void)(d))
+#define __NOP()                     ((void)0)
+
+static bool utils_is_func_valid(void *f) { return f != NULL; }
+static void utils_truncate_number_int(int *v, int min, int max) {
+	if (*v < min) *v = min;
+	if (*v > max) *v = max;
+}
+static void utils_sys_lock_cnt(void) {}
+static void utils_sys_unlock_cnt(void) {}
+
+static int commands_printf_lisp(const char *fmt, ...) { (void)fmt; return 0; }
+static void commands_process_packet(unsigned char *d, unsigned int l, void(*r)(unsigned char*, unsigned int)) { (void)d; (void)l; (void)r; }
+static void commands_send_app_data(unsigned char *d, unsigned int l) { (void)d; (void)l; }
+static bool commands_set_app_data_handler(void (*f)(unsigned char*, unsigned int)) { (void)f; return true; }
+static void commands_init_plot(const char *n, const char *x) { (void)n; (void)x; }
+static void commands_plot_add_graph(const char *n) { (void)n; }
+static void commands_plot_set_graph(int g) { (void)g; }
+static void commands_send_plot_points(float x, float y) { (void)x; (void)y; }
+static void commands_unregister_reply_func(void(*r)(unsigned char*, unsigned int)) { (void)r; }
+static void commands_apply_mcconf_hw_limits(mc_configuration *c) { (void)c; }
+static void commands_apply_appconf_hw_limits(app_configuration *c) { (void)c; }
+
+static void comm_can_set_sid_rx_callback(bool (*p)(uint32_t, uint8_t*, uint8_t)) { (void)p; }
+static void comm_can_set_eid_rx_callback(bool (*p)(uint32_t, uint8_t*, uint8_t)) { (void)p; }
+static void comm_can_transmit_sid(uint32_t id, const uint8_t *d, uint8_t l) { (void)id; (void)d; (void)l; }
+static void comm_can_transmit_eid(uint32_t id, const uint8_t *d, uint8_t l) { (void)id; (void)d; (void)l; }
+static void comm_can_send_buffer(uint8_t id, uint8_t *d, unsigned int l, uint8_t s) { (void)id; (void)d; (void)l; (void)s; }
+static void comm_can_set_duty(uint8_t id, float v) { (void)id; (void)v; }
+static void comm_can_set_current(uint8_t id, float v) { (void)id; (void)v; }
+static void comm_can_set_current_off_delay(uint8_t id, float v, float d) { (void)id; (void)v; (void)d; }
+static void comm_can_set_current_brake(uint8_t id, float v) { (void)id; (void)v; }
+static void comm_can_set_rpm(uint8_t id, float v) { (void)id; (void)v; }
+static void comm_can_set_pos(uint8_t id, float v) { (void)id; (void)v; }
+static void comm_can_set_current_rel(uint8_t id, float v) { (void)id; (void)v; }
+static void comm_can_set_current_rel_off_delay(uint8_t id, float v, float d) { (void)id; (void)v; (void)d; }
+static void comm_can_set_current_brake_rel(uint8_t id, float v) { (void)id; (void)v; }
+static bool comm_can_ping(uint8_t id, HW_TYPE *t) { (void)id; (void)t; return false; }
+static can_status_msg *comm_can_get_status_msg_index(int i) { (void)i; return NULL; }
+static can_status_msg *comm_can_get_status_msg_id(int i) { (void)i; return NULL; }
+static can_status_msg_2 *comm_can_get_status_msg_2_index(int i) { (void)i; return NULL; }
+static can_status_msg_2 *comm_can_get_status_msg_2_id(int i) { (void)i; return NULL; }
+static can_status_msg_3 *comm_can_get_status_msg_3_index(int i) { (void)i; return NULL; }
+static can_status_msg_3 *comm_can_get_status_msg_3_id(int i) { (void)i; return NULL; }
+static can_status_msg_4 *comm_can_get_status_msg_4_index(int i) { (void)i; return NULL; }
+static can_status_msg_4 *comm_can_get_status_msg_4_id(int i) { (void)i; return NULL; }
+static can_status_msg_5 *comm_can_get_status_msg_5_index(int i) { (void)i; return NULL; }
+static can_status_msg_5 *comm_can_get_status_msg_5_id(int i) { (void)i; return NULL; }
+static can_status_msg_6 *comm_can_get_status_msg_6_index(int i) { (void)i; return NULL; }
+static can_status_msg_6 *comm_can_get_status_msg_6_id(int i) { (void)i; return NULL; }
+
+static mc_configuration stub_mcconf;
+static app_configuration stub_appconf;
+static gnss_data stub_gnss;
+
+static const volatile mc_configuration *mc_interface_get_configuration(void) { return &stub_mcconf; }
+static int mc_interface_motor_now(void) { return 1; }
+static void mc_interface_select_motor_thread(int m) { (void)m; }
+static int mc_interface_get_motor_thread(void) { return 1; }
+static bool mc_interface_dccal_done(void) { return true; }
+static void mc_interface_set_pwm_callback(void (*f)(void)) { (void)f; }
+static mc_fault_code mc_interface_get_fault(void) { return FAULT_CODE_NONE; }
+static const char *mc_interface_fault_to_string(mc_fault_code f) { (void)f; return ""; }
+static void mc_interface_set_duty(float v) { (void)v; }
+static void mc_interface_set_duty_noramp(float v) { (void)v; }
+static void mc_interface_set_pid_speed(float v) { (void)v; }
+static void mc_interface_set_pid_pos(float v) { (void)v; }
+static void mc_interface_set_current(float v) { (void)v; }
+static void mc_interface_set_brake_current(float v) { (void)v; }
+static void mc_interface_set_current_rel(float v) { (void)v; }
+static void mc_interface_set_brake_current_rel(float v) { (void)v; }
+static void mc_interface_set_handbrake(float v) { (void)v; }
+static void mc_interface_set_handbrake_rel(float v) { (void)v; }
+static int mc_interface_set_tachometer_value(int v) { return v; }
+static void mc_interface_release_motor(void) {}
+static bool mc_interface_wait_for_motor_release(float s) { (void)s; return true; }
+static float mc_interface_get_duty_cycle_now(void) { return 0.0f; }
+static float mc_interface_get_sampling_frequency_now(void) { return 0.0f; }
+static float mc_interface_get_rpm(void) { return 0.0f; }
+static float mc_interface_get_amp_hours(bool r) { (void)r; return 0.0f; }
+static float mc_interface_get_amp_hours_charged(bool r) { (void)r; return 0.0f; }
+static float mc_interface_get_watt_hours(bool r) { (void)r; return 0.0f; }
+static float mc_interface_get_watt_hours_charged(bool r) { (void)r; return 0.0f; }
+static float mc_interface_get_tot_current(void) { return 0.0f; }
+static float mc_interface_get_tot_current_filtered(void) { return 0.0f; }
+static float mc_interface_get_tot_current_directional(void) { return 0.0f; }
+static float mc_interface_get_tot_current_directional_filtered(void) { return 0.0f; }
+static float mc_interface_get_tot_current_in(void) { return 0.0f; }
+static float mc_interface_get_tot_current_in_filtered(void) { return 0.0f; }
+static float mc_interface_get_input_voltage_filtered(void) { return 0.0f; }
+static int mc_interface_get_tachometer_value(bool r) { (void)r; return 0; }
+static int mc_interface_get_tachometer_abs_value(bool r) { (void)r; return 0; }
+static float mc_interface_get_pid_pos_set(void) { return 0.0f; }
+static float mc_interface_get_pid_pos_now(void) { return 0.0f; }
+static void mc_interface_update_pid_pos_offset(float a, bool s) { (void)a; (void)s; }
+static float mc_interface_temp_fet_filtered(void) { return 0.0f; }
+static float mc_interface_temp_motor_filtered(void) { return 0.0f; }
+static float mc_interface_get_battery_level(float *w) { (void)w; return 0.0f; }
+static float mc_interface_get_speed(void) { return 0.0f; }
+static float mc_interface_get_distance(void) { return 0.0f; }
+static float mc_interface_get_distance_abs(void) { return 0.0f; }
+static uint64_t mc_interface_get_odometer(void) { return 0; }
+static void mc_interface_set_odometer(uint64_t o) { (void)o; }
+static void mc_interface_set_current_off_delay(float c) { (void)c; }
+static float mc_interface_stat_speed_avg(void) { return 0.0f; }
+static float mc_interface_stat_speed_max(void) { return 0.0f; }
+static float mc_interface_stat_power_avg(void) { return 0.0f; }
+static float mc_interface_stat_power_max(void) { return 0.0f; }
+static float mc_interface_stat_current_avg(void) { return 0.0f; }
+static float mc_interface_stat_current_max(void) { return 0.0f; }
+static float mc_interface_stat_temp_mosfet_avg(void) { return 0.0f; }
+static float mc_interface_stat_temp_mosfet_max(void) { return 0.0f; }
+static float mc_interface_stat_temp_motor_avg(void) { return 0.0f; }
+static float mc_interface_stat_temp_motor_max(void) { return 0.0f; }
+static float mc_interface_stat_count_time(void) { return 0.0f; }
+static void mc_interface_stat_reset(void) {}
+static volatile gnss_data *mc_interface_gnss(void) { return &stub_gnss; }
+static void mc_interface_set_openloop_current(float c, float r) { (void)c; (void)r; }
+static void mc_interface_set_openloop_phase(float c, float p) { (void)c; (void)p; }
+static void mc_interface_set_openloop_duty(float d, float r) { (void)d; (void)r; }
+static void mc_interface_set_openloop_duty_phase(float d, float p) { (void)d; (void)p; }
+
+static const app_configuration *app_get_configuration(void) { return &stub_appconf; }
+static void app_set_configuration(app_configuration *c) { (void)c; }
+static float app_nunchuk_get_decoded_x(void) { return 0.0f; }
+static float app_nunchuk_get_decoded_y(void) { return 0.0f; }
+static bool app_nunchuk_get_bt_c(void) { return false; }
+static bool app_nunchuk_get_bt_z(void) { return false; }
+static bool app_nunchuk_get_is_rev(void) { return false; }
+static float app_nunchuk_get_update_age(void) { return 0.0f; }
+static bool app_is_output_disabled(void) { return false; }
+
+static mc_configuration *mempools_alloc_mcconf(void) { return &stub_mcconf; }
+static void mempools_free_mcconf(mc_configuration *c) { (void)c; }
+static app_configuration *mempools_alloc_appconf(void) { return &stub_appconf; }
+static void mempools_free_appconf(app_configuration *c) { (void)c; }
+
+static bool conf_general_read_eeprom_var_custom(eeprom_var *v, int a) { (void)v; (void)a; return false; }
+static bool conf_general_store_eeprom_var_custom(eeprom_var *v, int a) { (void)v; (void)a; return false; }
+static void conf_general_read_app_configuration(app_configuration *c) { (void)c; }
+static bool conf_general_store_app_configuration(app_configuration *c) { (void)c; return true; }
+static bool conf_general_store_mc_configuration(mc_configuration *c, bool p) { (void)c; (void)p; return true; }
+static bool conf_general_store_backup_data(void) { return true; }
+
+static void conf_custom_add_config(int (*a)(uint8_t*, bool), bool (*b)(uint8_t*), int (*c)(uint8_t**)) { (void)a; (void)b; (void)c; }
+static void conf_custom_clear_configs(void) {}
+
+static bool imu_startup_done(void) { return true; }
+static float imu_get_roll(void) { return 0.0f; }
+static float imu_get_pitch(void) { return 0.0f; }
+static float imu_get_yaw(void) { return 0.0f; }
+static void imu_get_rpy(float *v) { (void)v; }
+static void imu_get_accel(float *v) { (void)v; }
+static void imu_get_gyro(float *v) { (void)v; }
+static void imu_get_mag(float *v) { (void)v; }
+static void imu_derotate(const float *i, float *o) { (void)i; (void)o; }
+static void imu_get_accel_derotated(float *v) { (void)v; }
+static void imu_get_gyro_derotated(float *v) { (void)v; }
+static void imu_get_quaternions(float *v) { (void)v; }
+static void imu_get_calibration(float y, float *c) { (void)y; (void)c; }
+static void imu_set_yaw(float y) { (void)y; }
+static void imu_set_read_callback(void (*f)(float*, float*, float*, float)) { (void)f; }
+
+static void ahrs_init_attitude_info(ATTITUDE_INFO *a) { (void)a; }
+static void ahrs_update_initial_orientation(const float *a, const float *m, ATTITUDE_INFO *i) { (void)a; (void)m; (void)i; }
+static void ahrs_update_mahony_imu(const float *g, const float *a, float dt, ATTITUDE_INFO *i) { (void)g; (void)a; (void)dt; (void)i; }
+static void ahrs_update_madgwick_imu(const float *g, const float *a, float dt, ATTITUDE_INFO *i) { (void)g; (void)a; (void)dt; (void)i; }
+static float ahrs_get_roll(const ATTITUDE_INFO *a) { (void)a; return 0.0f; }
+static float ahrs_get_pitch(const ATTITUDE_INFO *a) { (void)a; return 0.0f; }
+static float ahrs_get_yaw(const ATTITUDE_INFO *a) { (void)a; return 0.0f; }
+
+static void encoder_set_custom_callbacks(float (*a)(void), bool (*b)(void), char* (*c)(void)) { (void)a; (void)b; (void)c; }
+static void terminal_register_command_callback(const char *c, const char *h, const char *a, void (*cb)(int, const char**)) { (void)c; (void)h; (void)a; (void)cb; }
+static void terminal_unregister_callback(void (*cb)(int, const char**)) { (void)cb; }
+static void timeout_reset(void) {}
+static bool timeout_has_timeout(void) { return false; }
+static float timeout_secs_since_update(void) { return 0.0f; }
+static uint32_t timer_time_now(void) { return 0; }
+static float timer_seconds_elapsed_since(uint32_t t) { (void)t; return 0.0f; }
+static void timer_sleep(float s) { (void)s; }
+static void worker_execute(void (*f)(void*), void *a) { (void)f; (void)a; }
+static void servodec_init(void (*f)(void)) { (void)f; }
+static bool servodec_is_running(void) { return false; }
+static void servodec_set_pulse_options(float a, float b, bool c) { (void)a; (void)b; (void)c; }
+static float servodec_get_servo(int n) { (void)n; return 0.0f; }
+static uint32_t servodec_get_time_since_update(void) { return 0; }
+static void pwm_servo_stop(void) {}
+static bool flash_helper_read_nvm(uint8_t *v, unsigned int l, unsigned int a) { (void)v; (void)l; (void)a; return false; }
+static bool flash_helper_write_nvm(uint8_t *v, unsigned int l, unsigned int a) { (void)v; (void)l; (void)a; return false; }
+static bool flash_helper_wipe_nvm(void) { return false; }
+static float mcpwm_foc_get_id_filter(void) { return 0.0f; }
+static float mcpwm_foc_get_iq_filter(void) { return 0.0f; }
+static float mcpwm_foc_get_vd(void) { return 0.0f; }
+static float mcpwm_foc_get_vq(void) { return 0.0f; }
+static bool mcpwm_foc_beep(float a, float b, float c) { (void)a; (void)b; (void)c; return false; }
+static bool mcpwm_foc_play_tone(int a, float b, float c) { (void)a; (void)b; (void)c; return false; }
+static void mcpwm_foc_stop_audio(bool a) { (void)a; }
+static bool mcpwm_foc_set_audio_sample_table(int a, const float *b, int c) { (void)a; (void)b; (void)c; return false; }
+static const float *mcpwm_foc_get_audio_sample_table(int a) { (void)a; return NULL; }
+static bool mcpwm_foc_play_audio_samples(const int8_t *a, int b, float c, float d) { (void)a; (void)b; (void)c; (void)d; return false; }
+static void mcpwm_foc_set_fw_override(float c) { (void)c; }
+static float utils_map(float x, float imin, float imax, float omin, float omax) {
+	return (x - imin) * (omax - omin) / (imax - imin) + omin;
+}
+bool lispif_symbol_to_io(lbm_uint s, stm32_gpio_t **g, uint32_t *p) { (void)s; (void)g; (void)p; return false; }
+
+/* Tracked allocator & ChibiOS pthread runtime verifying thread-exit/wait/free ordering */
+#define MAX_TRACKED_ALLOCS 256
+
+typedef struct {
+	void *ptr;
+	size_t size;
+	bool in_use;
+	bool is_thread_mem;
+	bool ch_wait_returned;
+} tracked_alloc_t;
+
+static pthread_mutex_t g_alloc_mtx = PTHREAD_MUTEX_INITIALIZER;
+static tracked_alloc_t g_allocs[MAX_TRACKED_ALLOCS];
+static int g_active_allocs = 0;
+static int g_total_waits = 0;
+static int g_fail_alloc_countdown = -1;
+
+static void *lbm_malloc_reserve(size_t size) {
+	pthread_mutex_lock(&g_alloc_mtx);
+	if (g_fail_alloc_countdown == 0) {
+		g_fail_alloc_countdown = -1;
+		pthread_mutex_unlock(&g_alloc_mtx);
+		return NULL;
+	}
+	if (g_fail_alloc_countdown > 0) {
+		g_fail_alloc_countdown--;
+	}
+
+	void *p = calloc(1, size);
+	assert(p != NULL);
+	int slot = -1;
+	for (int i = 0; i < MAX_TRACKED_ALLOCS; i++) {
+		if (!g_allocs[i].in_use) {
+			slot = i;
+			break;
+		}
+	}
+	assert(slot >= 0);
+	g_allocs[slot].ptr = p;
+	g_allocs[slot].size = size;
+	g_allocs[slot].in_use = true;
+	g_allocs[slot].is_thread_mem = false;
+	g_allocs[slot].ch_wait_returned = false;
+	g_active_allocs++;
+	pthread_mutex_unlock(&g_alloc_mtx);
+	return p;
+}
+
+static void lbm_free(void *ptr) {
+	if (!ptr) {
+		return;
+	}
+
+	pthread_mutex_lock(&g_alloc_mtx);
+	int slot = -1;
+	for (int i = 0; i < MAX_TRACKED_ALLOCS; i++) {
+		if (g_allocs[i].in_use && g_allocs[i].ptr == ptr) {
+			slot = i;
+			break;
+		}
+	}
+	assert(slot >= 0 && "lbm_free called on untracked or already-freed pointer");
+
+	if (g_allocs[slot].is_thread_mem) {
+		thread_t *tp = (thread_t *)ptr;
+		assert(atomic_load(&tp->p_state) == CH_STATE_FINAL &&
+			"w_mem freed before thread reached CH_STATE_FINAL");
+		assert(g_allocs[slot].ch_wait_returned &&
+			"w_mem freed before chThdWait() returned");
+	}
+
+	g_allocs[slot].in_use = false;
+	g_active_allocs--;
+	pthread_mutex_unlock(&g_alloc_mtx);
+
+	free(ptr);
+}
+
+static _Thread_local thread_t *tls_self = NULL;
+static thread_t g_main_thread = {
+	.mtx = PTHREAD_MUTEX_INITIALIZER,
+	.cond = PTHREAD_COND_INITIALIZER,
+	.p_state = CH_STATE_CURRENT,
+	.p_flags = 0,
+	.p_name = "main",
+	.fn = NULL,
+	.arg = NULL,
+};
+
+static void *pthread_trampoline(void *raw) {
+	thread_t *tp = (thread_t *)raw;
+	tls_self = tp;
+
+	tp->fn(tp->arg);
+
+	/* Simulate ChibiOS chThdExit() running on tp's own stack / thread_t */
+	usleep(200);
+	assert(atomic_load(&tp->p_state) == CH_STATE_CURRENT);
+	(void)atomic_load(&tp->p_flags);
+
+	pthread_mutex_lock(&tp->mtx);
+	atomic_store(&tp->p_state, CH_STATE_FINAL);
+	pthread_cond_broadcast(&tp->cond);
+	pthread_mutex_unlock(&tp->mtx);
+	return NULL;
+}
+
+thread_t *chThdCreateStatic(void *wsp, size_t size, tprio_t prio, tfunc_t pf, void *arg) {
+	(void)prio;
+	assert(wsp != NULL);
+	assert(size >= sizeof(thread_t));
+
+	pthread_mutex_lock(&g_alloc_mtx);
+	int slot = -1;
+	for (int i = 0; i < MAX_TRACKED_ALLOCS; i++) {
+		if (g_allocs[i].in_use && g_allocs[i].ptr == wsp) {
+			slot = i;
+			break;
+		}
+	}
+	assert(slot >= 0);
+	g_allocs[slot].is_thread_mem = true;
+	g_allocs[slot].ch_wait_returned = false;
+	pthread_mutex_unlock(&g_alloc_mtx);
+
+	thread_t *tp = (thread_t *)wsp;
+	pthread_mutex_init(&tp->mtx, NULL);
+	pthread_cond_init(&tp->cond, NULL);
+	atomic_store(&tp->p_state, CH_STATE_CURRENT);
+	atomic_store(&tp->p_flags, 0U);
+	tp->p_name = NULL;
+	tp->fn = pf;
+	tp->arg = arg;
+
+	int rc = pthread_create(&tp->pt, NULL, pthread_trampoline, tp);
+	assert(rc == 0);
+	return tp;
+}
+
+thread_t *chThdGetSelfX(void) {
+	return tls_self ? tls_self : &g_main_thread;
+}
+
+void chRegSetThreadName(const char *name) {
+	chThdGetSelfX()->p_name = name;
+}
+
+void chThdTerminate(thread_t *tp) {
+	atomic_fetch_or(&tp->p_flags, CH_FLAG_TERMINATE);
+}
+
+bool chThdTerminatedX(thread_t *tp) {
+	return atomic_load(&tp->p_state) == CH_STATE_FINAL;
+}
+
+bool chThdShouldTerminateX(void) {
+	return (atomic_load(&chThdGetSelfX()->p_flags) & CH_FLAG_TERMINATE) != 0U;
+}
+
+msg_t chThdWait(thread_t *tp) {
+	assert(tp != NULL);
+	assert(tp != chThdGetSelfX());
+
+	pthread_mutex_lock(&tp->mtx);
+	while (atomic_load(&tp->p_state) != CH_STATE_FINAL) {
+		pthread_cond_wait(&tp->cond, &tp->mtx);
+	}
+	pthread_mutex_unlock(&tp->mtx);
+
+	int rc = pthread_join(tp->pt, NULL);
+	assert(rc == 0);
+	pthread_cond_destroy(&tp->cond);
+	pthread_mutex_destroy(&tp->mtx);
+
+	pthread_mutex_lock(&g_alloc_mtx);
+	int slot = -1;
+	for (int i = 0; i < MAX_TRACKED_ALLOCS; i++) {
+		if (g_allocs[i].in_use && g_allocs[i].ptr == (void *)tp) {
+			slot = i;
+			break;
+		}
+	}
+	assert(slot >= 0);
+	assert(g_allocs[slot].is_thread_mem);
+	assert(!g_allocs[slot].ch_wait_returned && "chThdWait called twice on same thread");
+	g_allocs[slot].ch_wait_returned = true;
+	g_total_waits++;
+	pthread_mutex_unlock(&g_alloc_mtx);
+
+	return MSG_OK;
+}
+
+void chThdSleepMilliseconds(uint32_t ms) { usleep(ms * 1000U); }
+void chThdSleepMicroseconds(uint32_t us) { usleep(us); }
+void chThdSleep(systime_t ticks) { usleep(ticks * 100U); }
+void chThdSetPriority(tprio_t prio) { (void)prio; }
+systime_t chVTGetSystemTimeX(void) { return 0; }
+void chSysLock(void) {}
+void chSysUnlock(void) {}
+
+/* Include the real implementation under test (ignore 32-bit Thumb cast in ext_load/unload on 64-bit host). */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
+#pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
+#include "lispif_c_lib.c"
+#pragma GCC diagnostic pop
+
+void packet_init(void (*s)(unsigned char*, unsigned int), void (*p)(unsigned char*, unsigned int), PACKET_STATE_t *st) { (void)s; (void)p; (void)st; }
+void packet_reset(PACKET_STATE_t *st) { (void)st; }
+void packet_process_byte(uint8_t rx, PACKET_STATE_t *st) { (void)rx; (void)st; }
+void packet_send_packet(unsigned char *d, unsigned int l, PACKET_STATE_t *st) { (void)d; (void)l; (void)st; }
+
+/* Test workers and helpers */
+static void quick_exit_worker(void *arg) {
+	atomic_int *ran = (atomic_int *)arg;
+	atomic_fetch_add(ran, 1);
+}
+
+static void loop_until_terminate_worker(void *arg) {
+	atomic_int *started = (atomic_int *)arg;
+	atomic_store(started, 1);
+	while (!lib_should_terminate()) {
+		usleep(500);
+	}
+}
+
+typedef struct {
+	lib_thread thd;
+	atomic_int started;
+	int stop_calls;
+} mock_lib_ctx;
+
+static void mock_lib_stop(void *arg) {
+	mock_lib_ctx *ctx = (mock_lib_ctx *)arg;
+	ctx->stop_calls++;
+	lib_request_terminate(ctx->thd);
+}
+
+static void test_natural_exit_and_reap(void) {
+	atomic_int ran = 0;
+	int waits_before = g_total_waits;
+
+	lib_thread thd = lispif_spawn(quick_exit_worker, 1024, "quick", &ran);
+	assert(thd != NULL);
+
+	/* Wait until thread reaches CH_STATE_FINAL; w_mem and info must still be live until reaped. */
+	for (int i = 0; i < 200; i++) {
+		pthread_mutex_lock(&g_alloc_mtx);
+		int active = g_active_allocs;
+		pthread_mutex_unlock(&g_alloc_mtx);
+		assert(active == 2);
+		chMtxLock(&lib_thd_mutex);
+		bool done = lib_threads_head && chThdTerminatedX(lib_threads_head->thd);
+		chMtxUnlock(&lib_thd_mutex);
+		if (done) {
+			break;
+		}
+		usleep(500);
+	}
+
+	assert(atomic_load(&ran) == 1);
+	assert(g_total_waits == waits_before);
+
+	lispif_reap_lib_threads();
+
+	assert(g_total_waits == waits_before + 1);
+	assert(g_active_allocs == 0);
+	assert(lib_threads_head == NULL);
+}
+
+static void test_spawn_reaps_and_exceeds_old_limit(void) {
+	atomic_int ran = 0;
+	int waits_before = g_total_waits;
+
+	for (int i = 0; i < 25; i++) {
+		lib_thread thd = lispif_spawn(quick_exit_worker, 1024, "seq", &ran);
+		assert(thd != NULL);
+		/* Let the worker finish before next spawn so spawn() reaps prior exited threads. */
+		for (int j = 0; j < 200; j++) {
+			chMtxLock(&lib_thd_mutex);
+			bool done = lib_threads_head && chThdTerminatedX(lib_threads_head->thd);
+			chMtxUnlock(&lib_thd_mutex);
+			if (done) {
+				break;
+			}
+			usleep(500);
+		}
+	}
+
+	lispif_reap_lib_threads();
+	assert(atomic_load(&ran) == 25);
+	assert(g_total_waits == waits_before + 25);
+	assert(g_active_allocs == 0);
+	assert(lib_threads_head == NULL);
+}
+
+static void test_request_terminate_and_stale_handle(void) {
+	atomic_int started1 = 0;
+	atomic_int started2 = 0;
+	atomic_int ran = 0;
+
+	/* Active thread terminated explicitly */
+	lib_thread t1 = lispif_spawn(loop_until_terminate_worker, 1024, "loop1", &started1);
+	assert(t1 != NULL);
+	while (!atomic_load(&started1)) {
+		usleep(200);
+	}
+	lib_request_terminate(t1);
+	assert(g_active_allocs == 0);
+
+	/* Second terminate on same handle and NULL must be safe no-ops */
+	lib_request_terminate(t1);
+	lib_request_terminate(NULL);
+
+	/* Natural exit, reaped, then another live thread spawned: stale handle must not kill live thread */
+	lib_thread t_short = lispif_spawn(quick_exit_worker, 1024, "short", &ran);
+	assert(t_short != NULL);
+	for (int i = 0; i < 200; i++) {
+		chMtxLock(&lib_thd_mutex);
+		bool done = lib_threads_head && chThdTerminatedX(lib_threads_head->thd);
+		chMtxUnlock(&lib_thd_mutex);
+		if (done) {
+			break;
+		}
+		usleep(500);
+	}
+	lispif_reap_lib_threads();
+	assert(g_active_allocs == 0);
+
+	lib_thread t2 = lispif_spawn(loop_until_terminate_worker, 1024, "loop2", &started2);
+	assert(t2 != NULL);
+	while (!atomic_load(&started2)) {
+		usleep(200);
+	}
+
+	/* Stale handle t_short must NOT terminate t2 */
+	lib_request_terminate(t_short);
+	usleep(2000);
+	chMtxLock(&lib_thd_mutex);
+	assert(lib_threads_head != NULL && !chThdTerminatedX(lib_threads_head->thd));
+	chMtxUnlock(&lib_thd_mutex);
+
+	lib_request_terminate(t2);
+	assert(g_active_allocs == 0);
+	assert(lib_threads_head == NULL);
+}
+
+static void test_stop_lib_teardown(void) {
+	atomic_int ran = 0;
+	atomic_int unmanaged_started = 0;
+	mock_lib_ctx ctx = { .thd = NULL, .started = 0, .stop_calls = 0 };
+
+	ctx.thd = lispif_spawn(loop_until_terminate_worker, 1024, "lib", &ctx.started);
+	assert(ctx.thd != NULL);
+	while (!atomic_load(&ctx.started)) {
+		usleep(200);
+	}
+
+	lib_thread unmanaged = lispif_spawn(loop_until_terminate_worker, 1024, "unmanaged", &unmanaged_started);
+	assert(unmanaged != NULL);
+	while (!atomic_load(&unmanaged_started)) {
+		usleep(200);
+	}
+
+	lib_thread exited = lispif_spawn(quick_exit_worker, 1024, "exited", &ran);
+	assert(exited != NULL);
+	for (int i = 0; i < 200; i++) {
+		bool done = false;
+		chMtxLock(&lib_thd_mutex);
+		for (lib_thd_info *c = lib_threads_head; c != NULL; c = c->next) {
+			if (c->id == (uint32_t)(uintptr_t)exited && chThdTerminatedX(c->thd)) {
+				done = true;
+			}
+		}
+		chMtxUnlock(&lib_thd_mutex);
+		if (done) {
+			break;
+		}
+		usleep(500);
+	}
+
+	loaded_libs[0].stop_fun = mock_lib_stop;
+	loaded_libs[0].arg = &ctx;
+	loaded_libs[0].base_addr = 0x1234;
+
+	lispif_stop_lib();
+
+	assert(ctx.stop_calls == 1);
+	assert(loaded_libs[0].stop_fun == NULL);
+	assert(atomic_load(&ran) == 1);
+	assert(g_active_allocs == 0);
+	assert(lib_threads_head == NULL);
+}
+
+static void test_alloc_failure_no_leak(void) {
+	/* Fail the 2nd allocation (lib_thd_info) after stack allocation succeeds */
+	g_fail_alloc_countdown = 1;
+	atomic_int ran = 0;
+	lib_thread thd = lispif_spawn(quick_exit_worker, 1024, "oom", &ran);
+	assert(thd == NULL);
+	assert(atomic_load(&ran) == 0);
+	assert(g_active_allocs == 0);
+}
+
+static void *spawner_pthread(void *arg) {
+	atomic_int *ran = (atomic_int *)arg;
+	for (int i = 0; i < 12; i++) {
+		lib_thread thd = lispif_spawn(quick_exit_worker, 1024, "conc", ran);
+		assert(thd != NULL);
+		usleep(200);
+	}
+	return NULL;
+}
+
+static void test_concurrent_spawn_and_reap(void) {
+	atomic_int ran = 0;
+	pthread_t p1, p2;
+	assert(pthread_create(&p1, NULL, spawner_pthread, &ran) == 0);
+	assert(pthread_create(&p2, NULL, spawner_pthread, &ran) == 0);
+
+	for (int i = 0; i < 30; i++) {
+		lispif_reap_lib_threads();
+		usleep(200);
+	}
+
+	assert(pthread_join(p1, NULL) == 0);
+	assert(pthread_join(p2, NULL) == 0);
+	lispif_stop_lib();
+	assert(atomic_load(&ran) == 24);
+	assert(g_active_allocs == 0);
+	assert(lib_threads_head == NULL);
+}
+
+int main(void) {
+	test_natural_exit_and_reap();
+	test_spawn_reaps_and_exceeds_old_limit();
+	test_request_terminate_and_stale_handle();
+	test_stop_lib_teardown();
+	test_alloc_failure_no_leak();
+	test_concurrent_spawn_and_reap();
+
+	printf("All lisp_c_lib_threads checks passed (chThdWait calls: %d, active allocs: %d)\n",
+		g_total_waits, g_active_allocs);
+	return 0;
+}
