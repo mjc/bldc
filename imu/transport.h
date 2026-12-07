@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 
 // Generic register-access transport for IMU drivers.
 // dev_addr is the 7-bit I2C slave address; it is ignored by the SPI transports.
@@ -97,6 +98,12 @@ static inline void transport_deinit(transport_t *t) {
 
 static inline uint16_t transport_max_sample_rate(transport_t *t) {
 	return t->interface->max_sample_rate(t);
+}
+
+static inline bool transport_is_spi(const transport_t *t) {
+	return t && t->interface && t->interface->name &&
+			(strcmp(t->interface->name, "spi-hw") == 0 ||
+			 strcmp(t->interface->name, "spi-bb") == 0);
 }
 
 #endif /* IMU_TRANSPORT_H_ */

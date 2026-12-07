@@ -19,6 +19,7 @@
 
 #include "lsm6dsv32x.h"
 #include "commands.h"
+#include "timer.h"
 
 /*
  * Anti-alias low-pass cutoffs at different IMU_FILTER values:
@@ -44,6 +45,7 @@
 #define LSM6DSV32X_ADDR_A		0x6A // SA0 = 0
 #define LSM6DSV32X_ADDR_B		0x6B // SA0 = 1
 
+#define REG_IF_CFG				0x03 // I2C_I3C_disable, ...
 #define REG_INT1_CTRL			0x0D
 #define REG_WHO_AM_I			0x0F
 #define REG_CTRL1				0x10 // accel operating mode + ODR
@@ -58,9 +60,12 @@
 
 #define WHO_AM_I_VAL			0x70
 
+#define IF_CFG_I2C_I3C_DISABLE	(1 << 0)
 #define CTRL3_BDU				(1 << 6)
 #define CTRL3_IF_INC			(1 << 2)
+#define CTRL3_SW_RESET			(1 << 0)
 #define CTRL4_DRDY_MASK			(1 << 3) // hold DRDY off until the filters settle
+#define CTRL4_DRDY_PULSED		(1 << 1) // 65 us pulsed DRDY instead of latched
 #define CTRL7_LPF1_G_EN			(1 << 0)
 #define CTRL8_MUST_SET			(1 << 2) // CTRL8 bit 2 must be written as 1
 #define CTRL9_LPF2_XL_EN		(1 << 3) // low-pass path (HP_SLOPE_XL_EN left at 0)
@@ -100,6 +105,36 @@ static bool write_reg(imu_device_t *dev, uint8_t reg, uint8_t value) {
 	return transport_write_reg(dev->transport, dev->dev_addr, reg, &value, 1);
 }
 
+static bool reset_device(imu_device_t *dev) {
+	// Power down accel and gyro for >= 300 us before SW_RESET and ODR changes
+	// (AN6016 §4.3.1 / §5.7), so XL_FASTSETTL_MODE activates on exiting power-down
+	// and stale INT1_CTRL / FIFO / OIS bits are cleared.
+	bool ok = write_reg(dev, REG_CTRL1, 0) &&
+			write_reg(dev, REG_CTRL2, 0);
+	if (!ok) {
+		return false;
+	}
+	timer_sleep(300e-6f);
+
+	if (!write_reg(dev, REG_CTRL3, CTRL3_SW_RESET)) {
+		return false;
+	}
+
+	// SW_RESET self-clears within 150 us max (AN6016 §5.7).
+	timer_sleep(150e-6f);
+	for (int i = 0; i < 10; i++) {
+		uint8_t ctrl3 = 0;
+		if (!read_reg(dev, REG_CTRL3, &ctrl3)) {
+			return false;
+		}
+		if (!(ctrl3 & CTRL3_SW_RESET)) {
+			return write_reg(dev, REG_INT1_CTRL, 0);
+		}
+		timer_sleep(50e-6f);
+	}
+	return false;
+}
+
 static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	(void)use_mag; // 6-axis part, no magnetometer
 
@@ -115,6 +150,8 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 			return false;
 		}
 	}
+
+	ok = ok && reset_device(dev);
 
 	// Poll: run at the max ODR so the asynchronous poll always reads the freshest sample
 	// (low, near-constant jitter). DRDY: quantize to the lowest ODR >= the requested rate so
@@ -157,6 +194,11 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 		}
 	}
 
+	// Disable I2C/I3C interface when operating over SPI.
+	if (transport_is_spi(dev->transport)) {
+		ok = ok && write_reg(dev, REG_IF_CFG, IF_CFG_I2C_I3C_DISABLE);
+	}
+
 	// Block data update + register auto-increment.
 	ok = ok && write_reg(dev, REG_CTRL3, CTRL3_BDU | CTRL3_IF_INC);
 
@@ -174,8 +216,9 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	ok = ok && write_reg(dev, REG_CTRL6, (lpf1_bw << 4) | FS_G_REG);
 	ok = ok && write_reg(dev, REG_CTRL7, lpf1_en ? CTRL7_LPF1_G_EN : 0);
 
-	// In DRDY mode mask the data-ready signal until the filters have settled.
-	ok = ok && write_reg(dev, REG_CTRL4, dev->use_drdy ? CTRL4_DRDY_MASK : 0);
+	// In DRDY mode mask the data-ready signal until the filters have settled, and use
+	// 65 us pulsed mode so INT1 always produces rising edges on EXTI.
+	ok = ok && write_reg(dev, REG_CTRL4, dev->use_drdy ? (CTRL4_DRDY_MASK | CTRL4_DRDY_PULSED) : 0);
 
 	// Enable the sensors last (writing the ODR powers them up in high-performance mode,
 	// OP_MODE_XL/OP_MODE_G = 0).

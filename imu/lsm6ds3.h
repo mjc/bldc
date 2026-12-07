@@ -55,6 +55,7 @@ imu_device_t lsm6ds3_device(transport_t *transport);
 #define LSM6DS3_ACC_GYRO_FIFO_CTRL4  			0X09
 #define LSM6DS3_ACC_GYRO_FIFO_CTRL5  			0X0A
 #define LSM6DS3_ACC_GYRO_ORIENT_CFG_G  			0X0B
+#define LSM6DS3TRC_ACC_GYRO_DRDY_PULSE_CFG_G	0X0B
 #define LSM6DS3_ACC_GYRO_REFERENCE_G  			0X0C
 #define LSM6DS3_ACC_GYRO_INT1_CTRL  			0X0D
 #define LSM6DS3_ACC_GYRO_INT2_CTRL  			0X0E
@@ -432,6 +433,17 @@ typedef enum {
 	LSM6DS3_ACC_GYRO_SIGN_X_G_POSITIVE 		 = 0x00,
 	LSM6DS3_ACC_GYRO_SIGN_X_G_NEGATIVE 		 = 0x20,
 } LSM6DS3_ACC_GYRO_SIGN_X_G_t;
+
+/*******************************************************************************
+* Register      : DRDY_PULSE_CFG_G (TR-C Variant ONLY!)
+* Address       : 0X0B
+* Bit Group Name: DRDY_PULSED
+* Permission    : RW
+*******************************************************************************/
+typedef enum {
+	LSM6DS3TRC_ACC_GYRO_DRDY_PULSED_DISABLED	 = 0x00,
+	LSM6DS3TRC_ACC_GYRO_DRDY_PULSED_ENABLED		 = 0x80,
+} LSM6DS3TRC_ACC_GYRO_DRDY_PULSED_t;
 
 /*******************************************************************************
 * Register      : REFERENCE_G
