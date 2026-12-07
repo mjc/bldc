@@ -26,6 +26,7 @@
 // Set to 0 for building a release and iterate during beta test builds
 #define FW_TEST_VERSION_NUMBER		1
 
+#include <stddef.h>
 #include "datatypes.h"
 
 // Disable hardware limits on configuration parameters
@@ -223,6 +224,21 @@ bool conf_general_read_eeprom_var_hw(eeprom_var *v, int address);
 bool conf_general_read_eeprom_var_custom(eeprom_var *v, int address);
 bool conf_general_store_eeprom_var_hw(eeprom_var *v, int address);
 bool conf_general_store_eeprom_var_custom(eeprom_var *v, int address);
+/**
+ * Store contiguous custom variables to emulated EEPROM in one maintenance cycle.
+ *
+ * Non-atomic: writes 16-bit halfwords sequentially without batch or per-32-bit
+ * rollback. A failed or power-interrupted write can leave mixed old/new words
+ * or torn 32-bit values; callers requiring integrity must use CRC/versioned
+ * records.
+ *
+ * Control blackout: holds utils_sys_lock_cnt() and slow-mode IWDG across up to
+ * EEPROM_VARS_CUSTOM (256 words / 512 halfwords) plus any triggered
+ * EE_PageTransfer() and sector erase. Blackout duration varies with flash
+ * occupancy; physical STM32F405 bench timing (80 and 256 words including page
+ * transfer) is required validation not yet performed.
+ */
+bool conf_general_store_eeprom_vars_custom(const eeprom_var *values, int start_address, size_t count);
 void conf_general_read_app_configuration(app_configuration *conf);
 bool conf_general_store_app_configuration(app_configuration *conf);
 void conf_general_read_mc_configuration(mc_configuration *conf, bool is_motor_2);
