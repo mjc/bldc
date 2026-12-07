@@ -10,11 +10,13 @@
 typedef uint32_t systime_t;
 typedef int32_t msg_t;
 typedef int32_t tprio_t;
+typedef uint64_t stkalign_t;
 typedef void (*tfunc_t)(void *arg);
 
 #define NORMALPRIO 64
 #define TIME_IMMEDIATE 0
 #define MSG_OK 0
+#define MSG_RESET -2
 
 #define CH_STATE_CURRENT 0
 #define CH_STATE_FINAL   5
@@ -32,9 +34,16 @@ typedef struct thread_s {
 	void *arg;
 } thread_t;
 
+#define THD_WORKING_AREA_SIZE(n) \
+	(((sizeof(thread_t) + (size_t)(n) + sizeof(stkalign_t) - 1U)) & ~(sizeof(stkalign_t) - 1U))
+
 typedef struct {
 	pthread_mutex_t mtx;
 } mutex_t;
+
+typedef struct {
+	pthread_cond_t cv;
+} condition_variable_t;
 
 typedef struct {
 	pthread_mutex_t mtx;
@@ -42,6 +51,9 @@ typedef struct {
 } semaphore_t;
 
 #define MUTEX_DECL(name) mutex_t name = { PTHREAD_MUTEX_INITIALIZER }
+#define CONDVAR_DECL(name) condition_variable_t name = { PTHREAD_COND_INITIALIZER }
+
+extern _Thread_local mutex_t *test_locked_mtx;
 
 static inline void chMtxObjectInit(mutex_t *mp) {
 	pthread_mutex_init(&mp->mtx, NULL);
@@ -49,10 +61,29 @@ static inline void chMtxObjectInit(mutex_t *mp) {
 
 static inline void chMtxLock(mutex_t *mp) {
 	pthread_mutex_lock(&mp->mtx);
+	test_locked_mtx = mp;
 }
 
 static inline void chMtxUnlock(mutex_t *mp) {
+	if (test_locked_mtx == mp) {
+		test_locked_mtx = NULL;
+	}
 	pthread_mutex_unlock(&mp->mtx);
+}
+
+static inline void chCondObjectInit(condition_variable_t *cp) {
+	pthread_cond_init(&cp->cv, NULL);
+}
+
+static inline msg_t chCondWait(condition_variable_t *cp) {
+	mutex_t *mp = test_locked_mtx;
+	pthread_cond_wait(&cp->cv, &mp->mtx);
+	test_locked_mtx = mp;
+	return MSG_OK;
+}
+
+static inline void chCondBroadcast(condition_variable_t *cp) {
+	pthread_cond_broadcast(&cp->cv);
 }
 
 static inline void chSemObjectInit(semaphore_t *sp, int n) {
