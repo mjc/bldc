@@ -293,7 +293,10 @@ static void terminal_cmd_doublepulse(int argc, const char** argv)
 	if (argc == 6) {
 		sscanf(argv[5], "%d", &deadtime);
 	}
-	timeout_configure_IWDT_slowest();
+	if (!timeout_wdt_diagnostic_enter()) {
+		commands_printf("Watchdog maintenance unavailable");
+		return;
+	}
 
 	utick = (int)(SYSTEM_CORE_CLOCK / 1000000);
 	mcpwm_deinit();
@@ -408,6 +411,7 @@ static void terminal_cmd_doublepulse(int argc, const char** argv)
 	default:
 		break;
 	}
+	timeout_wdt_diagnostic_exit();
 	commands_printf("Done");
 	mempools_free_mcconf(mcconf);
 	return;
