@@ -90,8 +90,11 @@ static inline void transport_recover(transport_t *t) {
 }
 
 static inline void transport_deinit(transport_t *t) {
-	if (t->interface && t->interface->deinit) {
-		t->interface->deinit(t);
+	if (t->interface) {
+		if (t->interface->deinit) {
+			t->interface->deinit(t);
+		}
+		t->interface = NULL;
 	}
 }
 

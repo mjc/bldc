@@ -28,4 +28,8 @@
 void transport_i2c_bb_init(transport_t *t, stm32_gpio_t *sda_gpio, uint8_t sda_pin,
 		stm32_gpio_t *scl_gpio, uint8_t scl_pin, uint32_t bus_hz);
 
+// Return the underlying i2c_bb_state if t is an active bit-bang I2C transport,
+// or NULL otherwise.
+i2c_bb_state *transport_i2c_bb_state(transport_t *t);
+
 #endif /* IMU_TRANSPORT_I2C_BB_H_ */

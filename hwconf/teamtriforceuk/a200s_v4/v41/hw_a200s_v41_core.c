@@ -294,8 +294,9 @@ bool hw_a200s_hardware_handshake(void) {
 		
 	// Request handshake code, needs to wait for the i2c to be setup by the imu driver
 	
-	if(imu_startup_done()) {			
-		if(i2c_bb_tx_rx(imu_get_i2c(), ATTINY3216_ADDR, NULL, 0, rxb, 1)) {		
+	i2c_bb_state *i2c = imu_get_i2c();
+	if(imu_startup_done() && i2c) {			
+		if(i2c_bb_tx_rx(i2c, ATTINY3216_ADDR, NULL, 0, rxb, 1)) {		
 			if(rxb[0] == ATTINY3216_HANDSHAKE_REPLY) {
 				// OK
 			} else {
@@ -307,8 +308,8 @@ bool hw_a200s_hardware_handshake(void) {
 		
 		chThdSleep(10); // Small delay 
 		
-		
-		if(i2c_bb_tx_rx(imu_get_i2c(), ATTINY1616_ADDR, NULL, 0, rxb, 1)) {		
+		i2c = imu_get_i2c();
+		if(i2c && i2c_bb_tx_rx(i2c, ATTINY1616_ADDR, NULL, 0, rxb, 1)) {		
 			if(rxb[0] == ATTINY1616_HANDSHAKE_REPLY) {
 				// OK
 			} else {
@@ -338,12 +339,17 @@ void hw_a200s_reset_faults(void) {
 			// Setup current limit digipots at startup they will default to 0A
 			hw_a200s_set_hardware_current_limits();			
 			
+			i2c_bb_state *i2c = imu_get_i2c();
+			if(!i2c) {
+				return;
+			}
+
 			// Clear latches					
 			txb[0] = 0x53;
-			i2c_bb_tx_rx(imu_get_i2c(), ATTINY3216_ADDR, txb, 1, NULL, 0);
+			i2c_bb_tx_rx(i2c, ATTINY3216_ADDR, txb, 1, NULL, 0);
 			
 			txb[0] = 0x54;
-			i2c_bb_tx_rx(imu_get_i2c(), ATTINY1616_ADDR, txb, 1, NULL, 0);
+			i2c_bb_tx_rx(i2c, ATTINY1616_ADDR, txb, 1, NULL, 0);
 			
 			// ATTiny should now have released the gate drivers for us to use
 			drv_handshake_complete = true;
@@ -358,7 +364,8 @@ void hw_a200s_aux(bool enable){
 	{
 		uint8_t txb[1];		
 		
-		if(imu_startup_done()) // needs to wait for the i2c to be setup by the imu driver
+		i2c_bb_state *i2c = imu_get_i2c();
+		if(imu_startup_done() && i2c) // needs to wait for the i2c to be setup by the imu driver
 		{	
 			if(enable)
 			{
@@ -367,7 +374,7 @@ void hw_a200s_aux(bool enable){
 				txb[0] = 0x20;
 			}	
 			
-			if(i2c_bb_tx_rx(imu_get_i2c(), ATTINY1616_ADDR, txb, 1, NULL, 0))
+			if(i2c_bb_tx_rx(i2c, ATTINY1616_ADDR, txb, 1, NULL, 0))
 			{		
 				state = enable;
 			}						
@@ -379,7 +386,8 @@ static void hw_a200s_set_hardware_current_limits(void){
 	
 	uint8_t txb[2];	
 		
-	if(imu_startup_done()) // needs to wait for the i2c to be setup by the imu driver
+	i2c_bb_state *i2c = imu_get_i2c();
+	if(imu_startup_done() && i2c) // needs to wait for the i2c to be setup by the imu driver
 	{	
 		// Digipots have 128 positions, default is midpoint
 		// Each position is 3.3 / ((0.0002 / 3) * 20) = 2475 / 128 = 19.34A			
@@ -393,13 +401,13 @@ static void hw_a200s_set_hardware_current_limits(void){
 		
 		txb[0] = 0x00; // Wiper Position register
 		txb[1] = (unsigned)channel_digipot_position;
-		if(i2c_bb_tx_rx(imu_get_i2c(), TPL0401A_10DCKR_ADDR, txb, 2, NULL, 0))
+		if(i2c_bb_tx_rx(i2c, TPL0401A_10DCKR_ADDR, txb, 2, NULL, 0))
 		{	
 			// Success
 		}
 		
 		txb[1] = (unsigned)diode_digipot_position;
-		if(i2c_bb_tx_rx(imu_get_i2c(), TPL0401B_10DCKR_ADDR, txb, 2, NULL, 0))
+		if(i2c_bb_tx_rx(i2c, TPL0401B_10DCKR_ADDR, txb, 2, NULL, 0))
 		{	
 			// Success
 		}			
