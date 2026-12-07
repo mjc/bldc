@@ -389,6 +389,9 @@ static SerialConfig uart_cfg = {
 
 static bool lib_uart_start(uint32_t baudrate, bool half_duplex) {
 	app_configuration *appconf = mempools_alloc_appconf();
+	if (!appconf) {
+		return false;
+	}
 	conf_general_read_app_configuration(appconf);
 	if (appconf->app_to_use == APP_UART ||
 			appconf->app_to_use == APP_PPM_UART ||
@@ -529,6 +532,9 @@ static bool lib_set_cfg_float(CFG_PARAM p, float value) {
 	int changed_mc = 0;
 
 	app_configuration *appconf = mempools_alloc_appconf();
+	if (!appconf) {
+		return false;
+	}
 	*appconf = *app_get_configuration();
 	int changed_app = 0;
 
@@ -604,6 +610,9 @@ static bool lib_set_cfg_int(CFG_PARAM p, int value) {
 	int changed_mc = 0;
 
 	app_configuration *appconf = mempools_alloc_appconf();
+	if (!appconf) {
+		return false;
+	}
 	*appconf = *app_get_configuration();
 	int changed_app = 0;
 
@@ -636,11 +645,17 @@ static bool lib_set_cfg_int(CFG_PARAM p, int value) {
 
 static bool lib_store_cfg(void) {
 	mc_configuration *mcconf = mempools_alloc_mcconf();
+	if (!mcconf) {
+		return false;
+	}
 	*mcconf = *mc_interface_get_configuration();
 	bool res_mc = conf_general_store_mc_configuration(mcconf, mc_interface_get_motor_thread() == 2);
 	mempools_free_mcconf(mcconf);
 
 	app_configuration *appconf = mempools_alloc_appconf();
+	if (!appconf) {
+		return false;
+	}
 	*appconf = *app_get_configuration();
 	bool res_app = conf_general_store_app_configuration(appconf);
 	mempools_free_appconf(appconf);
