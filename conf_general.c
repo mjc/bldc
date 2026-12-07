@@ -519,17 +519,37 @@ __attribute__((section(".text2"))) bool conf_general_store_mc_configuration(mc_c
 	return is_ok;
 }
 
+/*
+ * Allocate and initialize a pair of mc_configuration slots. Kept out of .text2
+ * so null-check cleanup does not bloat the tight 16 KB flash sector on F4 targets.
+ */
+static __attribute__((noinline)) bool alloc_mcconf_pair(mc_configuration **a, mc_configuration **b) {
+	*a = mempools_alloc_mcconf();
+	*b = mempools_alloc_mcconf();
+	if (!*a || !*b) {
+		mempools_free_mcconf(*a);
+		mempools_free_mcconf(*b);
+		*a = NULL;
+		*b = NULL;
+		return false;
+	}
+
+	**a = *mc_interface_get_configuration();
+	**b = **a;
+	return true;
+}
+
 __attribute__((section(".text2"))) bool conf_general_detect_motor_param(float current, float min_rpm, float low_duty,
 		float *int_limit, float *bemf_coupling_k, int8_t *hall_table, int *hall_res) {
 
 	int ok_steps = 0;
 	const float spinup_to_duty = 0.5;
 
-	mc_configuration *mcconf = mempools_alloc_mcconf();
-	mc_configuration *mcconf_old = mempools_alloc_mcconf();
-
-	*mcconf = *mc_interface_get_configuration();
-	*mcconf_old = *mcconf;
+	mc_configuration *mcconf;
+	mc_configuration *mcconf_old;
+	if (!alloc_mcconf_pair(&mcconf, &mcconf_old)) {
+		return false;
+	}
 
 	mcconf->motor_type = MOTOR_TYPE_BLDC;
 	mcconf->sensor_mode = SENSOR_MODE_SENSORLESS;
@@ -750,11 +770,11 @@ __attribute__((section(".text2"))) bool conf_general_detect_motor_param(float cu
 __attribute__((section(".text2"))) bool conf_general_measure_flux_linkage(float current, float duty,
 		float min_erpm, float res, float *linkage) {
 
-	mc_configuration *mcconf = mempools_alloc_mcconf();
-	mc_configuration *mcconf_old = mempools_alloc_mcconf();
-
-	*mcconf = *mc_interface_get_configuration();
-	*mcconf_old = *mcconf;
+	mc_configuration *mcconf;
+	mc_configuration *mcconf_old;
+	if (!alloc_mcconf_pair(&mcconf, &mcconf_old)) {
+		return false;
+	}
 
 	mcconf->motor_type = MOTOR_TYPE_BLDC;
 	mcconf->sensor_mode = SENSOR_MODE_SENSORLESS;
@@ -1010,11 +1030,11 @@ __attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloo
 	float kp = ind * bw;
 	float ki = res * bw;
 
-	mc_configuration *mcconf = mempools_alloc_mcconf();
-	mc_configuration *mcconf_old = mempools_alloc_mcconf();
-
-	*mcconf = *mc_interface_get_configuration();
-	*mcconf_old = *mcconf;
+	mc_configuration *mcconf;
+	mc_configuration *mcconf_old;
+	if (!alloc_mcconf_pair(&mcconf, &mcconf_old)) {
+		return fault;
+	}
 
 	if (duty > (mcconf->l_max_duty * 0.9)) {
 		duty = mcconf->l_max_duty * 0.9;
@@ -1348,11 +1368,11 @@ __attribute__((section(".text2"))) int conf_general_autodetect_apply_sensors_foc
 											  bool store_mcconf_on_success, bool send_mcconf_on_success, int *result) {
 	*result = -1;
 	int fault = FAULT_CODE_NONE;
-	mc_configuration *mcconf = mempools_alloc_mcconf();
-	mc_configuration *mcconf_old = mempools_alloc_mcconf();
-
-	*mcconf = *mc_interface_get_configuration();
-	*mcconf_old = *mcconf;
+	mc_configuration *mcconf;
+	mc_configuration *mcconf_old;
+	if (!alloc_mcconf_pair(&mcconf, &mcconf_old)) {
+		return fault;
+	}
 
 	mcconf->motor_type = MOTOR_TYPE_FOC;
 	mcconf->foc_sensor_mode = FOC_SENSOR_MODE_SENSORLESS;
@@ -1544,6 +1564,9 @@ __attribute__((section(".text2"))) static int measure_r_l_imax(float current_min
 	int fault = FAULT_CODE_NONE;
 
 	mc_configuration *mcconf = mempools_alloc_mcconf();
+	if (!mcconf) {
+		return -1;
+	}
 	*mcconf = *mc_interface_get_configuration();
 
 	const float res_old = mcconf->foc_motor_r;
@@ -1760,19 +1783,25 @@ int conf_general_detect_apply_all_foc(float max_power_loss,
 	int motor_last = mc_interface_get_motor_thread();
 	mc_interface_select_motor_thread(1);
 
-	mc_configuration *mcconf = mempools_alloc_mcconf();
-	mc_configuration *mcconf_old = mempools_alloc_mcconf();
-
-	*mcconf = *mc_interface_get_configuration();
-	*mcconf_old = *mcconf;
+	mc_configuration *mcconf;
+	mc_configuration *mcconf_old;
+	if (!alloc_mcconf_pair(&mcconf, &mcconf_old)) {
+		mc_interface_select_motor_thread(motor_last);
+		return -1;
+	}
 
 #ifdef HW_HAS_DUAL_MOTORS
 	mc_interface_select_motor_thread(2);
-	mc_configuration *mcconf_second = mempools_alloc_mcconf();
-	mc_configuration *mcconf_old_second = mempools_alloc_mcconf();
-	*mcconf_second = *mc_interface_get_configuration();
-	*mcconf_old_second = *mcconf_second;
+	mc_configuration *mcconf_second;
+	mc_configuration *mcconf_old_second;
+	bool second_ok = alloc_mcconf_pair(&mcconf_second, &mcconf_old_second);
 	mc_interface_select_motor_thread(1);
+	if (!second_ok) {
+		mempools_free_mcconf(mcconf);
+		mempools_free_mcconf(mcconf_old);
+		mc_interface_select_motor_thread(motor_last);
+		return -1;
+	}
 #endif
 
 	mcconf->motor_type = MOTOR_TYPE_FOC;
@@ -2149,8 +2178,14 @@ int conf_general_detect_apply_all_foc_can(bool detect_can, float max_power_loss,
 	mc_interface_select_motor_thread(1);
 
 	app_configuration *appconf = mempools_alloc_appconf();
-	*appconf = *app_get_configuration();
 	mc_configuration *mcconf = mempools_alloc_mcconf();
+	if (!appconf || !mcconf) {
+		mempools_free_appconf(appconf);
+		mempools_free_mcconf(mcconf);
+		mc_interface_select_motor_thread(motor_last);
+		return -1;
+	}
+	*appconf = *app_get_configuration();
 	*mcconf = *mc_interface_get_configuration();
 
 	uint8_t id_new = appconf->controller_id;
@@ -2183,6 +2218,12 @@ int conf_general_detect_apply_all_foc_can(bool detect_can, float max_power_loss,
 #ifdef HW_HAS_DUAL_MOTORS
 	mc_interface_select_motor_thread(2);
 	mc_configuration *mcconf_second = mempools_alloc_mcconf();
+	if (!mcconf_second) {
+		mc_interface_select_motor_thread(motor_last);
+		mempools_free_mcconf(mcconf);
+		mempools_free_appconf(appconf);
+		return -1;
+	}
 	*mcconf_second = *mc_interface_get_configuration();
 
 	mcconf_second->l_in_current_min = mcconf->l_in_current_min;
