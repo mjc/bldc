@@ -2658,18 +2658,18 @@ static lbm_value ext_can_msg_age(lbm_value *args, lbm_uint argn) {
 	}
 
 	case 4: {
-		can_status_msg_4 *stat = comm_can_get_status_msg_4_id(lbm_dec_as_i32(args[0]));
-		if (stat) {
-			return lbm_enc_float(UTILS_AGE_S(stat->rx_time));
+		can_status_msg_4 stat;
+		if (comm_can_get_status_msg_4_snapshot_id(lbm_dec_as_i32(args[0]), &stat)) {
+			return lbm_enc_float(UTILS_AGE_S(stat.rx_time));
 		} else {
 			return ENC_SYM_NIL;
 		}
 	}
 
 	case 5: {
-		can_status_msg_5 *stat = comm_can_get_status_msg_5_id(lbm_dec_as_i32(args[0]));
-		if (stat) {
-			return lbm_enc_float(UTILS_AGE_S(stat->rx_time));
+		can_status_msg_5 stat;
+		if (comm_can_get_status_msg_5_snapshot_id(lbm_dec_as_i32(args[0]), &stat)) {
+			return lbm_enc_float(UTILS_AGE_S(stat.rx_time));
 		} else {
 			return ENC_SYM_NIL;
 		}
@@ -2769,9 +2769,9 @@ static lbm_value ext_can_get_current_dir(lbm_value *args, lbm_uint argn) {
 
 static lbm_value ext_can_get_current_in(lbm_value *args, lbm_uint argn) {
 	LBM_CHECK_ARGN_NUMBER(1);
-	can_status_msg_4 *stat4 = comm_can_get_status_msg_4_id(lbm_dec_as_i32(args[0]));
-	if (stat4) {
-		return lbm_enc_float((float)stat4->current_in);
+	can_status_msg_4 stat4;
+	if (comm_can_get_status_msg_4_snapshot_id(lbm_dec_as_i32(args[0]), &stat4)) {
+		return lbm_enc_float((float)stat4.current_in);
 	} else {
 		return lbm_enc_float(0.0);
 	}
@@ -2799,9 +2799,9 @@ static lbm_value ext_can_get_rpm(lbm_value *args, lbm_uint argn) {
 
 static lbm_value ext_can_get_temp_fet(lbm_value *args, lbm_uint argn) {
 	LBM_CHECK_ARGN_NUMBER(1);
-	can_status_msg_4 *stat4 = comm_can_get_status_msg_4_id(lbm_dec_as_i32(args[0]));
-	if (stat4) {
-		return lbm_enc_float((float)stat4->temp_fet);
+	can_status_msg_4 stat4;
+	if (comm_can_get_status_msg_4_snapshot_id(lbm_dec_as_i32(args[0]), &stat4)) {
+		return lbm_enc_float((float)stat4.temp_fet);
 	} else {
 		return lbm_enc_float(0.0);
 	}
@@ -2809,9 +2809,9 @@ static lbm_value ext_can_get_temp_fet(lbm_value *args, lbm_uint argn) {
 
 static lbm_value ext_can_get_temp_motor(lbm_value *args, lbm_uint argn) {
 	LBM_CHECK_ARGN_NUMBER(1);
-	can_status_msg_4 *stat4 = comm_can_get_status_msg_4_id(lbm_dec_as_i32(args[0]));
-	if (stat4) {
-		return lbm_enc_float((float)stat4->temp_motor);
+	can_status_msg_4 stat4;
+	if (comm_can_get_status_msg_4_snapshot_id(lbm_dec_as_i32(args[0]), &stat4)) {
+		return lbm_enc_float((float)stat4.temp_motor);
 	} else {
 		return lbm_enc_float(0.0);
 	}
@@ -2831,11 +2831,11 @@ static lbm_value ext_can_get_speed(lbm_value *args, lbm_uint argn) {
 
 static lbm_value ext_can_get_dist(lbm_value *args, lbm_uint argn) {
 	LBM_CHECK_ARGN_NUMBER(1);
-	can_status_msg_5 *stat5 = comm_can_get_status_msg_5_id(lbm_dec_as_i32(args[0]));
-	if (stat5) {
+	can_status_msg_5 stat5;
+	if (comm_can_get_status_msg_5_snapshot_id(lbm_dec_as_i32(args[0]), &stat5)) {
 		const volatile mc_configuration *conf = mc_interface_get_configuration();
 		const float tacho_scale = (conf->si_wheel_diameter * M_PI) / (3.0 * conf->si_motor_poles * conf->si_gear_ratio);
-		return lbm_enc_float((float)stat5->tacho_value * tacho_scale);
+		return lbm_enc_float((float)stat5.tacho_value * tacho_scale);
 	} else {
 		return lbm_enc_float(0.0);
 	}
@@ -2882,9 +2882,9 @@ static lbm_value ext_can_get_adc(lbm_value *args, lbm_uint argn) {
 
 static lbm_value ext_can_get_vin(lbm_value *args, lbm_uint argn) {
 	LBM_CHECK_ARGN_NUMBER(1);
-	can_status_msg_5 *stat5 = comm_can_get_status_msg_5_id(lbm_dec_as_i32(args[0]));
-	if (stat5) {
-		return lbm_enc_float(stat5->v_in);
+	can_status_msg_5 stat5;
+	if (comm_can_get_status_msg_5_snapshot_id(lbm_dec_as_i32(args[0]), &stat5)) {
+		return lbm_enc_float(stat5.v_in);
 	} else {
 		return lbm_enc_float(0.0);
 	}

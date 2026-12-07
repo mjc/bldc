@@ -27,6 +27,7 @@
 #define FW_TEST_VERSION_NUMBER		1
 
 #include "datatypes.h"
+#include <stddef.h>
 
 // Disable hardware limits on configuration parameters
 //#define DISABLE_HW_LIMITS
@@ -223,6 +224,10 @@ bool conf_general_read_eeprom_var_hw(eeprom_var *v, int address);
 bool conf_general_read_eeprom_var_custom(eeprom_var *v, int address);
 bool conf_general_store_eeprom_var_hw(eeprom_var *v, int address);
 bool conf_general_store_eeprom_var_custom(eeprom_var *v, int address);
+void conf_general_eeprom_lock(void);
+void conf_general_eeprom_unlock(void);
+int conf_general_read_eeprom_var_hw_locked(eeprom_var *v, int address);
+bool conf_general_store_eeprom_ops_hw_locked(const int *addresses, const uint32_t *values, size_t count, bool motors_active_check);
 void conf_general_read_app_configuration(app_configuration *conf);
 bool conf_general_store_app_configuration(app_configuration *conf);
 void conf_general_read_mc_configuration(mc_configuration *conf, bool is_motor_2);

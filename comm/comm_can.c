@@ -973,6 +973,36 @@ can_status_msg_4 *comm_can_get_status_msg_4_id(int id) {
 	return 0;
 }
 
+bool comm_can_get_status_msg_4_snapshot_index(int index, can_status_msg_4 *out) {
+	if (!out || index < 0 || index >= CAN_STATUS_MSGS_TO_STORE) {
+		return false;
+	}
+	chSysLock();
+	can_status_msg_4 snap = stat_msgs_4[index];
+	chSysUnlock();
+	if (snap.id < 0) {
+		return false;
+	}
+	*out = snap;
+	return true;
+}
+
+bool comm_can_get_status_msg_4_snapshot_id(int id, can_status_msg_4 *out) {
+	if (!out || id < 0) {
+		return false;
+	}
+	chSysLock();
+	for (int i = 0;i < CAN_STATUS_MSGS_TO_STORE;i++) {
+		if (stat_msgs_4[i].id == id) {
+			*out = stat_msgs_4[i];
+			chSysUnlock();
+			return true;
+		}
+	}
+	chSysUnlock();
+	return false;
+}
+
 /**
  * Get status message 5 by index.
  *
@@ -1007,6 +1037,22 @@ can_status_msg_5 *comm_can_get_status_msg_5_id(int id) {
 	}
 
 	return 0;
+}
+
+bool comm_can_get_status_msg_5_snapshot_id(int id, can_status_msg_5 *out) {
+	if (!out || id < 0) {
+		return false;
+	}
+	chSysLock();
+	for (int i = 0;i < CAN_STATUS_MSGS_TO_STORE;i++) {
+		if (stat_msgs_5[i].id == id) {
+			*out = stat_msgs_5[i];
+			chSysUnlock();
+			return true;
+		}
+	}
+	chSysUnlock();
+	return false;
 }
 
 /**
@@ -2069,35 +2115,91 @@ static void decode_msg(uint32_t eid, uint8_t *data8, int len, bool is_replaced) 
 		}
 		break;
 
-	case CAN_PACKET_STATUS_4:
-		for (int i = 0;i < CAN_STATUS_MSGS_TO_STORE;i++) {
-			can_status_msg_4 *stat_tmp_4 = &stat_msgs_4[i];
-			if (stat_tmp_4->id == id || stat_tmp_4->id == -1) {
-				ind = 0;
-				stat_tmp_4->id = id;
-				stat_tmp_4->rx_time = chVTGetSystemTimeX();
-				stat_tmp_4->temp_fet = (float)buffer_get_int16(data8, &ind) / 10.0;
-				stat_tmp_4->temp_motor = (float)buffer_get_int16(data8, &ind) / 10.0;
-				stat_tmp_4->current_in = (float)buffer_get_int16(data8, &ind) / 10.0;
-				stat_tmp_4->pid_pos_now = (float)buffer_get_int16(data8, &ind) / 50.0;
+	case CAN_PACKET_STATUS_4: {
+		if (len < 8) {
+			break;
+		}
+		ind = 0;
+		const float tf = (float)buffer_get_int16(data8, &ind) / 10.0;
+		const float tm = (float)buffer_get_int16(data8, &ind) / 10.0;
+		const float ci = (float)buffer_get_int16(data8, &ind) / 10.0;
+		const float pid = (float)buffer_get_int16(data8, &ind) / 50.0;
+		chSysLock();
+		systime_t now = chVTGetSystemTimeX();
+		int slot = -1;
+		int stale_slot = -1;
+		systime_t stale_age = MS2ST(2000);
+		for (int i = 0; i < CAN_STATUS_MSGS_TO_STORE; i++) {
+			can_status_msg_4 *m = &stat_msgs_4[i];
+			if (m->id == id) {
+				slot = i;
 				break;
 			}
+			if (m->id == -1 && slot == -1) {
+				slot = i;
+			} else if (m->id != -1) {
+				systime_t age = (systime_t)(now - m->rx_time);
+				if (age > stale_age) {
+					stale_age = age;
+					stale_slot = i;
+				}
+			}
 		}
-		break;
+		if (slot == -1) {
+			slot = stale_slot;
+		}
+		if (slot != -1) {
+			can_status_msg_4 *stat_tmp_4 = &stat_msgs_4[slot];
+			stat_tmp_4->id = id;
+			stat_tmp_4->rx_time = now;
+			stat_tmp_4->temp_fet = tf;
+			stat_tmp_4->temp_motor = tm;
+			stat_tmp_4->current_in = ci;
+			stat_tmp_4->pid_pos_now = pid;
+		}
+		chSysUnlock();
+	} break;
 
-	case CAN_PACKET_STATUS_5:
-		for (int i = 0;i < CAN_STATUS_MSGS_TO_STORE;i++) {
-			can_status_msg_5 *stat_tmp_5 = &stat_msgs_5[i];
-			if (stat_tmp_5->id == id || stat_tmp_5->id == -1) {
-				ind = 0;
-				stat_tmp_5->id = id;
-				stat_tmp_5->rx_time = chVTGetSystemTimeX();
-				stat_tmp_5->tacho_value = buffer_get_int32(data8, &ind);
-				stat_tmp_5->v_in = (float)buffer_get_int16(data8, &ind) / 1e1;
+	case CAN_PACKET_STATUS_5: {
+		if (len < 6) {
+			break;
+		}
+		ind = 0;
+		const int32_t tacho = buffer_get_int32(data8, &ind);
+		const float vin = (float)buffer_get_int16(data8, &ind) / 1e1;
+		chSysLock();
+		systime_t now = chVTGetSystemTimeX();
+		int slot = -1;
+		int stale_slot = -1;
+		systime_t stale_age = MS2ST(2000);
+		for (int i = 0; i < CAN_STATUS_MSGS_TO_STORE; i++) {
+			can_status_msg_5 *m = &stat_msgs_5[i];
+			if (m->id == id) {
+				slot = i;
 				break;
 			}
+			if (m->id == -1 && slot == -1) {
+				slot = i;
+			} else if (m->id != -1) {
+				systime_t age = (systime_t)(now - m->rx_time);
+				if (age > stale_age) {
+					stale_age = age;
+					stale_slot = i;
+				}
+			}
 		}
-		break;
+		if (slot == -1) {
+			slot = stale_slot;
+		}
+		if (slot != -1) {
+			can_status_msg_5 *stat_tmp_5 = &stat_msgs_5[slot];
+			stat_tmp_5->id = id;
+			stat_tmp_5->rx_time = now;
+			stat_tmp_5->tacho_value = tacho;
+			stat_tmp_5->v_in = vin;
+		}
+		chSysUnlock();
+	} break;
 
 	case CAN_PACKET_STATUS_6:
 		for (int i = 0;i < CAN_STATUS_MSGS_TO_STORE;i++) {

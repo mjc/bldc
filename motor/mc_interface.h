@@ -92,7 +92,41 @@ void mc_interface_sample_print_data(debug_sampling_mode mode, uint16_t len, uint
 		void(*reply_func)(unsigned char *data, unsigned int len));
 float mc_interface_temp_fet_filtered(void);
 float mc_interface_temp_motor_filtered(void);
+typedef struct {
+	float v_in;
+	float v_comp;
+	float v_filtered;
+	float i_batt_tot;
+	float r_esr_ohm;
+	float confidence;
+	bool esr_override;
+	bool meas_valid;
+	bool compensated;
+	uint32_t status_flags;
+	uint32_t esr_updates;
+	float raw_level;
+	float level;
+	float wh_left;
+	int can_configured_peers;
+	int can_active_peers;
+	bool can_unsaved;
+} mc_batt_soc_status_t;
+
 float mc_interface_get_battery_level(float *wh_left);
+void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out);
+void mc_interface_batt_esr_reset(void);
+void mc_interface_batt_esr_set_override(bool enable, float r_ohm);
+typedef enum {
+	MC_BATT_CAN_SAVE_OK = 0,
+	MC_BATT_CAN_SAVE_MOTOR_ACTIVE,
+	MC_BATT_CAN_SAVE_FAILED,
+} mc_batt_can_save_res_t;
+
+bool mc_interface_batt_can_add_peer(int id);
+bool mc_interface_batt_can_remove_peer(int id);
+void mc_interface_batt_can_clear_peers(void);
+bool mc_interface_batt_can_has_peer(int id);
+mc_batt_can_save_res_t mc_interface_batt_can_save_peers(void);
 float mc_interface_get_speed(void);
 float mc_interface_get_distance(void);
 float mc_interface_get_distance_abs(void);
@@ -114,6 +148,7 @@ void mc_interface_override_temp_motor(float temp);
 void mc_interface_ignore_input_both(int time_ms);
 void mc_interface_release_motor_override_both(void);
 bool mc_interface_wait_for_motor_release_both(float timeout);
+bool mc_interface_is_motor_idle_for_flash(void);
 
 // Statistics
 float mc_interface_stat_speed_avg(void);
