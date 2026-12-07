@@ -73,10 +73,12 @@ static thread_t *blocking_tp;
 
 // Private variables
 static char print_buffer[PRINT_BUFFER_SIZE];
-static uint8_t blocking_thread_cmd_buffer[PACKET_MAX_PL_LEN];
+static uint8_t blocking_thread_cmd_buffer[PACKET_MAX_PL_LEN + 1];
 static volatile unsigned int blocking_thread_cmd_len = 0;
-static volatile bool is_blocking = false;
+static volatile bool is_blocking = true;
 static volatile int blocking_thread_motor = 1;
+static uint32_t blocking_submitted_seq = 0;
+static uint32_t blocking_done_seq = 0;
 static void(* volatile send_func)(unsigned char *data, unsigned int len) = 0;
 static void(* volatile send_func_blocking)(unsigned char *data, unsigned int len) = 0;
 static void(* volatile send_func_nrf)(unsigned char *data, unsigned int len) = 0;
@@ -86,13 +88,45 @@ static void(* volatile hwdata_func)(unsigned char *data, unsigned int len) = 0;
 static disp_pos_mode display_position_mode;
 static mutex_t print_mutex;
 static mutex_t terminal_mutex;
+static mutex_t blocking_mutex;
+static condition_variable_t blocking_cond;
 static volatile int fw_version_sent_cnt = 0;
 static bool is_initialized = false;
 static int nrf_flags = 0;
 
+static void __attribute__((noinline)) process_terminal_sync_self(
+		const uint8_t *data, unsigned int len,
+		void(*reply_func)(unsigned char *data, unsigned int len)) {
+	static char cmd_buf[PACKET_MAX_PL_LEN + 1];
+	unsigned int cmd_len = (len <= PACKET_MAX_PL_LEN) ? len : PACKET_MAX_PL_LEN;
+
+	if (cmd_len > 0) {
+		memcpy(cmd_buf, data, cmd_len);
+	}
+	cmd_buf[cmd_len] = '\0';
+
+	void(* volatile prev_reply_func)(unsigned char *data, unsigned int len) = send_func_blocking;
+	send_func_blocking = reply_func;
+
+	// ChibiOS mutexes here are non-recursive; avoid deadlocking if a terminal
+	// callback on blocking_thread invokes COMM_TERMINAL_CMD_SYNC.
+	bool lock_mtx = (terminal_mutex.m_owner != chThdGetSelfX());
+	if (lock_mtx) {
+		chMtxLock(&terminal_mutex);
+	}
+	terminal_process_string(cmd_buf);
+	if (lock_mtx) {
+		chMtxUnlock(&terminal_mutex);
+	}
+
+	send_func_blocking = prev_reply_func;
+}
+
 void commands_init(void) {
 	chMtxObjectInit(&print_mutex);
 	chMtxObjectInit(&terminal_mutex);
+	chMtxObjectInit(&blocking_mutex);
+	chCondObjectInit(&blocking_cond);
 	chThdCreateStatic(blocking_thread_wa, sizeof(blocking_thread_wa), NORMALPRIO, blocking_thread, NULL);
 	is_initialized = true;
 }
@@ -1115,12 +1149,41 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		}
 	} break;
 
-	case COMM_TERMINAL_CMD_SYNC:
-		data[len] = '\0';
-		chMtxLock(&terminal_mutex);
-		terminal_process_string((char*)data);
-		chMtxUnlock(&terminal_mutex);
-		break;
+	case COMM_TERMINAL_CMD_SYNC: {
+		if (!is_initialized) {
+			break;
+		}
+
+		if (chThdGetSelfX() == blocking_tp) {
+			process_terminal_sync_self(data, len, reply_func);
+			break;
+		}
+
+		unsigned int cmd_len = (len < PACKET_MAX_PL_LEN) ? len : (PACKET_MAX_PL_LEN - 1);
+
+		chMtxLock(&blocking_mutex);
+		while (is_blocking) {
+			chCondWait(&blocking_cond);
+		}
+
+		blocking_thread_cmd_buffer[0] = COMM_TERMINAL_CMD;
+		if (cmd_len > 0) {
+			memcpy(blocking_thread_cmd_buffer + 1, data, cmd_len);
+		}
+		blocking_thread_cmd_buffer[cmd_len + 1] = '\0';
+		blocking_thread_cmd_len = cmd_len + 1;
+		is_blocking = true;
+		blocking_thread_motor = mc_interface_get_motor_thread();
+		send_func_blocking = reply_func;
+
+		uint32_t target_seq = ++blocking_submitted_seq;
+		chEvtSignal(blocking_tp, (eventmask_t)1);
+
+		while ((int32_t)(blocking_done_seq - target_seq) < 0) {
+			chCondWait(&blocking_cond);
+		}
+		chMtxUnlock(&blocking_mutex);
+	} break;
 
 	case COMM_GET_IMU_DATA: {
 		int32_t ind = 0;
@@ -1709,7 +1772,12 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 	case COMM_GET_IMU_CALIBRATION:
 	case COMM_BM_MEM_WRITE:
 	case COMM_CAN_UPDATE_BAUD_ALL:
-		if (!is_blocking) {
+		if (!is_initialized) {
+			break;
+		}
+
+		chMtxLock(&blocking_mutex);
+		if (!is_blocking && len < PACKET_MAX_PL_LEN) {
 			memcpy(blocking_thread_cmd_buffer, data - 1, len + 1);
 			blocking_thread_cmd_len = len + 1;
 			is_blocking = true;
@@ -1717,6 +1785,7 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 			send_func_blocking = reply_func;
 			chEvtSignal(blocking_tp, (eventmask_t)1);
 		}
+		chMtxUnlock(&blocking_mutex);
 		break;
 
 	default:
@@ -2113,7 +2182,11 @@ static THD_FUNCTION(blocking_thread, arg) {
 #endif
 
 	for(;;) {
+		chMtxLock(&blocking_mutex);
 		is_blocking = false;
+		blocking_done_seq = blocking_submitted_seq;
+		chCondBroadcast(&blocking_cond);
+		chMtxUnlock(&blocking_mutex);
 
 		chEvtWaitAny((eventmask_t) 1);
 
@@ -2383,6 +2456,9 @@ static THD_FUNCTION(blocking_thread, arg) {
 		} break;
 
 		case COMM_TERMINAL_CMD:
+			if (len >= PACKET_MAX_PL_LEN) {
+				len = PACKET_MAX_PL_LEN - 1;
+			}
 			data[len] = '\0';
 			chMtxLock(&terminal_mutex);
 			terminal_process_string((char*)data);
