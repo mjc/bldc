@@ -3970,12 +3970,6 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 	} else if (compare_symbol(name, &syms_vesc.si_wheel_diameter)) {
 		mcconf->si_wheel_diameter = lbm_dec_as_float(args[1]);
 		changed_mc = 1;
-	} else if (compare_symbol(name, &syms_vesc.si_battery_cells)) {
-		mcconf->si_battery_cells = lbm_dec_as_i32(args[1]);
-		changed_mc = 1;
-	} else if (compare_symbol(name, &syms_vesc.si_battery_ah)) {
-		mcconf->si_battery_ah = lbm_dec_as_float(args[1]);
-		changed_mc = 1;
 	} else if (compare_symbol(name, &syms_vesc.foc_encoder_offset)) {
 		mcconf->foc_encoder_offset = lbm_dec_as_float(args[1]);
 		changed_mc = 1;
@@ -4028,6 +4022,12 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 
 		if (compare_symbol(name, &syms_vesc.motor_type)) {
 			mcconf->motor_type = lbm_dec_as_i32(args[1]);
+			changed_mc = 2;
+		} else if (compare_symbol(name, &syms_vesc.si_battery_cells)) {
+			mcconf->si_battery_cells = lbm_dec_as_i32(args[1]);
+			changed_mc = 2;
+		} else if (compare_symbol(name, &syms_vesc.si_battery_ah)) {
+			mcconf->si_battery_ah = lbm_dec_as_float(args[1]);
 			changed_mc = 2;
 		} else if (compare_symbol(name, &syms_vesc.foc_sensor_mode)) {
 			mcconf->foc_sensor_mode = lbm_dec_as_i32(args[1]);

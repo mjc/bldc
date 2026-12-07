@@ -92,7 +92,29 @@ void mc_interface_sample_print_data(debug_sampling_mode mode, uint16_t len, uint
 		void(*reply_func)(unsigned char *data, unsigned int len));
 float mc_interface_temp_fet_filtered(void);
 float mc_interface_temp_motor_filtered(void);
+typedef struct {
+	float v_in;
+	float v_comp;
+	float v_filtered;
+	float i_batt_tot;
+	float r_esr_ohm;
+	float confidence;
+	bool esr_override;
+	bool meas_valid;
+	bool compensated;
+	uint32_t status_flags;
+	uint32_t esr_updates;
+	float raw_level;
+	float level;
+	float wh_left;
+	int can_active_peers;
+	uint8_t can_peer_ids[10];
+} mc_batt_soc_status_t;
+
 float mc_interface_get_battery_level(float *wh_left);
+void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out);
+void mc_interface_batt_esr_reset(void);
+void mc_interface_batt_esr_set_override(bool enable, float r_ohm);
 float mc_interface_get_speed(void);
 float mc_interface_get_distance(void);
 float mc_interface_get_distance_abs(void);

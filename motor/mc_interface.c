@@ -28,6 +28,9 @@
 #include "hw.h"
 #include "terminal.h"
 #include "ema.h"
+#include "batt_esr.h"
+#include "batt_soc.h"
+#include "batt_soc_can.h"
 #include "utils_math.h"
 #include "utils_sys.h"
 #include "ch.h"
@@ -44,6 +47,8 @@
 #include "events.h"
 #include "timer.h"
 #include "confgenerator.h"
+#include "conf_general.h"
+#include "main.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -104,6 +109,68 @@ static volatile motor_if_state_t m_motor_1;
 #ifdef HW_HAS_DUAL_MOTORS
 static volatile motor_if_state_t m_motor_2;
 #endif
+typedef struct {
+	BATTERY_TYPE batt_type;
+	int cells;
+	float batt_ah;
+	batt_esr_ctrl_sync_t sync;
+	bool boot_seeded;
+} batt_esr_ctrl_t;
+
+typedef struct {
+	float v_in;
+	float v_comp;
+	float v_filtered;
+	float i_batt_tot;
+	float r_esr_ohm;
+	float confidence;
+	bool esr_override;
+	bool meas_valid;
+	bool compensated;
+	uint32_t status_flags;
+	uint32_t esr_updates;
+	BATTERY_TYPE batt_type;
+	int cells;
+	float batt_ah;
+	int can_active_peers;
+	uint8_t can_peer_ids[BATT_SOC_CAN_MAX_PEERS];
+} batt_esr_telemetry_t;
+
+_Static_assert(sizeof(((mc_batt_soc_status_t *)0)->can_peer_ids) == BATT_SOC_CAN_MAX_PEERS,
+		"mc_batt_soc_status_t.can_peer_ids must match BATT_SOC_CAN_MAX_PEERS");
+
+// Single-owner estimator state (mutated exclusively by timer_thread).
+static batt_esr_state_t m_batt_esr;
+#if CAN_ENABLE
+static batt_soc_can_state_t m_batt_can;
+#endif
+static batt_esr_ctrl_t m_timer_ctrl;
+static systime_t m_batt_esr_last_time = 0;
+static volatile float m_batt_v_comp_last = 0.0f;
+static int m_batt_esr_div = 0;
+
+// Bounded critical-section snapshots (timer_thread never acquires m_batt_ctrl_mtx).
+static mutex_t m_batt_ctrl_mtx;
+static batt_esr_ctrl_t m_batt_ctrl;
+static batt_esr_telemetry_t m_batt_tel;
+
+static void batt_ctrl_publish_locked(const batt_esr_ctrl_t *next) {
+	utils_sys_lock_cnt();
+	m_batt_ctrl = *next;
+	utils_sys_unlock_cnt();
+}
+
+static void batt_ctrl_read(batt_esr_ctrl_t *out) {
+	utils_sys_lock_cnt();
+	*out = m_batt_ctrl;
+	utils_sys_unlock_cnt();
+}
+
+static void batt_tel_publish(const batt_esr_telemetry_t *snap) {
+	utils_sys_lock_cnt();
+	m_batt_tel = *snap;
+	utils_sys_unlock_cnt();
+}
 
 // Sampling variables
 #ifndef ADC_SAMPLE_MAX_LEN
@@ -157,7 +224,7 @@ static void(*pwn_done_func)(void) = 0;
 static void(* volatile send_func_sample)(unsigned char *data, unsigned int len) = 0;
 
 // Threads
-static THD_WORKING_AREA(timer_thread_wa, 512);
+static THD_WORKING_AREA(timer_thread_wa, 768);
 static THD_FUNCTION(timer_thread, arg);
 static THD_WORKING_AREA(sample_send_thread_wa, 512);
 static THD_FUNCTION(sample_send_thread, arg);
@@ -205,6 +272,20 @@ void mc_interface_init(bool reset_conf) {
 	m_sample_is_second_motor = false;
 
 	mc_interface_stat_reset();
+	chMtxObjectInit(&m_batt_ctrl_mtx);
+	memset(&m_batt_ctrl, 0, sizeof(m_batt_ctrl));
+	m_batt_ctrl.batt_type = m_motor_1.m_conf.si_battery_type;
+	m_batt_ctrl.cells = m_motor_1.m_conf.si_battery_cells;
+	m_batt_ctrl.batt_ah = m_motor_1.m_conf.si_battery_ah;
+	m_timer_ctrl = m_batt_ctrl;
+	memset(&m_batt_tel, 0, sizeof(m_batt_tel));
+	batt_esr_init(&m_batt_esr);
+#if CAN_ENABLE
+	batt_soc_can_init(&m_batt_can);
+#endif
+	m_batt_v_comp_last = 0.0f;
+	m_batt_esr_div = 0;
+	m_batt_esr_last_time = chVTGetSystemTimeX();
 
 	// Start threads
 	chThdCreateStatic(timer_thread_wa, sizeof(timer_thread_wa), NORMALPRIO, timer_thread, NULL);
@@ -264,14 +345,51 @@ void mc_interface_init(bool reset_conf) {
 	}
 
 	// Seed the filters from live reading so consumers don't see them slowly
-	// converge from 0 after boot.
-	m_motor_1.m_input_voltage_filtered = GET_INPUT_VOLTAGE();
-	m_motor_1.m_input_voltage_filtered_slower = m_motor_1.m_input_voltage_filtered;
+	// converge from 0 after boot. Preserve each motor's already-converged
+	// ADC filter (used by discharge/regen cutoffs) and only overwrite it when
+	// calibration was skipped or the filter is still uninitialized.
+	chSysLock();
+	float v_raw = GET_INPUT_VOLTAGE();
+	bool raw_ok = isfinite(v_raw) && v_raw > 0.0f;
+	float v_filt1 = m_motor_1.m_input_voltage_filtered;
+	bool filt1_converged = isfinite(v_filt1) && v_filt1 > 0.0f &&
+			(!raw_ok || fabsf(v_filt1 - v_raw) < 0.25f * v_raw);
+	float v_seed = filt1_converged ? v_filt1 : (raw_ok ? v_raw : 0.0f);
+	if (!filt1_converged) {
+		m_motor_1.m_input_voltage_filtered = v_seed;
+	}
+	m_motor_1.m_input_voltage_filtered_slower = v_seed;
 #ifdef HW_HAS_DUAL_MOTORS
-	m_motor_2.m_input_voltage_filtered = m_motor_1.m_input_voltage_filtered;
-	m_motor_2.m_input_voltage_filtered_slower = m_motor_1.m_input_voltage_filtered;
+	float v_filt2 = m_motor_2.m_input_voltage_filtered;
+	bool filt2_converged = isfinite(v_filt2) && v_filt2 > 0.0f &&
+			(!raw_ok || fabsf(v_filt2 - v_raw) < 0.25f * v_raw);
+	if (!filt2_converged) {
+		m_motor_2.m_input_voltage_filtered = raw_ok ? v_raw : v_seed;
+	}
+	m_motor_2.m_input_voltage_filtered_slower = v_seed;
 #endif
+	m_batt_v_comp_last = v_seed;
+	batt_esr_telemetry_t tel_seed = {0};
+	tel_seed.v_in = v_seed;
+	tel_seed.v_comp = v_seed;
+	tel_seed.v_filtered = v_seed;
+	tel_seed.meas_valid = raw_ok || filt1_converged;
+	tel_seed.status_flags = (tel_seed.meas_valid ? BATT_ESR_STATUS_VALID : BATT_ESR_STATUS_INVALID_VOLTAGE) |
+			BATT_ESR_STATUS_UNCOMPENSATED;
+	tel_seed.batt_type = m_motor_1.m_conf.si_battery_type;
+	tel_seed.cells = m_motor_1.m_conf.si_battery_cells;
+	tel_seed.batt_ah = m_motor_1.m_conf.si_battery_ah;
+	m_batt_tel = tel_seed;
+	chSysUnlock();
 
+	chMtxLock(&m_batt_ctrl_mtx);
+	batt_esr_ctrl_t next = m_batt_ctrl;
+	next.sync.invalidate_gen++;
+	next.sync.override_enabled = false;
+	next.sync.r_override_ohm = 0.0f;
+	next.boot_seeded = true;
+	batt_ctrl_publish_locked(&next);
+	chMtxUnlock(&m_batt_ctrl_mtx);
 	bms_init((bms_config*)&m_motor_1.m_conf.bms);
 }
 
@@ -326,6 +444,32 @@ int mc_interface_get_motor_thread(void) {
 
 const volatile mc_configuration* mc_interface_get_configuration(void) {
 	return &motor_now()->m_conf;
+}
+
+static void mc_conf_apply_locked(volatile motor_if_state_t *motor,
+		const mc_configuration *configuration) {
+	chMtxLock(&m_batt_ctrl_mtx);
+	bool is_primary = (motor == &m_motor_1);
+	bool batt_pack_changed = is_primary &&
+			(motor->m_conf.si_battery_type != configuration->si_battery_type ||
+			motor->m_conf.si_battery_cells != configuration->si_battery_cells);
+	bool batt_meta_changed = is_primary &&
+			(batt_pack_changed ||
+			motor->m_conf.si_battery_ah != configuration->si_battery_ah);
+	motor->m_conf = *configuration;
+	if (batt_meta_changed) {
+		batt_esr_ctrl_t next = m_batt_ctrl;
+		next.batt_type = configuration->si_battery_type;
+		next.cells = configuration->si_battery_cells;
+		next.batt_ah = configuration->si_battery_ah;
+		if (batt_pack_changed) {
+			next.sync.override_enabled = false;
+			next.sync.r_override_ohm = 0.0f;
+			next.sync.invalidate_gen++;
+		}
+		batt_ctrl_publish_locked(&next);
+	}
+	chMtxUnlock(&m_batt_ctrl_mtx);
 }
 
 void mc_interface_set_configuration(mc_configuration *configuration) {
@@ -386,7 +530,7 @@ void mc_interface_set_configuration(mc_configuration *configuration) {
 		}
 #endif
 
-		motor->m_conf = *configuration;
+		mc_conf_apply_locked(motor, configuration);
 
 		switch (motor->m_conf.motor_type) {
 		case MOTOR_TYPE_BLDC:
@@ -406,7 +550,7 @@ void mc_interface_set_configuration(mc_configuration *configuration) {
 			break;
 		}
 	} else {
-		motor->m_conf = *configuration;
+		mc_conf_apply_locked(motor, configuration);
 	}
 
 	update_override_limits(motor, &motor->m_conf);
@@ -1574,51 +1718,78 @@ float mc_interface_temp_motor_filtered(void) {
  * Battery level, range 0 to 1
  */
 float mc_interface_get_battery_level(float *wh_left) {
+	batt_esr_telemetry_t tel;
+	utils_sys_lock_cnt();
+	tel = m_batt_tel;
+	utils_sys_unlock_cnt();
+
 	const volatile mc_configuration *conf = mc_interface_get_configuration();
 	const float v_in = motor_now()->m_input_voltage_filtered_slower;
-	float battery_avg_voltage = 0.0;
-	float battery_avg_voltage_left = 0.0;
-	float ah_left = 0;
-	float ah_tot = conf->si_battery_ah;
+	if ((tel.status_flags & BATT_ESR_STATUS_INVALID_VOLTAGE) != 0U ||
+			!isfinite(v_in) || v_in <= 0.0f) {
+		if (wh_left) {
+			*wh_left = 0.0f;
+		}
+		return 0.0f;
+	}
+	return batt_soc_voltage_level(conf->si_battery_type,
+			conf->si_battery_cells, conf->si_battery_ah, v_in, wh_left);
+}
 
-	switch (conf->si_battery_type) {
-	case BATTERY_TYPE_LIION_3_0__4_2:
-		battery_avg_voltage = ((3.2 + 4.2) / 2.0) * (float)(conf->si_battery_cells);
-		battery_avg_voltage_left = ((3.2 * (float)(conf->si_battery_cells) + v_in) / 2.0);
-		float batt_left = utils_map(v_in / (float)(conf->si_battery_cells),
-									3.2, 4.2, 0.0, 1.0);
-		batt_left = utils_batt_liion_norm_v_to_capacity(batt_left);
-		ah_tot *= 0.85; // 0.85 because the battery is not fully depleted at 3.2V / cell
-		ah_left = batt_left * ah_tot;
-		break;
-
-	case BATTERY_TYPE_LIIRON_2_6__3_6:
-		battery_avg_voltage = ((2.8 + 3.6) / 2.0) * (float)(conf->si_battery_cells);
-		battery_avg_voltage_left = ((2.8 * (float)(conf->si_battery_cells) + v_in) / 2.0);
-		ah_left = utils_map(v_in / (float)(conf->si_battery_cells),
-				2.6, 3.6, 0.0, conf->si_battery_ah);
-		break;
-
-	case BATTERY_TYPE_LEAD_ACID:
-		// TODO: This does not really work for lead-acid batteries
-		battery_avg_voltage = ((2.1 + 2.36) / 2.0) * (float)(conf->si_battery_cells);
-		battery_avg_voltage_left = ((2.1 * (float)(conf->si_battery_cells) + v_in) / 2.0);
-		ah_left = utils_map(v_in / (float)(conf->si_battery_cells),
-				2.1, 2.36, 0.0, conf->si_battery_ah);
-		break;
-
-	default:
-		break;
+void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out) {
+	if (!out) {
+		return;
 	}
 
-	const float wh_batt_tot = ah_tot * battery_avg_voltage;
-	const float wh_batt_left = ah_left * battery_avg_voltage_left;
+	batt_esr_telemetry_t tel;
+	utils_sys_lock_cnt();
+	tel = m_batt_tel;
+	utils_sys_unlock_cnt();
 
-	if (wh_left) {
-		*wh_left = wh_batt_left;
+	float r_esr_ohm = tel.r_esr_ohm;
+	utils_truncate_number(&r_esr_ohm, 0.0f, batt_esr_max_ohm(tel.cells));
+
+	float wh_left = 0.0f;
+	out->v_in = tel.v_in;
+	out->v_comp = tel.v_comp;
+	out->v_filtered = tel.v_filtered;
+	out->i_batt_tot = tel.i_batt_tot;
+	out->r_esr_ohm = r_esr_ohm;
+	out->confidence = tel.confidence;
+	out->esr_override = tel.esr_override;
+	out->meas_valid = tel.meas_valid;
+	out->compensated = tel.compensated;
+	out->status_flags = tel.status_flags;
+	out->esr_updates = tel.esr_updates;
+	out->raw_level = tel.meas_valid ? batt_soc_voltage_level(tel.batt_type, tel.cells, tel.batt_ah, tel.v_in, NULL) : 0.0f;
+	out->level = tel.meas_valid ? batt_soc_voltage_level(tel.batt_type, tel.cells, tel.batt_ah, tel.v_filtered, &wh_left) : 0.0f;
+	out->wh_left = wh_left;
+	out->can_active_peers = tel.can_active_peers;
+	memcpy(out->can_peer_ids, tel.can_peer_ids, sizeof(out->can_peer_ids));
+}
+
+void mc_interface_batt_esr_reset(void) {
+	chMtxLock(&m_batt_ctrl_mtx);
+	batt_esr_ctrl_t next = m_batt_ctrl;
+	next.sync.reset_gen++;
+	batt_ctrl_publish_locked(&next);
+	chMtxUnlock(&m_batt_ctrl_mtx);
+}
+
+void mc_interface_batt_esr_set_override(bool enable, float r_ohm) {
+	chMtxLock(&m_batt_ctrl_mtx);
+	const int cells = m_motor_1.m_conf.si_battery_cells;
+	if (enable && isfinite(r_ohm) && r_ohm >= 0.0f) {
+		utils_truncate_number(&r_ohm, 0.0f, batt_esr_max_ohm(cells));
+	} else {
+		r_ohm = 0.0f;
 	}
-
-	return wh_batt_left / wh_batt_tot;
+	batt_esr_ctrl_t next = m_batt_ctrl;
+	next.sync.override_enabled = enable;
+	next.sync.r_override_ohm = r_ohm;
+	next.sync.override_gen++;
+	batt_ctrl_publish_locked(&next);
+	chMtxUnlock(&m_batt_ctrl_mtx);
 }
 
 /**
@@ -1704,9 +1875,10 @@ setup_values mc_interface_get_setup_values(void) {
 			val.wh_charge_tot += msg3->watt_hours_charged;
 		}
 
-		can_status_msg_4 *msg4 = comm_can_get_status_msg_4_index(i);
-		if (msg4->id >= 0 && UTILS_AGE_S(msg4->rx_time) < 1.0) {
-			val.current_in_tot += msg4->current_in;
+		can_status_msg_4 msg4_snap;
+		if (comm_can_get_status_msg_4_snapshot_index(i, &msg4_snap) &&
+				UTILS_AGE_S(msg4_snap.rx_time) < 1.0) {
+			val.current_in_tot += msg4_snap.current_in;
 		}
 	}
 
@@ -1837,7 +2009,7 @@ int mc_interface_try_input(void) {
 
 	int retval = motor_now()->m_ignore_iterations;
 
-	if (!motor_now()->m_ignore_iterations && motor_now()->m_lock_enabled) {
+	if (!retval && motor_now()->m_lock_enabled) {
 		if (!motor_now()->m_lock_override_once) {
 			retval = 1;
 		} else {
@@ -2574,16 +2746,177 @@ static volatile motor_if_state_t *motor_now(void) {
 #endif
 }
 
+#if CAN_ENABLE
+static bool is_local_controller_id(int id) {
+	if (!main_init_done()) {
+		return false;
+	}
+	const app_configuration *appconf = app_get_configuration();
+	if (id == appconf->controller_id) {
+		return true;
+	}
+#ifdef HW_HAS_DUAL_MOTORS
+	if (id == utils_second_motor_id()) {
+		return true;
+	}
+#endif
+	return false;
+}
+
+static bool peer_voltage_compatible(int id, float v_local) {
+	can_status_msg_5 msg5_snap = {0};
+	bool found_msg5 = comm_can_get_status_msg_5_snapshot_id(id, &msg5_snap);
+	if (found_msg5 && UTILS_AGE_S(msg5_snap.rx_time) >= 1.0f) {
+		return false;
+	}
+	return batt_soc_can_peer_compatible(found_msg5, msg5_snap.v_in, v_local);
+}
+
+static size_t collect_can_batt_peers(batt_soc_can_peer_input_t *peers, size_t max_peers,
+		float v_local, systime_t pass_now) {
+	if (!main_init_done()) {
+		return 0;
+	}
+
+	size_t count = 0;
+	for (int i = 0; i < CAN_STATUS_MSGS_TO_STORE && count < max_peers; i++) {
+		can_status_msg_4 msg4_snap;
+		if (!comm_can_get_status_msg_4_snapshot_index(i, &msg4_snap)) {
+			continue;
+		}
+		const int32_t age_ticks = (int32_t)(pass_now - msg4_snap.rx_time);
+		if (age_ticks < 0) {
+			// Skip frames queued after this collection pass started; evaluate next tick.
+			continue;
+		}
+		const float msg4_age_s = (float)age_ticks / (float)CH_CFG_ST_FREQUENCY;
+		if (!is_local_controller_id(msg4_snap.id) &&
+				msg4_age_s <= BATT_SOC_CAN_COMP_FRESH_S &&
+				peer_voltage_compatible(msg4_snap.id, v_local)) {
+			batt_soc_can_peer_input_t *p = &peers[count++];
+			memset(p, 0, sizeof(*p));
+			p->id = msg4_snap.id;
+			p->msg4_fresh = true;
+			p->current_in = msg4_snap.current_in;
+			p->msg4_rx_time = (uint32_t)msg4_snap.rx_time;
+			p->msg4_age_s = msg4_age_s;
+		}
+	}
+
+	return count;
+}
+#endif
+
+static __attribute__((noinline)) void run_batt_esr_task(void) {
+#if CAN_ENABLE
+	static batt_soc_can_peer_input_t peers[BATT_SOC_CAN_MAX_PEERS];
+#endif
+	systime_t now = chVTGetSystemTimeX();
+	float dt = (float)(systime_t)(now - m_batt_esr_last_time) / (float)CH_CFG_ST_FREQUENCY;
+	m_batt_esr_last_time = now;
+	utils_truncate_number(&dt, 0.001f, 10.0f);
+
+	const float v_in = m_motor_1.m_input_voltage_filtered;
+	float i_batt_tot = mc_interface_get_tot_current_in_filtered();
+#ifdef HW_HAS_DUAL_MOTORS
+	mc_interface_select_motor_thread(2);
+	i_batt_tot += mc_interface_get_tot_current_in_filtered();
+	mc_interface_select_motor_thread(1);
+#endif
+
+	batt_esr_ctrl_t ctrl_next;
+	batt_ctrl_read(&ctrl_next);
+	if (!ctrl_next.boot_seeded) {
+		m_batt_esr_last_time = now;
+		return;
+	}
+	m_timer_ctrl.batt_type = ctrl_next.batt_type;
+	m_timer_ctrl.cells = ctrl_next.cells;
+	m_timer_ctrl.batt_ah = ctrl_next.batt_ah;
+	const uint32_t prev_invalidate_gen = m_timer_ctrl.sync.invalidate_gen;
+	batt_esr_apply_ctrl(&m_batt_esr, &m_timer_ctrl.sync, &ctrl_next.sync);
+	if (m_timer_ctrl.sync.invalidate_gen != prev_invalidate_gen) {
+#if CAN_ENABLE
+		batt_soc_can_init(&m_batt_can);
+#endif
+		if (isfinite(v_in) && v_in > 0.0f) {
+			m_batt_v_comp_last = v_in;
+			m_motor_1.m_input_voltage_filtered_slower = v_in;
+#ifdef HW_HAS_DUAL_MOTORS
+			m_motor_2.m_input_voltage_filtered_slower = v_in;
+#endif
+		}
+	}
+
+	int can_active = 0;
+	bool can_mode = false;
+	bool learn_sample_ready = true;
+	bool can_starved = false;
+	uint8_t can_peer_ids[BATT_SOC_CAN_MAX_PEERS] = {0};
+#if CAN_ENABLE
+	size_t peer_cnt = collect_can_batt_peers(peers, BATT_SOC_CAN_MAX_PEERS, v_in, now);
+	batt_soc_can_result_t can_res = batt_soc_can_step(&m_batt_can, peers, peer_cnt, dt);
+	can_active = can_res.active_peers;
+	can_mode = (can_active > 0);
+	can_starved = can_res.learning_starved;
+	i_batt_tot += can_res.current_in_sum;
+	if (can_res.peer_set_changed) {
+		batt_esr_notify_discontinuity(&m_batt_esr, v_in, i_batt_tot);
+	}
+	learn_sample_ready = can_mode ? can_res.all_msg4_updated : true;
+	int pid_idx = 0;
+	for (size_t i = 0; i < BATT_SOC_CAN_MAX_PEERS && pid_idx < can_active; i++) {
+		if (m_batt_can.slots[i].active) {
+			can_peer_ids[pid_idx++] = (uint8_t)m_batt_can.slots[i].id;
+		}
+	}
+#endif
+
+	float v_comp = batt_esr_step_synced(&m_batt_esr, v_in,
+			i_batt_tot, m_timer_ctrl.cells, dt,
+			can_mode, true, learn_sample_ready, can_starved);
+	if (m_batt_esr.meas_valid) {
+		m_batt_v_comp_last = v_comp;
+	}
+
+	batt_esr_telemetry_t tel_snap = {
+		.v_in = v_in,
+		.v_comp = v_comp,
+		.v_filtered = m_motor_1.m_input_voltage_filtered_slower,
+		.i_batt_tot = i_batt_tot,
+		.r_esr_ohm = batt_esr_get_resistance(&m_batt_esr),
+		.confidence = batt_esr_get_confidence(&m_batt_esr),
+		.esr_override = m_batt_esr.override_enabled,
+		.meas_valid = m_batt_esr.meas_valid,
+		.compensated = m_batt_esr.compensated,
+		.status_flags = m_batt_esr.status_flags,
+		.esr_updates = m_batt_esr.update_count,
+		.batt_type = m_timer_ctrl.batt_type,
+		.cells = m_timer_ctrl.cells,
+		.batt_ah = m_timer_ctrl.batt_ah,
+		.can_active_peers = can_active,
+	};
+	memcpy(tel_snap.can_peer_ids, can_peer_ids, sizeof(tel_snap.can_peer_ids));
+	batt_tel_publish(&tel_snap);
+}
+
 static void run_timer_tasks(volatile motor_if_state_t *motor) {
 	bool is_motor_1 = motor == &m_motor_1;
 	mc_interface_select_motor_thread(is_motor_1 ? 1 : 2);
+
+	if (is_motor_1 && ++m_batt_esr_div >= 10) {
+		m_batt_esr_div = 0;
+		run_batt_esr_task();
+	}
 
 	float voltage_fc = powf(2.0, -(float)motor->m_conf.m_batt_filter_const * 0.25);
 	if (UTILS_AGE_S(0) < 10) {
 		// Run the filter faster in the beginning to avoid convergence latency at boot
 		voltage_fc = 0.01;
 	}
-	motor->m_input_voltage_filtered_slower = ema_next(motor->m_input_voltage_filtered_slower, motor->m_input_voltage_filtered, voltage_fc);
+	if (m_batt_esr.meas_valid) {
+		motor->m_input_voltage_filtered_slower = ema_next(motor->m_input_voltage_filtered_slower, m_batt_v_comp_last, voltage_fc);
+	}
 
 	// Update backup data (for motor 1 only)
 	if (is_motor_1) {
@@ -2603,13 +2936,12 @@ static void run_timer_tasks(volatile motor_if_state_t *motor) {
 	}
 
 	utils_sys_lock_cnt();
-	// Decrease fault iterations
 	if (motor->m_ignore_iterations > 0) {
 		motor->m_ignore_iterations--;
-	}
-	if (motor->m_ignore_iterations == 0) {
-		if (!(is_motor_1 ? IS_DRV_FAULT() : IS_DRV_FAULT_2())) {
-			motor->m_fault_now = FAULT_CODE_NONE;
+		if (motor->m_ignore_iterations == 0) {
+			if (!(is_motor_1 ? IS_DRV_FAULT() : IS_DRV_FAULT_2())) {
+				motor->m_fault_now = FAULT_CODE_NONE;
+			}
 		}
 	}
 	utils_sys_unlock_cnt();
