@@ -199,15 +199,18 @@ static THD_FUNCTION(thread_func, arg) {
 	bool first_sample = true;
 
 	while (!chThdShouldTerminateX()) {
+		uint32_t ts = 0;
 		bool drdy = false;
 		if (m_drdy_active) {
-			drdy = drdy_wait(m_drdy, DRDY_TIMEOUT_PERIODS * period);
+			drdy = drdy_wait(m_drdy, DRDY_TIMEOUT_PERIODS * period, &ts);
 			if (chThdShouldTerminateX()) {
 				break;
 			}
 		}
 
-		uint32_t ts = drdy ? drdy_timestamp(m_drdy) : timer_time_now();
+		if (!drdy) {
+			ts = timer_time_now();
+		}
 
 		float accel[3], gyro[3], mag[3];
 		if (!m_dev->interface->read_sample(m_dev, accel, gyro, mag)) {
