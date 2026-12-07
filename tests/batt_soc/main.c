@@ -972,6 +972,117 @@ static void test_ctrl_invalidation_vs_newer_override(void) {
 	ASSERT_NEAR(batt_esr_get_confidence(&esr), 0.0f, 1e-6f);
 }
 
+#define HOST_CAN_SLOTS 10
+
+typedef struct {
+	int id;
+	uint32_t rx_time;
+	float current_in;
+	uint32_t rx_seq;
+} host_can_msg_t;
+
+typedef struct {
+	pthread_mutex_t lock;
+	host_can_msg_t slots[HOST_CAN_SLOTS];
+	int writers_done;
+} host_can_table_t;
+
+typedef struct {
+	host_can_table_t *table;
+	int id_base;
+} host_can_writer_arg_t;
+
+static void host_can_publish_slot(host_can_table_t *table, int id, uint32_t frame) {
+	const float ci = (float)id * 10.0f + (float)frame * 0.001f;
+	pthread_mutex_lock(&table->lock);
+	for (int i = 0; i < HOST_CAN_SLOTS; i++) {
+		if (table->slots[i].id == id || table->slots[i].id == -1) {
+			table->slots[i].id = id;
+			table->slots[i].rx_time = frame;
+			table->slots[i].current_in = ci;
+			table->slots[i].rx_seq = frame;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&table->lock);
+}
+
+static void *can_multi_writer_thread(void *arg) {
+	host_can_writer_arg_t *wa = (host_can_writer_arg_t *)arg;
+	for (uint32_t frame = 1U; frame <= 20000U; frame++) {
+		for (int k = 0; k < 3; k++) {
+			host_can_publish_slot(wa->table, wa->id_base + k, frame);
+		}
+		if ((frame & 63U) == 0U) {
+			sched_yield();
+		}
+	}
+	__atomic_fetch_add(&wa->table->writers_done, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void test_can_multi_writer_slot_allocation_and_snapshot(void) {
+	host_can_table_t table;
+	memset(&table, 0, sizeof(table));
+	pthread_mutex_init(&table.lock, NULL);
+	for (int i = 0; i < HOST_CAN_SLOTS; i++) {
+		table.slots[i].id = -1;
+	}
+
+	// Two concurrent writers (RX thread + dual-motor loopback) allocating 6 distinct IDs
+	// simultaneously while a snapshot reader scans all slots.
+	host_can_writer_arg_t arg_rx = { .table = &table, .id_base = 10 };
+	host_can_writer_arg_t arg_lb = { .table = &table, .id_base = 20 };
+	pthread_t thr_rx, thr_lb;
+	if (pthread_create(&thr_rx, NULL, can_multi_writer_thread, &arg_rx) != 0) {
+		ASSERT_TRUE(0);
+		pthread_mutex_destroy(&table.lock);
+		return;
+	}
+	if (pthread_create(&thr_lb, NULL, can_multi_writer_thread, &arg_lb) != 0) {
+		ASSERT_TRUE(0);
+		pthread_join(thr_rx, NULL);
+		pthread_mutex_destroy(&table.lock);
+		return;
+	}
+
+	while (__atomic_load_n(&table.writers_done, __ATOMIC_ACQUIRE) < 2) {
+		for (int i = 0; i < HOST_CAN_SLOTS; i++) {
+			host_can_msg_t snap;
+			pthread_mutex_lock(&table.lock);
+			snap = table.slots[i];
+			pthread_mutex_unlock(&table.lock);
+			if (snap.id != -1) {
+				ASSERT_TRUE(snap.rx_time == snap.rx_seq);
+				ASSERT_NEAR(snap.current_in,
+						(float)snap.id * 10.0f + (float)snap.rx_time * 0.001f, 1e-3f);
+			}
+		}
+		sched_yield();
+	}
+	pthread_join(thr_rx, NULL);
+	pthread_join(thr_lb, NULL);
+
+	// Verify all 6 distinct IDs survived with zero slot collision/eviction.
+	int found_mask = 0;
+	pthread_mutex_lock(&table.lock);
+	for (int i = 0; i < HOST_CAN_SLOTS; i++) {
+		int id = table.slots[i].id;
+		if (id >= 10 && id < 13) {
+			ASSERT_TRUE((found_mask & (1 << (id - 10))) == 0);
+			found_mask |= (1 << (id - 10));
+			ASSERT_TRUE(table.slots[i].rx_time == 20000U);
+		} else if (id >= 20 && id < 23) {
+			ASSERT_TRUE((found_mask & (1 << (3 + (id - 20)))) == 0);
+			found_mask |= (1 << (3 + (id - 20)));
+			ASSERT_TRUE(table.slots[i].rx_time == 20000U);
+		}
+	}
+	pthread_mutex_unlock(&table.lock);
+	pthread_mutex_destroy(&table.lock);
+	ASSERT_TRUE(found_mask == 0x3F);
+}
+
 int main(void) {
 	test_liion_ocv_curve_and_bounds();
 	test_lifepo4_ocv_curve_and_plateau();
@@ -989,6 +1100,7 @@ int main(void) {
 	test_can_peer_aggregation_and_topology();
 	test_esr_delayed_can_peer_sync();
 	test_ctrl_invalidation_vs_newer_override();
+	test_can_multi_writer_slot_allocation_and_snapshot();
 
 	if (g_failures > 0) {
 		fprintf(stderr, "batt_soc tests FAILED (%d failures)\n", g_failures);
