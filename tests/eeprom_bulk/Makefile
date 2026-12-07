@@ -1,0 +1,39 @@
+TARGET = test_eeprom_bulk
+CC = gcc
+TOP = ../..
+
+CFLAGS = -O2 -g -Wall -Wextra -Werror -std=gnu99 -pthread -fsanitize=address,undefined
+CFLAGS += -MMD -MP -ffunction-sections -fdata-sections -DNO_STM32 -D_GNU_SOURCE
+CFLAGS += -DHW_HEADER=\"hw_test.h\" -DHW_SOURCE=\"hw_test.c\"
+CFLAGS += -I. -I$(TOP) -I$(TOP)/driver -I$(TOP)/motor -I$(TOP)/util
+CFLAGS += -I$(TOP)/comm -I$(TOP)/encoder -I$(TOP)/applications
+CFLAGS += -I$(TOP)/imu -I$(TOP)/lispBM -I$(TOP)/lispBM/c_libs
+
+LDFLAGS = -pthread -fsanitize=address,undefined -Wl,--gc-sections
+LIBS = -lm
+
+SRCS = main.c test_c_if_abi.c $(TOP)/conf_general.c
+OBJS = $(notdir $(SRCS:.c=.o))
+DEPS = $(OBJS:.o=.d)
+
+.PHONY: default all clean run
+
+default: $(TARGET)
+all: default
+
+%.o: %.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+%.o: $(TOP)/%.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(TARGET): $(OBJS)
+	$(CC) $(OBJS) $(LDFLAGS) $(LIBS) -o $@
+
+run: $(TARGET)
+	./$(TARGET)
+
+clean:
+	rm -f $(OBJS) $(DEPS) $(TARGET)
+
+-include $(DEPS)
