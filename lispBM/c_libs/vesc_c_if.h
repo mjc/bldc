@@ -379,7 +379,10 @@ typedef struct {
 	int (*printf)(const char *str, ...);
 	void* (*malloc)(size_t bytes);
 	void (*free)(void *prt);
+	// stack_size must be at least the OS minimum working-area size; returns 0 on failure.
 	lib_thread (*spawn)(void (*fun)(void *arg), size_t stack_size, const char *name, void *arg);
+	// Blocks until thd exits and is reaped. When called by thd on itself, sets the
+	// termination flag and returns asynchronously; the worker must return from fun.
 	void (*request_terminate)(lib_thread thd);
 	bool (*should_terminate)(void);
 	void** (*get_arg)(uint32_t prog_addr);
