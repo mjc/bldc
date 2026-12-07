@@ -672,6 +672,12 @@ typedef struct {
 
 	// Functions below were added in firmware 7.00
 	void (*foc_set_fw_override)(float current);
+
+	// Bulk custom EEPROM extension (check != NULL before calling; zero-initialized on older firmware)
+	// Non-atomic: writes 16-bit halfwords sequentially without rollback. A failed or
+	// power-interrupted write can leave mixed old/new or torn 32-bit values; callers
+	// requiring integrity must store CRC/versioned records.
+	bool (*store_eeprom_vars)(const eeprom_var *values, int start_address, size_t count);
 } vesc_c_if;
 
 typedef struct {
