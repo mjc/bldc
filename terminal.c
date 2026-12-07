@@ -38,6 +38,7 @@
 #include "mempools.h"
 #include "crc.h"
 #include "firmware_metadata.h"
+#include "batt_esr.h"
 
 #include <string.h>
 #include <ctype.h>
@@ -67,6 +68,115 @@ static volatile int fault_vec_write = 0;
 static terminal_callback_struct callbacks[CALLBACK_LEN];
 static int callback_write = 0;
 
+// Private functions
+static const char *batt_can_save_note(mc_batt_can_save_res_t res) {
+	switch (res) {
+	case MC_BATT_CAN_SAVE_OK:
+		return "saved";
+	case MC_BATT_CAN_SAVE_MOTOR_ACTIVE:
+		return "RAM only - stop motor and run 'batt_soc can save'";
+	default:
+		return "RAM only - EEPROM write failed";
+	}
+}
+
+static __attribute__((noinline)) void cmd_batt_soc(int argc, char **argv) {
+	if (argc == 1) {
+		mc_batt_soc_status_t st;
+		mc_interface_get_batt_soc_status(&st);
+		commands_printf("V_in       : %.2f V%s", (double)st.v_in,
+				st.meas_valid ? "" : " (INVALID)");
+		commands_printf("V_comp     : %.2f V (%s)", (double)st.v_comp,
+				st.compensated ? "comp" : "raw");
+		commands_printf("V_filtered : %.2f V", (double)st.v_filtered);
+		commands_printf("I_batt_tot : %.2f A", (double)st.i_batt_tot);
+		commands_printf("R_esr      : %.1f mOhm (%s, conf %.0f%%, %lu updates)",
+				(double)(st.r_esr_ohm * 1e3f),
+				st.esr_override ? "override" : "auto",
+				(double)(st.confidence * 100.0f),
+				(unsigned long)st.esr_updates);
+		commands_printf("Status     : 0x%02lx%s%s%s",
+				(unsigned long)st.status_flags,
+				(st.status_flags & BATT_ESR_STATUS_DEGRADED) ? " DEGRADED" : "",
+				(st.status_flags & BATT_ESR_STATUS_LEARNING_STARVED) ? " LEARNING_STARVED" : "",
+				!st.compensated ? " UNCOMPENSATED" : " OK");
+		commands_printf("Level raw  : %.1f %%", (double)(st.raw_level * 100.0f));
+		commands_printf("Level comp : %.1f %% (%.1f Wh left)",
+				(double)(st.level * 100.0f), (double)st.wh_left);
+		commands_printf("CAN peers  : %d / %d active",
+				st.can_active_peers, st.can_configured_peers);
+		bool any_peer = false;
+		for (int id = 0; id <= 255; id++) {
+			if (mc_interface_batt_can_has_peer(id)) {
+				commands_printf("  CAN peer ID %d", id);
+				any_peer = true;
+			}
+		}
+		if (!any_peer) {
+			commands_printf("  CAN allowlist empty (use batt_soc can add <id>)");
+		}
+		if (st.can_unsaved) {
+			commands_printf("  Warning: CAN allowlist not saved to EEPROM (run 'batt_soc can save')");
+		}
+		commands_printf("");
+	} else if (argc == 3 && strcmp(argv[1], "esr") == 0 && strcmp(argv[2], "reset") == 0) {
+		mc_interface_batt_esr_reset();
+		commands_printf("Battery ESR estimator reset\n");
+	} else if (argc == 3 && strcmp(argv[1], "esr") == 0 && strcmp(argv[2], "auto") == 0) {
+		mc_interface_batt_esr_set_override(false, 0.0f);
+		commands_printf("Battery ESR set to auto\n");
+	} else if (argc == 4 && strcmp(argv[1], "esr") == 0 && strcmp(argv[2], "set") == 0) {
+		float r_mohm = -1.0f;
+		char extra = 0;
+		if (sscanf(argv[3], "%f %c", &r_mohm, &extra) == 1 && isfinite(r_mohm) && r_mohm >= 0.0f) {
+			if (r_mohm == 0.0f) {
+				r_mohm = 0.0f;
+			}
+			mc_interface_batt_esr_set_override(true, r_mohm * 1e-3f);
+			commands_printf("Battery ESR override requested: %.1f mOhm\n", (double)r_mohm);
+		} else {
+			commands_printf("Invalid resistance. Usage: batt_soc esr set <mohm >= 0>\n");
+		}
+	} else if (argc == 4 && strcmp(argv[1], "can") == 0 && strcmp(argv[2], "add") == 0) {
+		int id = -1;
+		char extra = 0;
+		if (sscanf(argv[3], "%d %c", &id, &extra) == 1 && mc_interface_batt_can_add_peer(id)) {
+			commands_printf("Added shared-pack CAN peer %d (%s)\n", id,
+					batt_can_save_note(mc_interface_batt_can_save_peers()));
+		} else {
+			commands_printf("Cannot add CAN peer (0..255, non-local, CAN enabled, max 10 peers)\n");
+		}
+	} else if (argc == 4 && strcmp(argv[1], "can") == 0 && strcmp(argv[2], "del") == 0) {
+		int id = -1;
+		char extra = 0;
+		if (sscanf(argv[3], "%d %c", &id, &extra) == 1 && mc_interface_batt_can_remove_peer(id)) {
+			commands_printf("Removed shared-pack CAN peer %d (%s)\n", id,
+					batt_can_save_note(mc_interface_batt_can_save_peers()));
+		} else {
+			commands_printf("Invalid CAN peer ID (0..255)\n");
+		}
+	} else if (argc == 3 && strcmp(argv[1], "can") == 0 && strcmp(argv[2], "clear") == 0) {
+		mc_interface_batt_can_clear_peers();
+		commands_printf("Cleared shared-pack CAN peer allowlist (%s)\n",
+				batt_can_save_note(mc_interface_batt_can_save_peers()));
+	} else if (argc == 3 && strcmp(argv[1], "can") == 0 && strcmp(argv[2], "save") == 0) {
+		mc_batt_can_save_res_t res = mc_interface_batt_can_save_peers();
+		if (res == MC_BATT_CAN_SAVE_OK) {
+			commands_printf("Saved shared-pack CAN peer allowlist\n");
+		} else if (res == MC_BATT_CAN_SAVE_MOTOR_ACTIVE) {
+			commands_printf("Cannot save CAN peers while motor is running\n");
+		} else {
+			commands_printf("Failed to save shared-pack CAN peer allowlist to EEPROM\n");
+		}
+	} else {
+		commands_printf("Usage: batt_soc | batt_soc esr reset|auto|set <mohm> | batt_soc can add|del <id> | batt_soc can clear|save\n");
+	}
+}
+
+static __attribute__((noinline)) void cmd_batt_soc_help(void) {
+	commands_printf("batt_soc [esr reset|auto|set <mohm> | can add|del <id> | can clear|save]");
+	commands_printf("  Print battery sag-compensation status or configure ESR/CAN peer overrides.");
+}
 __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 	// Echo command so user can see what they previously ran
 	commands_printf("-> %s \n", str);
@@ -986,6 +1096,8 @@ __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 		}
 	} else if (strcmp(argv[0], "uptime") == 0) {
 		commands_printf("Uptime: %.2f s\n", (double)chVTGetSystemTimeX() / (double)CH_CFG_ST_FREQUENCY);
+	} else if (strcmp(argv[0], "batt_soc") == 0) {
+		cmd_batt_soc(argc, argv);
 	} else if (strcmp(argv[0], "hall_analyze") == 0) {
 		if (argc == 2) {
 			float current = -1.0;
@@ -1263,6 +1375,8 @@ __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 
 		commands_printf("uptime");
 		commands_printf("  Prints how many seconds have passed since boot.");
+
+		cmd_batt_soc_help();
 
 		commands_printf("hall_analyze [current]");
 		commands_printf("  Rotate motor in open loop and analyze hall sensors.");
