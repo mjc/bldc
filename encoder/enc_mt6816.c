@@ -52,7 +52,9 @@ bool enc_mt6816_init(MT6816_config_t *cfg) {
 	palSetPadMode(cfg->mosi_gpio, cfg->mosi_pin,
 			PAL_MODE_ALTERNATE(cfg->spi_af) | PAL_STM32_OSPEED_HIGHEST);
 
+	spiAcquireBus(cfg->spi_dev);
 	spiStart(cfg->spi_dev, &(cfg->hw_spi_cfg));
+	spiReleaseBus(cfg->spi_dev);
 
 	cfg->state.spi_error_rate = 0.0;
 	cfg->state.encoder_no_magnet_error_rate = 0.0;
@@ -65,18 +67,24 @@ void enc_mt6816_deinit(MT6816_config_t *cfg) {
 		return;
 	}
 
+	spiAcquireBus(cfg->spi_dev);
+	spiStop(cfg->spi_dev);
+	spiReleaseBus(cfg->spi_dev);
+
 	palSetPadMode(cfg->miso_gpio, cfg->miso_pin, PAL_MODE_INPUT_PULLUP);
 	palSetPadMode(cfg->sck_gpio, cfg->sck_pin, PAL_MODE_INPUT_PULLUP);
 	palSetPadMode(cfg->nss_gpio, cfg->nss_pin, PAL_MODE_INPUT_PULLUP);
 	palSetPadMode(cfg->mosi_gpio, cfg->mosi_pin, PAL_MODE_INPUT_PULLUP);
-
-	spiStop(cfg->spi_dev);
 
 	cfg->state.last_enc_angle = 0.0;
 	cfg->state.spi_error_rate = 0.0;
 }
 
 void enc_mt6816_routine(MT6816_config_t *cfg) {
+	if (cfg->spi_dev == NULL) {
+		return;
+	}
+
 	const float alpha = ema_alpha_tau(1.0, timer_seconds_elapsed_since(cfg->state.last_update_time));
 	cfg->state.last_update_time = timer_time_now();
 
@@ -89,12 +97,17 @@ void enc_mt6816_routine(MT6816_config_t *cfg) {
 #define SPI_BEGIN()		spi_bb_delay(); palClearPad(cfg->nss_gpio, cfg->nss_pin); spi_bb_delay();
 #define SPI_END()		spi_bb_delay(); palSetPad(cfg->nss_gpio, cfg->nss_pin); spi_bb_delay();
 
-	// TODO: The fact that the polled version is used means that it is
-	// more or less pointless to use the hardware SPI as the CPU sits
-	// and wastes cycles waiting for the hardware to finish.
-	//
-	// A better approach would be to use spiStartExchangeI and use a callback
-	// for when the operation finishes and process the data from there.
+	spiAcquireBus(cfg->spi_dev);
+	if (cfg->spi_dev->state != SPI_READY) {
+		spiReleaseBus(cfg->spi_dev);
+		++cfg->state.spi_error_cnt;
+		ema_step(&cfg->state.spi_error_rate, 1.0, alpha);
+		return;
+	}
+	if (cfg->spi_dev->config != &(cfg->hw_spi_cfg)) {
+		spiStart(cfg->spi_dev, &(cfg->hw_spi_cfg));
+	}
+
 	SPI_BEGIN();
 	reg_data_03 = spiPolledExchange(cfg->spi_dev, reg_addr_03);
 	SPI_END();
@@ -102,6 +115,7 @@ void enc_mt6816_routine(MT6816_config_t *cfg) {
 	SPI_BEGIN();
 	reg_data_04 = spiPolledExchange(cfg->spi_dev, reg_addr_04);
 	SPI_END();
+	spiReleaseBus(cfg->spi_dev);
 
 	pos = (reg_data_03 << 8) | reg_data_04;
 	cfg->state.spi_val = pos;
