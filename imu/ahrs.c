@@ -103,7 +103,12 @@ void ahrs_update_initial_orientation(const float *accelXYZ, const float *magXYZ,
 
 void ahrs_update_mahony_imu(const float *gyroXYZ, const float *accelXYZ, float dt, ATTITUDE_INFO *att) {
 	float accelNorm, recipNorm;
-	float qa, qb, qc;
+	float qa, qb, qc, qd;
+
+	float q0 = att->q0;
+	float q1 = att->q1;
+	float q2 = att->q2;
+	float q3 = att->q3;
 
 	float gx = gyroXYZ[0];
 	float gy = gyroXYZ[1];
@@ -136,9 +141,9 @@ void ahrs_update_mahony_imu(const float *gyroXYZ, const float *accelXYZ, float d
 		az *= recipNorm;
 
 		// Estimated direction of gravity and vector perpendicular to magnetic flux
-		halfvx = att->q1 * att->q3 - att->q0 * att->q2;
-		halfvy = att->q0 * att->q1 + att->q2 * att->q3;
-		halfvz = att->q0 * att->q0 - 0.5f + att->q3 * att->q3;
+		halfvx = q1 * q3 - q0 * q2;
+		halfvy = q0 * q1 + q2 * q3;
+		halfvz = q0 * q0 - 0.5f + q3 * q3;
 
 		// Error is sum of cross product between estimated and measured direction of gravity
 		halfex = (ay * halfvz - az * halfvy);
@@ -169,20 +174,26 @@ void ahrs_update_mahony_imu(const float *gyroXYZ, const float *accelXYZ, float d
 	gx *= (0.5f * dt);		// pre-multiply common factors
 	gy *= (0.5f * dt);
 	gz *= (0.5f * dt);
-	qa = att->q0;
-	qb = att->q1;
-	qc = att->q2;
-	att->q0 += (-qb * gx - qc * gy - att->q3 * gz);
-	att->q1 += (qa * gx + qc * gz - att->q3 * gy);
-	att->q2 += (qa * gy - qb * gz + att->q3 * gx);
-	att->q3 += (qa * gz + qb * gy - qc * gx);
+	qa = q0;
+	qb = q1;
+	qc = q2;
+	qd = q3;
+	q0 += (-qb * gx - qc * gy - qd * gz);
+	q1 += (qa * gx + qc * gz - qd * gy);
+	q2 += (qa * gy - qb * gz + qd * gx);
+	q3 += (qa * gz + qb * gy - qc * gx);
 
 	// Normalize quaternion
-	recipNorm = invSqrt(att->q0 * att->q0 + att->q1 * att->q1 + att->q2 * att->q2 + att->q3 * att->q3);
-	att->q0 *= recipNorm;
-	att->q1 *= recipNorm;
-	att->q2 *= recipNorm;
-	att->q3 *= recipNorm;
+	recipNorm = invSqrt(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+	q0 *= recipNorm;
+	q1 *= recipNorm;
+	q2 *= recipNorm;
+	q3 *= recipNorm;
+
+	att->q0 = q0;
+	att->q1 = q1;
+	att->q2 = q2;
+	att->q3 = q3;
 }
 
 void ahrs_update_madgwick_imu(const float *gyroXYZ, const float *accelXYZ, float dt, ATTITUDE_INFO *att) {
