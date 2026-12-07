@@ -57,6 +57,7 @@ void packet_send_packet(unsigned char *data, unsigned int len, PACKET_STATE_t *s
 typedef enum {
 	LIB_THD_RUNNING = 0,
 	LIB_THD_REAPING,
+	LIB_THD_CLEANING,
 } lib_thd_state_t;
 
 typedef enum {
@@ -78,8 +79,11 @@ typedef struct lib_thd_info {
 } lib_thd_info;
 
 #define LIB_NUM_MAX		10
+#ifndef LIB_SHUTDOWN_TIMEOUT_MS
+#define LIB_SHUTDOWN_TIMEOUT_MS	2000U
+#endif
 static lib_info loaded_libs[LIB_NUM_MAX] = {0};
-static lib_slot_state_t lib_slot_state[LIB_NUM_MAX] = {0};
+static uint32_t lib_slot_state[LIB_NUM_MAX] = {0};
 
 static bool lib_init_done = false;
 
@@ -121,6 +125,17 @@ static lib_thd_info *find_thread_by_id_locked(uint32_t id) {
 static void finish_reap_thread(lib_thd_info *target) {
 	void *w_mem = target->w_mem;
 	chThdWait(target->thd);
+
+	/*
+	 * Clear target->thd and transition to LIB_THD_CLEANING before freeing w_mem
+	 * so an immediate allocator reuse of the working area for a new thread_t
+	 * cannot match lib_request_terminate()'s self-termination check.
+	 */
+	chMtxLock(&lib_thd_mutex);
+	target->thd = NULL;
+	target->state = LIB_THD_CLEANING;
+	chMtxUnlock(&lib_thd_mutex);
+
 	lbm_free(w_mem);
 
 	chMtxLock(&lib_thd_mutex);
@@ -132,7 +147,6 @@ static void finish_reap_thread(lib_thd_info *target) {
 		}
 		pp = &(*pp)->next;
 	}
-	chCondBroadcast(&lib_thd_cv);
 	chMtxUnlock(&lib_thd_mutex);
 
 	lbm_free(target);
@@ -273,10 +287,12 @@ lib_thread lispif_spawn(void (*func)(void*), size_t stack_size, const char *name
  * Requests termination of thd.
  *
  * For any other thread, blocks until the target exits and its working area is
- * reaped (concurrent callers wait for the active reaper to finish). When
- * called by the target thread on itself, sets the termination flag and returns
- * asynchronously; the worker must return from its thread function so the
- * runtime can reap it.
+ * reaped (concurrent callers already waiting on the entry unblock after both
+ * w_mem and metadata reclamation finish; callers arriving after the entry is
+ * unlinked observe it as gone while lispif_stop_lib() drains lib_reaping_count).
+ * When called by the target thread on itself, sets the termination flag and
+ * returns asynchronously; the worker must return from its thread function so
+ * the runtime can reap it.
  */
 static void lib_request_terminate(lib_thread thd) {
 	uint32_t id = (uint32_t)(uintptr_t)thd;
@@ -294,7 +310,7 @@ static void lib_request_terminate(lib_thread thd) {
 			chMtxUnlock(&lib_thd_mutex);
 			return;
 		}
-		if (cur->thd == self) {
+		if (cur->state != LIB_THD_CLEANING && cur->thd != NULL && cur->thd == self) {
 			chThdTerminate(cur->thd);
 			chMtxUnlock(&lib_thd_mutex);
 			return;
@@ -333,16 +349,27 @@ static bool lib_should_terminate(void) {
 	return chThdShouldTerminateX();
 }
 
+/*
+ * Nonblocking, ISR-safe lookup for a loaded native library's arg slot.
+ *
+ * Uses acquire/release atomics against slot writers (which serialize mutations
+ * under lib_thd_mutex) so callers in FOC/ADC ISRs and IMU callbacks never block
+ * or acquire a mutex. Does not extend ownership or lifetime of the pointed-to
+ * library data across a concurrent unload; native libraries must stop their
+ * callbacks and threads in stop_fun before returning.
+ */
 static void** lib_get_arg(uint32_t prog_addr) {
+	if (prog_addr == 0) {
+		return 0;
+	}
 	void **arg = 0;
-	chMtxLock(&lib_thd_mutex);
-	for (int i = 0;i < LIB_NUM_MAX;i++) {
-		if (lib_slot_state[i] != LIB_SLOT_FREE && loaded_libs[i].base_addr == prog_addr) {
+	for (int i = 0; i < LIB_NUM_MAX; i++) {
+		if (__atomic_load_n(&lib_slot_state[i], __ATOMIC_ACQUIRE) != LIB_SLOT_FREE &&
+				__atomic_load_n(&loaded_libs[i].base_addr, __ATOMIC_ACQUIRE) == prog_addr) {
 			arg = &loaded_libs[i].arg;
 			break;
 		}
 	}
-	chMtxUnlock(&lib_thd_mutex);
 	return arg;
 }
 
@@ -1281,7 +1308,8 @@ lbm_value ext_load_native_lib(lbm_value *args, lbm_uint argn) {
 	}
 
 	for (int i = 0;i < LIB_NUM_MAX;i++) {
-		if (lib_slot_state[i] != LIB_SLOT_FREE && loaded_libs[i].base_addr == addr) {
+		if (__atomic_load_n(&lib_slot_state[i], __ATOMIC_RELAXED) != LIB_SLOT_FREE &&
+				__atomic_load_n(&loaded_libs[i].base_addr, __ATOMIC_RELAXED) == addr) {
 			chMtxUnlock(&lib_thd_mutex);
 			lbm_set_error_reason("Library already loaded");
 			return res;
@@ -1290,11 +1318,11 @@ lbm_value ext_load_native_lib(lbm_value *args, lbm_uint argn) {
 
 	int slot_idx = -1;
 	for (int i = 0;i < LIB_NUM_MAX;i++) {
-		if (lib_slot_state[i] == LIB_SLOT_FREE) {
-			lib_slot_state[i] = LIB_SLOT_LOADING;
+		if (__atomic_load_n(&lib_slot_state[i], __ATOMIC_RELAXED) == LIB_SLOT_FREE) {
 			loaded_libs[i].stop_fun = NULL;
 			loaded_libs[i].arg = NULL;
-			loaded_libs[i].base_addr = addr;
+			__atomic_store_n(&loaded_libs[i].base_addr, addr, __ATOMIC_RELEASE);
+			__atomic_store_n(&lib_slot_state[i], LIB_SLOT_LOADING, __ATOMIC_RELEASE);
 			slot_idx = i;
 			break;
 		}
@@ -1314,12 +1342,12 @@ lbm_value ext_load_native_lib(lbm_value *args, lbm_uint argn) {
 			ok = false;
 		}
 		if (ok) {
-			lib_slot_state[slot_idx] = LIB_SLOT_LOADED;
+			__atomic_store_n(&lib_slot_state[slot_idx], LIB_SLOT_LOADED, __ATOMIC_RELEASE);
 		} else {
+			__atomic_store_n(&lib_slot_state[slot_idx], LIB_SLOT_FREE, __ATOMIC_RELEASE);
+			__atomic_store_n(&loaded_libs[slot_idx].base_addr, 0, __ATOMIC_RELEASE);
 			loaded_libs[slot_idx].stop_fun = NULL;
 			loaded_libs[slot_idx].arg = NULL;
-			loaded_libs[slot_idx].base_addr = 0;
-			lib_slot_state[slot_idx] = LIB_SLOT_FREE;
 		}
 		chCondBroadcast(&lib_thd_cv);
 		chMtxUnlock(&lib_thd_mutex);
@@ -1343,7 +1371,7 @@ static bool stop_lib_slot_locked(int slot_idx) {
 	void (*stop_fn)(void *arg) = loaded_libs[slot_idx].stop_fun;
 	void *stop_arg = loaded_libs[slot_idx].arg;
 
-	lib_slot_state[slot_idx] = LIB_SLOT_STOPPING;
+	__atomic_store_n(&lib_slot_state[slot_idx], LIB_SLOT_STOPPING, __ATOMIC_RELEASE);
 	loaded_libs[slot_idx].stop_fun = NULL;
 	chMtxUnlock(&lib_thd_mutex);
 
@@ -1352,10 +1380,30 @@ static bool stop_lib_slot_locked(int slot_idx) {
 	}
 
 	chMtxLock(&lib_thd_mutex);
+	__atomic_store_n(&lib_slot_state[slot_idx], LIB_SLOT_FREE, __ATOMIC_RELEASE);
+	__atomic_store_n(&loaded_libs[slot_idx].base_addr, 0, __ATOMIC_RELEASE);
 	loaded_libs[slot_idx].arg = NULL;
-	loaded_libs[slot_idx].base_addr = 0;
-	lib_slot_state[slot_idx] = LIB_SLOT_FREE;
 	chCondBroadcast(&lib_thd_cv);
+	return true;
+}
+
+/*
+ * Waits on lib_thd_cv until signaled or until the bounded shutdown deadline
+ * expires. Must be called with lib_thd_mutex held; always returns with
+ * lib_thd_mutex held.
+ */
+static bool wait_cond_until_locked(systime_t start, systime_t timeout_ticks) {
+	systime_t elapsed = chVTTimeElapsedSinceX(start);
+	if (elapsed >= timeout_ticks) {
+		return false;
+	}
+	systime_t remaining = timeout_ticks - elapsed;
+	msg_t msg = chCondWaitTimeout(&lib_thd_cv, remaining);
+	if (msg == MSG_TIMEOUT) {
+		// ChibiOS chCondWaitTimeout() releases the mutex and does not re-acquire it on timeout.
+		chMtxLock(&lib_thd_mutex);
+		return false;
+	}
 	return true;
 }
 
@@ -1376,14 +1424,16 @@ lbm_value ext_unload_native_lib(lbm_value *args, lbm_uint argn) {
 	for (;;) {
 		bool wait_stopping = false;
 		for (int i = 0;i < LIB_NUM_MAX;i++) {
-			if (loaded_libs[i].base_addr != addr) {
+			uint32_t st = __atomic_load_n(&lib_slot_state[i], __ATOMIC_RELAXED);
+			if (st == LIB_SLOT_FREE ||
+					__atomic_load_n(&loaded_libs[i].base_addr, __ATOMIC_RELAXED) != addr) {
 				continue;
 			}
-			if (lib_slot_state[i] == LIB_SLOT_STOPPING) {
+			if (st == LIB_SLOT_STOPPING) {
 				wait_stopping = true;
 				break;
 			}
-			if (lib_slot_state[i] == LIB_SLOT_LOADED) {
+			if (st == LIB_SLOT_LOADED) {
 				stop_lib_slot_locked(i);
 				res = lbm_enc_sym(SYM_TRUE);
 				ok = true;
@@ -1414,19 +1464,31 @@ void lispif_start_lib(void) {
 }
 
 void lispif_stop_lib(void) {
+	const systime_t start = chVTGetSystemTimeX();
+	const systime_t timeout_ticks = MS2ST(LIB_SHUTDOWN_TIMEOUT_MS);
+
 	chMtxLock(&lib_thd_mutex);
 	lib_shutting_down = true;
 	chCondBroadcast(&lib_thd_cv);
+
+	// Drain spawns admitted before the shutdown gate closed so they cannot
+	// launch workers referencing data freed by library stop callbacks.
+	while (lib_spawning_count > 0) {
+		if (!wait_cond_until_locked(start, timeout_ticks)) {
+			break;
+		}
+	}
 
 	for (;;) {
 		bool stopped_one = false;
 		bool busy = false;
 		for (int i = 0;i < LIB_NUM_MAX;i++) {
-			if (lib_slot_state[i] == LIB_SLOT_LOADED) {
+			uint32_t st = __atomic_load_n(&lib_slot_state[i], __ATOMIC_RELAXED);
+			if (st == LIB_SLOT_LOADED) {
 				stopped_one = stop_lib_slot_locked(i);
 				break;
 			}
-			if (lib_slot_state[i] == LIB_SLOT_LOADING || lib_slot_state[i] == LIB_SLOT_STOPPING) {
+			if (st == LIB_SLOT_LOADING || st == LIB_SLOT_STOPPING) {
 				busy = true;
 			}
 		}
@@ -1434,7 +1496,9 @@ void lispif_stop_lib(void) {
 			continue;
 		}
 		if (busy) {
-			chCondWait(&lib_thd_cv);
+			if (!wait_cond_until_locked(start, timeout_ticks)) {
+				break;
+			}
 			continue;
 		}
 		break;
@@ -1444,7 +1508,7 @@ void lispif_stop_lib(void) {
 	for (;;) {
 		uint32_t id = 0;
 		for (lib_thd_info *cur = lib_threads_head; cur != NULL; cur = cur->next) {
-			if (cur->thd != self) {
+			if (cur->state == LIB_THD_RUNNING && cur->thd != NULL && cur->thd != self) {
 				id = cur->id;
 				break;
 			}
@@ -1456,7 +1520,9 @@ void lispif_stop_lib(void) {
 			continue;
 		}
 		if (lib_spawning_count > 0 || lib_reaping_count > 0) {
-			chCondWait(&lib_thd_cv);
+			if (!wait_cond_until_locked(start, timeout_ticks)) {
+				break;
+			}
 			continue;
 		}
 		break;
