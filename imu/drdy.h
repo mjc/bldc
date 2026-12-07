@@ -52,9 +52,10 @@ void drdy_init(drdy_t *drdy);
 // Mask the EXTI line again and unregister the instance, leaving the shared vector enabled.
 void drdy_deinit(drdy_t *drdy);
 
-// Block until the next data-ready edge or until timeout elapses. Returns true if an edge was
-// signalled, false on timeout (counted).
-bool drdy_wait(drdy_t *drdy, systime_t timeout);
+// Block until the next data-ready edge or until timeout elapses. When signaled, captures the
+// edge's TIM5 timestamp into *ts_out (if non-NULL) atomically under the system lock and
+// returns true; returns false on timeout (counted).
+bool drdy_wait(drdy_t *drdy, systime_t timeout, uint32_t *ts_out);
 
 // Release a waiter from thread context (e.g. to unblock the loop for shutdown).
 void drdy_signal(drdy_t *drdy);
@@ -62,10 +63,6 @@ void drdy_signal(drdy_t *drdy);
 // Service pending EXTI lines of all armed instances. Called from the shared EXTI vectors in
 // irq_handlers.c.
 void drdy_exti_dispatch(void);
-
-// TIM5 timestamp of the latest data-ready edge, captured in the ISR. Only meaningful after
-// drdy_wait() returned true.
-uint32_t drdy_timestamp(const drdy_t *drdy);
 
 uint32_t drdy_interrupt_count(const drdy_t *drdy);
 uint32_t drdy_timeout_count(const drdy_t *drdy);

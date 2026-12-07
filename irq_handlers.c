@@ -63,9 +63,11 @@ void irq_handlers_init(void) {
 // and sources that share a group's vector coalesce into one handler. Add a source by checking
 // its line below (and, for a source on EXTI lines 0-4, adding that line's handler).
 static void exti_gpio_dispatch(void) {
-	if (EXTI_GetITStatus(HW_ENC_EXTI_LINE) != RESET) {
+	if (EXTI->PR & EXTI->IMR & HW_ENC_EXTI_LINE) {
 		encoder_pin_isr();
 		EXTI_ClearITPendingBit(HW_ENC_EXTI_LINE);
+		(void)EXTI->PR;
+		__DSB();
 	}
 	drdy_exti_dispatch();
 }
@@ -104,7 +106,7 @@ CH_IRQ_HANDLER(TIM2_IRQHandler) {
 CH_IRQ_HANDLER(PVD_IRQHandler) {
 	CH_IRQ_PROLOGUE();
 
-	if (EXTI_GetITStatus(EXTI_Line16) != RESET) {
+	if (EXTI->PR & EXTI->IMR & EXTI_Line16) {
 		// Log the fault. Supply voltage dropped below 2.9V,
 		// could corrupt an ongoing flash programming
 		mc_interface_fault_stop(FAULT_CODE_MCU_UNDER_VOLTAGE, false, true);
@@ -119,7 +121,8 @@ CH_IRQ_HANDLER(PVD_IRQHandler) {
 
 		// Clear the PVD pending bit
 		EXTI_ClearITPendingBit(EXTI_Line16);
-		EXTI_ClearFlag(EXTI_Line16);
+		(void)EXTI->PR;
+		__DSB();
 	}
 
 	CH_IRQ_EPILOGUE();
