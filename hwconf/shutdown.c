@@ -39,7 +39,7 @@ bool shutdown_sample_button(void) {
 // Private variables
 bool volatile m_button_pressed = false;
 static volatile float m_inactivity_time = 0.0;
-static THD_WORKING_AREA(shutdown_thread_wa, 256);
+static THD_WORKING_AREA(shutdown_thread_wa, 512);
 static mutex_t m_sample_mutex;
 static volatile bool m_init_done = false;
 static volatile bool m_sampling_disabled = false;
@@ -287,7 +287,7 @@ static THD_FUNCTION(shutdown_thread, arg) {
 
 // Private variables
 static volatile float m_inactivity_time = 0.0;
-static THD_WORKING_AREA(shutdown_thread_wa, 128);
+static THD_WORKING_AREA(shutdown_thread_wa, 512);
 
 // Private functions
 static THD_FUNCTION(shutdown_thread, arg);
