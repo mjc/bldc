@@ -683,6 +683,11 @@ void smart_switch_pin_init(void) {
 }
 
 void smart_switch_set_sampling_disabled(bool dis) {
+	if (!shutdown_mutex_init_done || utils_sys_is_locked()) {
+		shutdown_sample_dis = dis;
+		return;
+	}
+
 	chMtxLock(&shutdown_mutex);
 	shutdown_sample_dis = dis;
 	chMtxUnlock(&shutdown_mutex);
