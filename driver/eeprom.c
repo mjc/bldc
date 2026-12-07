@@ -44,9 +44,74 @@ extern uint16_t VirtAddVarTab[NB_OF_VAR];
 /* Private functions ---------------------------------------------------------*/
 static FLASH_Status EE_Format(void);
 static uint16_t EE_FindValidPage(uint8_t Operation);
+static uint32_t EE_PageBaseAddress(uint16_t Page);
+static uint16_t EE_ReadVariableFromPage(uint16_t Page, uint16_t VirtAddress, uint16_t *Data);
 static uint16_t EE_VerifyPageFullWriteVariable(uint16_t VirtAddress, uint16_t Data);
-static uint16_t EE_PageTransfer(uint16_t VirtAddress, uint16_t Data);
+static uint16_t EE_TransferToNewPage(uint16_t SkipVirtAddress, bool has_new_var, uint16_t NewData);
 static uint16_t EE_EraseSectorIfNotEmpty(uint32_t FLASH_Sector, uint8_t VoltageRange);
+
+static uint32_t EE_PageBaseAddress(uint16_t Page)
+{
+	return (uint32_t)(EEPROM_START_ADDRESS + (uint32_t)(Page * PAGE_SIZE));
+}
+
+static uint16_t EE_ReadVariableFromPage(uint16_t Page, uint16_t VirtAddress, uint16_t *Data)
+{
+	uint32_t PageStartAddress = EE_PageBaseAddress(Page);
+	uint32_t Address = (uint32_t)((EEPROM_START_ADDRESS - 2U) + (uint32_t)((1U + Page) * PAGE_SIZE));
+
+	while (Address > (PageStartAddress + 2U))
+	{
+		if (EE_FLASH_READ16(Address) == VirtAddress)
+		{
+			*Data = EE_FLASH_READ16(Address - 2U);
+			return 0;
+		}
+		Address -= 4U;
+	}
+
+	return 1;
+}
+
+static uint16_t EE_RecoverPageTransfer(uint16_t ReceivePage, uint16_t ValidPage, uint32_t ValidPageId)
+{
+	uint16_t Existing = 0;
+
+	/* Copy any live variables from ValidPage not already present in ReceivePage.
+	 * Checking ReceivePage first makes recovery idempotent across repeated power
+	 * losses during either EE_PageTransfer() or EE_Compact() and preserves any
+	 * triggering new variable already written at ReceivePage + 4. */
+	for (uint16_t VarIdx = 0; VarIdx < NB_OF_VAR; VarIdx++)
+	{
+		uint16_t VirtAddr = VirtAddVarTab[VarIdx];
+		if (VirtAddr == 0U || VirtAddr == 0xFFFFU)
+		{
+			continue;
+		}
+		if (EE_ReadVariableFromPage(ReceivePage, VirtAddr, &Existing) == 0U)
+		{
+			continue;
+		}
+		if (EE_ReadVariableFromPage(ValidPage, VirtAddr, &DataVar) == 0U)
+		{
+			uint16_t EepromStatus = EE_VerifyPageFullWriteVariable(VirtAddr, DataVar);
+			if (EepromStatus != FLASH_COMPLETE)
+			{
+				return EepromStatus;
+			}
+		}
+	}
+
+	/* Erase the old valid page before marking ReceivePage valid so power loss
+	 * can never leave both pages marked VALID_PAGE. */
+	uint16_t FlashStatus = EE_EraseSectorIfNotEmpty(ValidPageId, VOLTAGE_RANGE);
+	if (FlashStatus != FLASH_COMPLETE)
+	{
+		return FlashStatus;
+	}
+
+	return FLASH_ProgramHalfWord(EE_PageBaseAddress(ReceivePage), VALID_PAGE);
+}
 
 /**
  * @brief  Restore the pages to a known good state in case of page's status
@@ -58,15 +123,12 @@ static uint16_t EE_EraseSectorIfNotEmpty(uint32_t FLASH_Sector, uint8_t VoltageR
 uint16_t EE_Init(void)
 {
 	uint16_t PageStatus0 = 6, PageStatus1 = 6;
-	uint16_t VarIdx = 0;
-	uint16_t EepromStatus = 0, ReadStatus = 0;
-	int16_t x = -1;
-	uint16_t  FlashStatus;
+	uint16_t FlashStatus;
 
 	/* Get Page0 status */
-	PageStatus0 = (*(__IO uint16_t*)PAGE0_BASE_ADDRESS);
+	PageStatus0 = EE_FLASH_READ16(PAGE0_BASE_ADDRESS);
 	/* Get Page1 status */
-	PageStatus1 = (*(__IO uint16_t*)PAGE1_BASE_ADDRESS);
+	PageStatus1 = EE_FLASH_READ16(PAGE1_BASE_ADDRESS);
 
 	/* Check for invalid header states and repair if necessary */
 	switch (PageStatus0)
@@ -74,9 +136,7 @@ uint16_t EE_Init(void)
 	case ERASED:
 		if (PageStatus1 == VALID_PAGE) /* Page0 erased, Page1 valid */
 		{
-			/* Erase Page0 */
-			FlashStatus = EE_EraseSectorIfNotEmpty(PAGE0_ID,VOLTAGE_RANGE);
-			/* If erase operation was failed, a Flash error code is returned */
+			FlashStatus = EE_EraseSectorIfNotEmpty(PAGE0_ID, VOLTAGE_RANGE);
 			if (FlashStatus != FLASH_COMPLETE)
 			{
 				return FlashStatus;
@@ -84,16 +144,12 @@ uint16_t EE_Init(void)
 		}
 		else if (PageStatus1 == RECEIVE_DATA) /* Page0 erased, Page1 receive */
 		{
-			/* Erase Page0 */
 			FlashStatus = EE_EraseSectorIfNotEmpty(PAGE0_ID, VOLTAGE_RANGE);
-			/* If erase operation was failed, a Flash error code is returned */
 			if (FlashStatus != FLASH_COMPLETE)
 			{
 				return FlashStatus;
 			}
-			/* Mark Page1 as valid */
 			FlashStatus = FLASH_ProgramHalfWord(PAGE1_BASE_ADDRESS, VALID_PAGE);
-			/* If program operation was failed, a Flash error code is returned */
 			if (FlashStatus != FLASH_COMPLETE)
 			{
 				return FlashStatus;
@@ -101,9 +157,7 @@ uint16_t EE_Init(void)
 		}
 		else /* First EEPROM access (Page0&1 are erased) or invalid state -> format EEPROM */
 		{
-			/* Erase both Page0 and Page1 and set Page0 as valid page */
 			FlashStatus = EE_Format();
-			/* If erase/program operation was failed, a Flash error code is returned */
 			if (FlashStatus != FLASH_COMPLETE)
 			{
 				return FlashStatus;
@@ -114,40 +168,7 @@ uint16_t EE_Init(void)
 	case RECEIVE_DATA:
 		if (PageStatus1 == VALID_PAGE) /* Page0 receive, Page1 valid */
 		{
-			/* Transfer data from Page1 to Page0 */
-			for (VarIdx = 0; VarIdx < NB_OF_VAR; VarIdx++)
-			{
-				if (( *(__IO uint16_t*)(PAGE0_BASE_ADDRESS + 6)) == VirtAddVarTab[VarIdx])
-				{
-					x = VarIdx;
-				}
-				if (VarIdx != x)
-				{
-					/* Read the last variables' updates */
-					ReadStatus = EE_ReadVariable(VirtAddVarTab[VarIdx], &DataVar);
-					/* In case variable corresponding to the virtual address was found */
-					if (ReadStatus != 0x1)
-					{
-						/* Transfer the variable to the Page0 */
-						EepromStatus = EE_VerifyPageFullWriteVariable(VirtAddVarTab[VarIdx], DataVar);
-						/* If program operation was failed, a Flash error code is returned */
-						if (EepromStatus != FLASH_COMPLETE)
-						{
-							return EepromStatus;
-						}
-					}
-				}
-			}
-			/* Mark Page0 as valid */
-			FlashStatus = FLASH_ProgramHalfWord(PAGE0_BASE_ADDRESS, VALID_PAGE);
-			/* If program operation was failed, a Flash error code is returned */
-			if (FlashStatus != FLASH_COMPLETE)
-			{
-				return FlashStatus;
-			}
-			/* Erase Page1 */
-			FlashStatus = EE_EraseSectorIfNotEmpty(PAGE1_ID, VOLTAGE_RANGE);
-			/* If erase operation was failed, a Flash error code is returned */
+			FlashStatus = EE_RecoverPageTransfer(PAGE0, PAGE1, PAGE1_ID);
 			if (FlashStatus != FLASH_COMPLETE)
 			{
 				return FlashStatus;
@@ -155,16 +176,12 @@ uint16_t EE_Init(void)
 		}
 		else if (PageStatus1 == ERASED) /* Page0 receive, Page1 erased */
 		{
-			/* Erase Page1 */
 			FlashStatus = EE_EraseSectorIfNotEmpty(PAGE1_ID, VOLTAGE_RANGE);
-			/* If erase operation was failed, a Flash error code is returned */
 			if (FlashStatus != FLASH_COMPLETE)
 			{
 				return FlashStatus;
 			}
-			/* Mark Page0 as valid */
 			FlashStatus = FLASH_ProgramHalfWord(PAGE0_BASE_ADDRESS, VALID_PAGE);
-			/* If program operation was failed, a Flash error code is returned */
 			if (FlashStatus != FLASH_COMPLETE)
 			{
 				return FlashStatus;
@@ -172,9 +189,7 @@ uint16_t EE_Init(void)
 		}
 		else /* Invalid state -> format eeprom */
 		{
-			/* Erase both Page0 and Page1 and set Page0 as valid page */
 			FlashStatus = EE_Format();
-			/* If erase/program operation was failed, a Flash error code is returned */
 			if (FlashStatus != FLASH_COMPLETE)
 			{
 				return FlashStatus;
@@ -185,9 +200,7 @@ uint16_t EE_Init(void)
 	case VALID_PAGE:
 		if (PageStatus1 == VALID_PAGE) /* Invalid state -> format eeprom */
 		{
-			/* Erase both Page0 and Page1 and set Page0 as valid page */
 			FlashStatus = EE_Format();
-			/* If erase/program operation was failed, a Flash error code is returned */
 			if (FlashStatus != FLASH_COMPLETE)
 			{
 				return FlashStatus;
@@ -195,50 +208,23 @@ uint16_t EE_Init(void)
 		}
 		else if (PageStatus1 == ERASED) /* Page0 valid, Page1 erased */
 		{
-			/* Erase Page1 */
 			FlashStatus = EE_EraseSectorIfNotEmpty(PAGE1_ID, VOLTAGE_RANGE);
-			/* If erase operation was failed, a Flash error code is returned */
 			if (FlashStatus != FLASH_COMPLETE)
 			{
 				return FlashStatus;
 			}
 		}
-		else /* Page0 valid, Page1 receive */
+		else if (PageStatus1 == RECEIVE_DATA) /* Page0 valid, Page1 receive */
 		{
-			/* Transfer data from Page0 to Page1 */
-			for (VarIdx = 0; VarIdx < NB_OF_VAR; VarIdx++)
-			{
-				if ((*(__IO uint16_t*)(PAGE1_BASE_ADDRESS + 6)) == VirtAddVarTab[VarIdx])
-				{
-					x = VarIdx;
-				}
-				if (VarIdx != x)
-				{
-					/* Read the last variables' updates */
-					ReadStatus = EE_ReadVariable(VirtAddVarTab[VarIdx], &DataVar);
-					/* In case variable corresponding to the virtual address was found */
-					if (ReadStatus != 0x1)
-					{
-						/* Transfer the variable to the Page1 */
-						EepromStatus = EE_VerifyPageFullWriteVariable(VirtAddVarTab[VarIdx], DataVar);
-						/* If program operation was failed, a Flash error code is returned */
-						if (EepromStatus != FLASH_COMPLETE)
-						{
-							return EepromStatus;
-						}
-					}
-				}
-			}
-			/* Mark Page1 as valid */
-			FlashStatus = FLASH_ProgramHalfWord(PAGE1_BASE_ADDRESS, VALID_PAGE);
-			/* If program operation was failed, a Flash error code is returned */
+			FlashStatus = EE_RecoverPageTransfer(PAGE1, PAGE0, PAGE0_ID);
 			if (FlashStatus != FLASH_COMPLETE)
 			{
 				return FlashStatus;
 			}
-			/* Erase Page0 */
-			FlashStatus = EE_EraseSectorIfNotEmpty(PAGE0_ID, VOLTAGE_RANGE);
-			/* If erase operation was failed, a Flash error code is returned */
+		}
+		else /* Invalid state -> format eeprom */
+		{
+			FlashStatus = EE_Format();
 			if (FlashStatus != FLASH_COMPLETE)
 			{
 				return FlashStatus;
@@ -247,9 +233,7 @@ uint16_t EE_Init(void)
 		break;
 
 	default:  /* Any other state -> format eeprom */
-		/* Erase both Page0 and Page1 and set Page0 as valid page */
 		FlashStatus = EE_Format();
-		/* If erase/program operation was failed, a Flash error code is returned */
 		if (FlashStatus != FLASH_COMPLETE)
 		{
 			return FlashStatus;
@@ -264,7 +248,7 @@ uint16_t EE_Init(void)
  * @brief  Returns the last stored variable data, if found, which correspond to
  *   the passed virtual address
  * @param  VirtAddress: Variable virtual address
- * @param  Data: Global variable contains the read variable value
+ * @param  Data: Pointer receiving the read variable value
  * @retval Success or error status:
  *           - 0: if variable was found
  *           - 1: if the variable was not found
@@ -272,85 +256,106 @@ uint16_t EE_Init(void)
  */
 uint16_t EE_ReadVariable(uint16_t VirtAddress, uint16_t* Data)
 {
-	uint16_t ValidPage = PAGE0;
-	uint16_t AddressValue = 0x5555, ReadStatus = 1;
-	uint32_t Address = EEPROM_START_ADDRESS, PageStartAddress = EEPROM_START_ADDRESS;
-
-	/* Get active Page for read operation */
-	ValidPage = EE_FindValidPage(READ_FROM_VALID_PAGE);
-
-	/* Check if there is no valid page */
+	uint16_t ValidPage = EE_FindValidPage(READ_FROM_VALID_PAGE);
 	if (ValidPage == NO_VALID_PAGE)
 	{
-		return  NO_VALID_PAGE;
+		return NO_VALID_PAGE;
 	}
 
-	/* Get the valid Page start Address */
-	PageStartAddress = (uint32_t)(EEPROM_START_ADDRESS + (uint32_t)(ValidPage * PAGE_SIZE));
-
-	/* Get the valid Page end Address */
-	Address = (uint32_t)((EEPROM_START_ADDRESS - 2) + (uint32_t)((1 + ValidPage) * PAGE_SIZE));
-
-	/* Check each active page address starting from end */
-	while (Address > (PageStartAddress + 2))
-	{
-		/* Get the current location content to be compared with virtual address */
-		AddressValue = (*(__IO uint16_t*)Address);
-
-		/* Compare the read address with the virtual address */
-		if (AddressValue == VirtAddress)
-		{
-			/* Get content of Address-2 which is variable value */
-			*Data = (*(__IO uint16_t*)(Address - 2));
-
-			/* In case variable value is read, reset ReadStatus flag */
-			ReadStatus = 0;
-
-			break;
-		}
-		else
-		{
-			/* Next address location */
-			Address = Address - 4;
-		}
-	}
-
-	/* Return ReadStatus value: (0: variable exist, 1: variable doesn't exist) */
-	return ReadStatus;
+	return EE_ReadVariableFromPage(ValidPage, VirtAddress, Data);
 }
 
 /**
- * @brief  Writes/upadtes variable data in EEPROM.
- * @param  VirtAddress: Variable virtual address
- * @param  Data: 16 bit data to be written
- * @retval Success or error status:
- *           - FLASH_COMPLETE: on success
- *           - PAGE_FULL: if valid page is full
- *           - NO_VALID_PAGE: if no valid page was found
- *           - Flash error code: on write Flash error
+ * @brief  Returns the total number of 4-byte append slots in an EEPROM page.
  */
-uint16_t EE_WriteVariable(uint16_t VirtAddress, uint16_t Data)
+uint32_t EE_GetTotalSlots(void)
 {
+	return EE_TOTAL_SLOTS;
+}
+
+/**
+ * @brief  Returns the number of free 4-byte append slots in the active page.
+ *         Returns 0 if no valid page exists.
+ */
+uint32_t EE_GetFreeSlots(void)
+{
+	uint16_t ValidPage = EE_FindValidPage(WRITE_IN_VALID_PAGE);
+	if (ValidPage == NO_VALID_PAGE)
+	{
+		return 0U;
+	}
+
+	uint32_t PageStartAddress = EE_PageBaseAddress(ValidPage);
+	uint32_t PageLimitAddress = PageStartAddress + PAGE_SIZE;
+	uint32_t FreeSlots = 0U;
+
+	for (uint32_t Address = PageStartAddress + 4U; Address < PageLimitAddress; Address += 4U)
+	{
+		if (EE_FLASH_READ32(Address) == 0xFFFFFFFFU)
+		{
+			FreeSlots++;
+		}
+	}
+
+	return FreeSlots;
+}
+
+/**
+ * @brief  Preflight check: returns true if the active page can append at least
+ *         num_halfwords records without triggering a page transfer / sector erase.
+ */
+bool EE_HasSpaceFor(uint32_t num_halfwords)
+{
+	return EE_GetFreeSlots() >= num_halfwords;
+}
+
+/**
+ * @brief  Writes/updates a variable in EEPROM without ever triggering a page
+ *         transfer or sector erase. Unchanged values return FLASH_COMPLETE
+ *         without programming flash; insufficient capacity returns PAGE_FULL.
+ */
+uint16_t EE_WriteVariableNoTransfer(uint16_t VirtAddress, uint16_t Data)
+{
+	if (VirtAddress == 0xFFFFU)
+	{
+		return FLASH_ERROR_PROGRAM;
+	}
+
 	uint16_t data_old = 0;
-	if (EE_ReadVariable(VirtAddress, &data_old) == 0) {
-		if (data_old == Data) {
+	if (EE_ReadVariable(VirtAddress, &data_old) == 0U)
+	{
+		if (data_old == Data)
+		{
 			return FLASH_COMPLETE;
 		}
 	}
 
-	uint16_t Status = 0;
+	return EE_VerifyPageFullWriteVariable(VirtAddress, Data);
+}
 
-	/* Write the variable virtual address and value in the EEPROM */
-	Status = EE_VerifyPageFullWriteVariable(VirtAddress, Data);
+/**
+ * @brief  Explicitly compacts the active EEPROM page into the alternate sector
+ *         and erases the old sector. Must only be invoked inside a motor-safe
+ *         flash maintenance window with flash unlocked.
+ */
+uint16_t EE_Compact(void)
+{
+	return EE_TransferToNewPage(0U, false, 0U);
+}
 
-	/* In case the EEPROM active page is full */
+/**
+ * @brief  Writes/updates variable data in EEPROM (legacy convenience wrapper
+ *         that falls back to page transfer on PAGE_FULL).
+ */
+uint16_t EE_WriteVariable(uint16_t VirtAddress, uint16_t Data)
+{
+	uint16_t Status = EE_WriteVariableNoTransfer(VirtAddress, Data);
+
 	if (Status == PAGE_FULL)
 	{
-		/* Perform Page transfer */
-		Status = EE_PageTransfer(VirtAddress, Data);
+		Status = EE_TransferToNewPage(VirtAddress, true, Data);
 	}
 
-	/* Return last operation status */
 	return Status;
 }
 
@@ -403,10 +408,10 @@ static uint16_t EE_FindValidPage(uint8_t Operation)
 	uint16_t PageStatus0 = 6, PageStatus1 = 6;
 
 	/* Get Page0 actual status */
-	PageStatus0 = (*(__IO uint16_t*)PAGE0_BASE_ADDRESS);
+	PageStatus0 = EE_FLASH_READ16(PAGE0_BASE_ADDRESS);
 
 	/* Get Page1 actual status */
-	PageStatus1 = (*(__IO uint16_t*)PAGE1_BASE_ADDRESS);
+	PageStatus1 = EE_FLASH_READ16(PAGE1_BASE_ADDRESS);
 
 	/* Write or read operation */
 	switch (Operation)
@@ -485,17 +490,17 @@ static uint16_t EE_VerifyPageFullWriteVariable(uint16_t VirtAddress, uint16_t Da
 		return  NO_VALID_PAGE;
 	}
 
-	/* Get the valid Page start Address */
-	Address = (uint32_t)(EEPROM_START_ADDRESS + (uint32_t)(ValidPage * PAGE_SIZE));
+	/* Get the valid Page start Address (skip 4-byte page status header) */
+	Address = EE_PageBaseAddress(ValidPage) + 4U;
 
 	/* Get the valid Page end Address */
-	PageEndAddress = (uint32_t)((EEPROM_START_ADDRESS - 2) + (uint32_t)((1 + ValidPage) * PAGE_SIZE));
+	PageEndAddress = EE_PageBaseAddress(ValidPage) + PAGE_SIZE;
 
-	/* Check each active page address starting from begining */
+	/* Check each active page address starting from beginning */
 	while (Address < PageEndAddress)
 	{
 		/* Verify if Address and Address+2 contents are 0xFFFFFFFF */
-		if ((*(__IO uint32_t*)Address) == 0xFFFFFFFF)
+		if (EE_FLASH_READ32(Address) == 0xFFFFFFFFU)
 		{
 			/* Set variable data */
 			FlashStatus = FLASH_ProgramHalfWord(Address, Data);
@@ -505,14 +510,14 @@ static uint16_t EE_VerifyPageFullWriteVariable(uint16_t VirtAddress, uint16_t Da
 				return FlashStatus;
 			}
 			/* Set variable virtual address */
-			FlashStatus = FLASH_ProgramHalfWord(Address + 2, VirtAddress);
+			FlashStatus = FLASH_ProgramHalfWord(Address + 2U, VirtAddress);
 			/* Return program operation status */
 			return FlashStatus;
 		}
 		else
 		{
 			/* Next address location */
-			Address = Address + 4;
+			Address += 4U;
 		}
 	}
 
@@ -521,103 +526,90 @@ static uint16_t EE_VerifyPageFullWriteVariable(uint16_t VirtAddress, uint16_t Da
 }
 
 /**
- * @brief  Transfers last updated variables data from the full Page to
- *   an empty one.
- * @param  VirtAddress: 16 bit virtual address of the variable
- * @param  Data: 16 bit data to be written as variable value
- * @retval Success or error status:
- *           - FLASH_COMPLETE: on success
- *           - PAGE_FULL: if valid page is full
- *           - NO_VALID_PAGE: if no valid page was found
- *           - Flash error code: on write Flash error
+ * @brief  Transfers all live variables from the active VALID_PAGE into the
+ *         alternate sector, optionally writing a new variable first, then
+ *         erases the old page and marks the new page VALID_PAGE.
  */
-static uint16_t EE_PageTransfer(uint16_t VirtAddress, uint16_t Data)
+static uint16_t EE_TransferToNewPage(uint16_t SkipVirtAddress, bool has_new_var, uint16_t NewData)
 {
 	FLASH_Status FlashStatus = FLASH_COMPLETE;
 	uint32_t NewPageAddress = EEPROM_START_ADDRESS;
-	uint16_t OldPageId=0;
-	uint16_t ValidPage = PAGE0, VarIdx = 0;
-	uint16_t EepromStatus = 0, ReadStatus = 0;
+	uint32_t OldPageId = 0;
+	uint32_t NewPageId = 0;
+	uint16_t ValidPage = EE_FindValidPage(READ_FROM_VALID_PAGE);
 
-	/* Get active Page for read operation */
-	ValidPage = EE_FindValidPage(READ_FROM_VALID_PAGE);
-
-	if (ValidPage == PAGE1)       /* Page1 valid */
+	if (ValidPage == PAGE1)       /* Page1 valid -> compact into Page0 */
 	{
-		/* New page address where variable will be moved to */
 		NewPageAddress = PAGE0_BASE_ADDRESS;
-
-		/* Old page ID where variable will be taken from */
+		NewPageId = PAGE0_ID;
 		OldPageId = PAGE1_ID;
 	}
-	else if (ValidPage == PAGE0)  /* Page0 valid */
+	else if (ValidPage == PAGE0)  /* Page0 valid -> compact into Page1 */
 	{
-		/* New page address  where variable will be moved to */
 		NewPageAddress = PAGE1_BASE_ADDRESS;
-
-		/* Old page ID where variable will be taken from */
+		NewPageId = PAGE1_ID;
 		OldPageId = PAGE0_ID;
 	}
 	else
 	{
-		return NO_VALID_PAGE;       /* No valid Page */
+		return NO_VALID_PAGE;
 	}
 
-	/* Set the new Page status to RECEIVE_DATA status */
-	FlashStatus = FLASH_ProgramHalfWord(NewPageAddress, RECEIVE_DATA);
-	/* If program operation was failed, a Flash error code is returned */
+	/* Ensure target sector is clean (no-op if already erased) */
+	FlashStatus = EE_EraseSectorIfNotEmpty(NewPageId, VOLTAGE_RANGE);
 	if (FlashStatus != FLASH_COMPLETE)
 	{
 		return FlashStatus;
 	}
 
-	/* Write the variable passed as parameter in the new active page */
-	EepromStatus = EE_VerifyPageFullWriteVariable(VirtAddress, Data);
-	/* If program operation was failed, a Flash error code is returned */
-	if (EepromStatus != FLASH_COMPLETE)
+	/* Mark the new page as RECEIVE_DATA */
+	FlashStatus = FLASH_ProgramHalfWord(NewPageAddress, RECEIVE_DATA);
+	if (FlashStatus != FLASH_COMPLETE)
 	{
-		return EepromStatus;
+		return FlashStatus;
 	}
 
-	/* Transfer process: transfer variables from old to the new active page */
-	for (VarIdx = 0; VarIdx < NB_OF_VAR; VarIdx++)
+	/* Optionally write the triggering variable first */
+	if (has_new_var)
 	{
-		if (VirtAddVarTab[VarIdx] != VirtAddress)  /* Check each variable except the one passed as parameter */
+		uint16_t EepromStatus = EE_VerifyPageFullWriteVariable(SkipVirtAddress, NewData);
+		if (EepromStatus != FLASH_COMPLETE)
 		{
-			/* Read the other last variable updates */
-			ReadStatus = EE_ReadVariable(VirtAddVarTab[VarIdx], &DataVar);
-			/* In case variable corresponding to the virtual address was found */
-			if (ReadStatus != 0x1)
+			return EepromStatus;
+		}
+	}
+
+	/* Transfer all other live variables from ValidPage to the receiving page */
+	for (uint16_t VarIdx = 0; VarIdx < NB_OF_VAR; VarIdx++)
+	{
+		uint16_t VirtAddr = VirtAddVarTab[VarIdx];
+		if (VirtAddr == 0U || VirtAddr == 0xFFFFU)
+		{
+			continue;
+		}
+		if (has_new_var && VirtAddr == SkipVirtAddress)
+		{
+			continue;
+		}
+		if (EE_ReadVariableFromPage(ValidPage, VirtAddr, &DataVar) == 0U)
+		{
+			uint16_t EepromStatus = EE_VerifyPageFullWriteVariable(VirtAddr, DataVar);
+			if (EepromStatus != FLASH_COMPLETE)
 			{
-				/* Transfer the variable to the new active page */
-				EepromStatus = EE_VerifyPageFullWriteVariable(VirtAddVarTab[VarIdx], DataVar);
-				/* If program operation was failed, a Flash error code is returned */
-				if (EepromStatus != FLASH_COMPLETE)
-				{
-					return EepromStatus;
-				}
+				return EepromStatus;
 			}
 		}
 	}
 
-	/* Erase the old Page: Set old Page status to ERASED status */
+	/* Erase the old page before marking the new page VALID_PAGE */
 	FlashStatus = EE_EraseSectorIfNotEmpty(OldPageId, VOLTAGE_RANGE);
-	/* If erase operation was failed, a Flash error code is returned */
 	if (FlashStatus != FLASH_COMPLETE)
 	{
 		return FlashStatus;
 	}
 
-	/* Set new Page status to VALID_PAGE status */
-	FlashStatus = FLASH_ProgramHalfWord(NewPageAddress, VALID_PAGE);
-	/* If program operation was failed, a Flash error code is returned */
-	if (FlashStatus != FLASH_COMPLETE)
-	{
-		return FlashStatus;
-	}
-
-	/* Return last operation flash status */
-	return FlashStatus;
+	/* Mark new page as VALID_PAGE */
+	return FLASH_ProgramHalfWord(NewPageAddress, VALID_PAGE);
 }
 
 /*
