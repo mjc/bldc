@@ -52,7 +52,9 @@ bool enc_mt6835_init(MT6835_config_t *cfg) {
 	palSetPadMode(cfg->mosi_gpio, cfg->mosi_pin,
 			PAL_MODE_ALTERNATE(cfg->spi_af) | PAL_STM32_OSPEED_HIGHEST);
 
+	spiAcquireBus(cfg->spi_dev);
 	spiStart(cfg->spi_dev, &(cfg->hw_spi_cfg));
+	spiReleaseBus(cfg->spi_dev);
 
 	cfg->state.spi_error_rate = 0.0;
 
@@ -64,12 +66,14 @@ void enc_mt6835_deinit(MT6835_config_t *cfg) {
 		return;
 	}
 
+	spiAcquireBus(cfg->spi_dev);
+	spiStop(cfg->spi_dev);
+	spiReleaseBus(cfg->spi_dev);
+
 	palSetPadMode(cfg->miso_gpio, cfg->miso_pin, PAL_MODE_INPUT_PULLUP);
 	palSetPadMode(cfg->sck_gpio, cfg->sck_pin, PAL_MODE_INPUT_PULLUP);
 	palSetPadMode(cfg->nss_gpio, cfg->nss_pin, PAL_MODE_INPUT_PULLUP);
 	palSetPadMode(cfg->mosi_gpio, cfg->mosi_pin, PAL_MODE_INPUT_PULLUP);
-
-	spiStop(cfg->spi_dev);
 
 	cfg->state.last_enc_angle = 0.0;
 	cfg->state.spi_error_rate = 0.0;
@@ -91,6 +95,10 @@ static uint8_t mt6835_crc8(uint8_t *data, int len) {
 }
 
 void enc_mt6835_routine(MT6835_config_t *cfg) {
+	if (cfg->spi_dev == NULL) {
+		return;
+	}
+
 	const float alpha = ema_alpha_tau(1.0, timer_seconds_elapsed_since(cfg->state.last_update_time));
 	cfg->state.last_update_time = timer_time_now();
 
@@ -104,9 +112,20 @@ void enc_mt6835_routine(MT6835_config_t *cfg) {
 	tx_buf[4] = 0xFF;
 	tx_buf[5] = 0xFF;
 
+	spiAcquireBus(cfg->spi_dev);
+	if (cfg->spi_dev->state != SPI_READY) {
+		spiReleaseBus(cfg->spi_dev);
+		cfg->state.spi_error_cnt++;
+		ema_step(&cfg->state.spi_error_rate, 1.0, alpha);
+		return;
+	}
+	if (cfg->spi_dev->config != &(cfg->hw_spi_cfg)) {
+		spiStart(cfg->spi_dev, &(cfg->hw_spi_cfg));
+	}
 	spiSelect(cfg->spi_dev);
 	spiExchange(cfg->spi_dev, MT6835_BURST_LEN, tx_buf, rx_buf);
 	spiUnselect(cfg->spi_dev);
+	spiReleaseBus(cfg->spi_dev);
 
 	uint8_t status = rx_buf[4] & 0x07;
 	uint8_t crc_rx = rx_buf[5];

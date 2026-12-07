@@ -50,10 +50,12 @@ bool enc_bissc_init(BISSC_config_t *cfg) {
 	palSetPadMode(cfg->mosi_gpio, cfg->mosi_pin, 
 			PAL_MODE_ALTERNATE(cfg->spi_af) | PAL_STM32_OSPEED_HIGHEST);
 
-	cfg->spi_dev->app_arg = (void*)cfg;
+	spiAcquireBus(cfg->spi_dev);
+	cfg->spi_dev->app_arg = NULL;
 
 	//Start driver with BissC SPI settings
 	spiStart(cfg->spi_dev, &(cfg->hw_spi_cfg));
+	spiReleaseBus(cfg->spi_dev);
 
 	cfg->state.spi_data_error_cnt = 0;
 	cfg->state.spi_data_error_rate = 0.0;
@@ -81,12 +83,15 @@ bool enc_bissc_init(BISSC_config_t *cfg) {
 
 void enc_bissc_deinit(BISSC_config_t *cfg) {
 	if (cfg->spi_dev != NULL) {
+		spiAcquireBus(cfg->spi_dev);
+		spiStop(cfg->spi_dev);
+		cfg->spi_dev->app_arg = NULL;
+		spiReleaseBus(cfg->spi_dev);
+
 		palSetPadMode(cfg->miso_gpio, cfg->miso_pin, PAL_MODE_INPUT_PULLUP);
 		palSetPadMode(cfg->sck_gpio, cfg->sck_pin, PAL_MODE_INPUT_PULLUP);
 		palSetPadMode(cfg->nss_gpio, cfg->nss_pin, PAL_MODE_INPUT_PULLUP);
 		palSetPadMode(cfg->mosi_gpio, cfg->mosi_pin, PAL_MODE_INPUT_PULLUP);
-
-		spiStop(cfg->spi_dev);
 
 		cfg->state.last_enc_angle = 0.0;
 		cfg->state.spi_data_error_cnt = 0;
@@ -97,75 +102,85 @@ void enc_bissc_deinit(BISSC_config_t *cfg) {
 }
 
 void enc_bissc_routine(BISSC_config_t *cfg) {
+	if (cfg->spi_dev == NULL) {
+		return;
+	}
+
 	// This routine runs at 10 kHz
-	const float alpha = ema_alpha_tau(1.0, 1.0 / 10000.0);
+	const float comm_alpha = ema_alpha_tau(1.0, 1.0 / 10000.0);
 
-	if (cfg->spi_dev->state == SPI_READY) {
-		spiSelectI(cfg->spi_dev);
-		spiStartReceiveI(cfg->spi_dev, 8, (void *)cfg->state.decod_buf);
-		ema_step(&encoder_cfg_bissc.state.spi_comm_error_rate, 0.0, alpha);
+	spiAcquireBus(cfg->spi_dev);
+	if (cfg->spi_dev->state != SPI_READY) {
+		spiReleaseBus(cfg->spi_dev);
+		++cfg->state.spi_comm_error_cnt;
+		ema_step(&cfg->state.spi_comm_error_rate, 1.0, comm_alpha);
+		return;
+	}
+
+	if (cfg->spi_dev->config != &(cfg->hw_spi_cfg)) {
+		spiStart(cfg->spi_dev, &(cfg->hw_spi_cfg));
+	}
+	spiSelect(cfg->spi_dev);
+	spiReceive(cfg->spi_dev, 8, (void *)cfg->state.decod_buf);
+	spiUnselect(cfg->spi_dev);
+	spiReleaseBus(cfg->spi_dev);
+
+	ema_step(&cfg->state.spi_comm_error_rate, 0.0, comm_alpha);
+
+	const float alpha = ema_alpha_tau(1.0, timer_seconds_elapsed_since(cfg->state.last_update_time));
+	cfg->state.last_update_time = timer_time_now();
+
+	int lenghtDataBit = cfg->enc_res;
+
+	uint64_t rxData64;
+	rxData64 = (uint64_t)cfg->state.decod_buf[0] << 56;
+	rxData64 |= (uint64_t)cfg->state.decod_buf[1] << 48;
+	rxData64 |= (uint64_t)cfg->state.decod_buf[2] << 40;
+	rxData64 |= (uint64_t)cfg->state.decod_buf[3] << 32;
+	rxData64 |= (uint64_t)cfg->state.decod_buf[4] << 24;
+	rxData64 |= (uint64_t)cfg->state.decod_buf[5] << 16;
+	rxData64 |= (uint64_t)cfg->state.decod_buf[6] << 8;
+	rxData64 |= (uint64_t)cfg->state.decod_buf[7];
+
+	if (rxData64 == 0) {
+		++cfg->state.spi_data_error_cnt;
+		ema_step(&cfg->state.spi_data_error_rate, 1.0, alpha);
+		return;
+	}
+
+	// sample of rxData64
+	// like this 1100000000000000100001100111010000000101110111100000000000000000
+	rxData64 <<= __builtin_clzll(rxData64);		// slice rxData to have a value starting with 1
+	rxData64 &= 0x3FFFFFFFFFFFFFFF; 			// remove the 2 first bit
+
+	// remove the first 1, count how many digit stay in buffer after removing the 0, if there is more than 32 digits,
+	// keep only 32st (on the left)
+	// 32 because the format is : (1+1+lenghtDataBit+1+1+6) - Align bitstream to left (Startbit, CDS, 22-bit Position, Error, Warning, CRC)
+	// int nbBit = log2(rxData64)+1;
+	int nbBit = rxData64 ? (64 - __builtin_clzll(rxData64)) : 0;  // Much faster than log2
+	if ( nbBit >= ( lenghtDataBit + 10 ) ) {
+		rxData64 >>= nbBit-( lenghtDataBit + 10 );
+	}
+
+	uint8_t crcRx = rxData64 & 0x3F; 									 //extract last 6-bit digits to get CRC
+	uint32_t dataRx = (rxData64 >> 6) & ((1<<(lenghtDataBit + 2)) - 1);  //Shift out CRC, AND with 24-bit mask to get raw data (position, error, warning)
+	cfg->state.spi_val = (dataRx >> 2) & ((1<<lenghtDataBit) - 1); 			     //Shift out error and warning, AND with 22-bit mask to get position
+
+	uint8_t crc = 0;  //CRC seed is 0b000000
+	crc = ((dataRx >> 30) & 0x03);
+	crc = cfg->tableCRC6n[((dataRx >> 24) & 0x3F) ^ crc];
+	crc = cfg->tableCRC6n[((dataRx >> 18) & 0x3F) ^ crc];
+	crc = cfg->tableCRC6n[((dataRx >> 12) & 0x3F) ^ crc];
+	crc = cfg->tableCRC6n[((dataRx >> 6) & 0x3F) ^ crc];
+	crc = cfg->tableCRC6n[((dataRx >> 0) & 0x3F) ^ crc];
+	crc = 0x3F & ~crc; //CRC is output inverted
+
+	if(crc != crcRx)
+	{
+		++cfg->state.spi_data_error_cnt;
+		ema_step(&cfg->state.spi_data_error_rate, 1.0, alpha);
 	} else {
-		++encoder_cfg_bissc.state.spi_comm_error_cnt;
-		ema_step(&encoder_cfg_bissc.state.spi_comm_error_rate, 1.0, alpha);
+		ema_step(&cfg->state.spi_data_error_rate, 0.0, alpha);
+		cfg->state.last_enc_angle = ((float)cfg->state.spi_val * 360.0) / ((1<<lenghtDataBit) - 1);
 	}
-}
-
-void compute_bissc_callback(SPIDriver *pspi) {
-	if (pspi != NULL && pspi->app_arg != NULL) {
-		BISSC_config_t *cfg = (BISSC_config_t*)pspi->app_arg;
-		spiUnselectI(cfg->spi_dev);
-
-		const float alpha = ema_alpha_tau(1.0, timer_seconds_elapsed_since(cfg->state.last_update_time));
-		cfg->state.last_update_time = timer_time_now();
-
-		int lenghtDataBit = cfg->enc_res;
-
-		uint64_t rxData64;
-		rxData64 = (uint64_t)cfg->state.decod_buf[0] << 56;
-		rxData64 |= (uint64_t)cfg->state.decod_buf[1] << 48;
-		rxData64 |= (uint64_t)cfg->state.decod_buf[2] << 40;
-		rxData64 |= (uint64_t)cfg->state.decod_buf[3] << 32;
-		rxData64 |= (uint64_t)cfg->state.decod_buf[4] << 24;
-		rxData64 |= (uint64_t)cfg->state.decod_buf[5] << 16;
-		rxData64 |= (uint64_t)cfg->state.decod_buf[6] << 8;
-		rxData64 |= (uint64_t)cfg->state.decod_buf[7];
-
-		// sample of rxData64
-		// like this 1100000000000000100001100111010000000101110111100000000000000000
-		rxData64 <<= __builtin_clzll(rxData64);		// slice rxData to have a value starting with 1
-		rxData64 &= 0x3FFFFFFFFFFFFFFF; 			// remove the 2 first bit
-
-		// remove the first 1, count how many digit stay in buffer after removing the 0, if there is more than 32 digits,
-		// keep only 32st (on the left)
-		// 32 because the format is : (1+1+lenghtDataBit+1+1+6) - Align bitstream to left (Startbit, CDS, 22-bit Position, Error, Warning, CRC)
-		// int nbBit = log2(rxData64)+1;
-		int nbBit =  64-__builtin_clzll(rxData64);  // Much faster than log2
-		if ( nbBit >= ( lenghtDataBit + 10 ) ) {
-			rxData64 >>= nbBit-( lenghtDataBit + 10 );
-		}
-
-		uint8_t crcRx = rxData64 & 0x3F; 									 //extract last 6-bit digits to get CRC
-		uint32_t dataRx = (rxData64 >> 6) & ((1<<(lenghtDataBit + 2)) - 1);  //Shift out CRC, AND with 24-bit mask to get raw data (position, error, warning)
-		cfg->state.spi_val = (dataRx >> 2) & ((1<<lenghtDataBit) - 1); 			     //Shift out error and warning, AND with 22-bit mask to get position
-
-		uint8_t crc = 0;  //CRC seed is 0b000000
-		crc = ((dataRx >> 30) & 0x03);
-		crc = cfg->tableCRC6n[((dataRx >> 24) & 0x3F) ^ crc];
-		crc = cfg->tableCRC6n[((dataRx >> 18) & 0x3F) ^ crc];
-		crc = cfg->tableCRC6n[((dataRx >> 12) & 0x3F) ^ crc];
-		crc = cfg->tableCRC6n[((dataRx >> 6) & 0x3F) ^ crc];
-		crc = cfg->tableCRC6n[((dataRx >> 0) & 0x3F) ^ crc];
-		crc = 0x3F & ~crc; //CRC is output inverted
-
-		if(crc != crcRx)
-		{
-			++cfg->state.spi_data_error_cnt;
-			ema_step(&cfg->state.spi_data_error_rate, 1.0, alpha);
-		} else {
-			ema_step(&cfg->state.spi_data_error_rate, 0.0, alpha);
-			cfg->state.last_enc_angle = ((float)cfg->state.spi_val * 360.0) / ((1<<lenghtDataBit) - 1);
-		}
-
-	}
-
 }
