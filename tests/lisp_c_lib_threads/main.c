@@ -38,11 +38,11 @@
 #define SHUTDOWN_H_
 
 /* Minimal LispBM types and symbols referenced by lispif_c_lib.c */
-typedef uint32_t lbm_value;
+typedef uintptr_t lbm_value;
 typedef uint32_t lbm_type;
 typedef uint32_t lbm_cid;
-typedef uint32_t lbm_uint;
-typedef int32_t  lbm_int;
+typedef uintptr_t lbm_uint;
+typedef intptr_t  lbm_int;
 typedef float    lbm_float;
 
 typedef struct {
@@ -80,12 +80,20 @@ typedef struct {
 static int stub_lbm_get_eval_state(void) { return 0; }
 #define lbm_get_eval_state stub_lbm_get_eval_state
 
+static lbm_array_header_t *g_stub_array_arg = NULL;
+static lbm_value g_stub_array_val = 0xCAFE0001U;
+
 static lbm_value lbm_enc_sym(lbm_uint s) { return s; }
-static lbm_uint lbm_car(lbm_value v) { return v; }
+static lbm_uint lbm_car(lbm_value v) {
+	if (g_stub_array_arg && v == g_stub_array_val) {
+		return (lbm_uint)(uintptr_t)g_stub_array_arg;
+	}
+	return v;
+}
 static lbm_value lbm_cdr(lbm_value v) { return v; }
 static lbm_value lbm_cons(lbm_value a, lbm_value b) { (void)a; return b; }
 static lbm_value lbm_list_destructive_reverse(lbm_value v) { return v; }
-static bool lbm_is_array_r(lbm_value v) { (void)v; return false; }
+static bool lbm_is_array_r(lbm_value v) { return g_stub_array_arg != NULL && v == g_stub_array_val; }
 static bool lbm_is_cons(lbm_value v) { (void)v; return false; }
 static bool lbm_is_number(lbm_value v) { (void)v; return false; }
 static bool lbm_is_char(lbm_value v) { (void)v; return false; }
@@ -361,17 +369,26 @@ bool lispif_symbol_to_io(lbm_uint s, stm32_gpio_t **g, uint32_t *p) { (void)s; (
 
 typedef struct {
 	void *ptr;
+	void *raw_free_ptr;
 	size_t size;
 	bool in_use;
 	bool is_thread_mem;
+	thread_t *tp;
 	bool ch_wait_returned;
 } tracked_alloc_t;
+
+_Thread_local mutex_t *test_locked_mtx = NULL;
 
 static pthread_mutex_t g_alloc_mtx = PTHREAD_MUTEX_INITIALIZER;
 static tracked_alloc_t g_allocs[MAX_TRACKED_ALLOCS];
 static int g_active_allocs = 0;
 static int g_total_waits = 0;
 static int g_fail_alloc_countdown = -1;
+static bool g_misalign_next_alloc = false;
+
+static void (*g_create_hook)(void *wsp) = NULL;
+static void (*g_wait_enter_hook)(thread_t *tp) = NULL;
+static void (*g_free_hook)(void *ptr) = NULL;
 
 static void *lbm_malloc_reserve(size_t size) {
 	pthread_mutex_lock(&g_alloc_mtx);
@@ -384,8 +401,13 @@ static void *lbm_malloc_reserve(size_t size) {
 		g_fail_alloc_countdown--;
 	}
 
-	void *p = calloc(1, size);
-	assert(p != NULL);
+	bool misalign = g_misalign_next_alloc;
+	g_misalign_next_alloc = false;
+
+	void *raw = calloc(1, size + (misalign ? 4U : 0U));
+	assert(raw != NULL);
+	void *p = misalign ? (void *)((uint8_t *)raw + 4U) : raw;
+
 	int slot = -1;
 	for (int i = 0; i < MAX_TRACKED_ALLOCS; i++) {
 		if (!g_allocs[i].in_use) {
@@ -395,9 +417,11 @@ static void *lbm_malloc_reserve(size_t size) {
 	}
 	assert(slot >= 0);
 	g_allocs[slot].ptr = p;
+	g_allocs[slot].raw_free_ptr = raw;
 	g_allocs[slot].size = size;
 	g_allocs[slot].in_use = true;
 	g_allocs[slot].is_thread_mem = false;
+	g_allocs[slot].tp = NULL;
 	g_allocs[slot].ch_wait_returned = false;
 	g_active_allocs++;
 	pthread_mutex_unlock(&g_alloc_mtx);
@@ -407,6 +431,10 @@ static void *lbm_malloc_reserve(size_t size) {
 static void lbm_free(void *ptr) {
 	if (!ptr) {
 		return;
+	}
+
+	if (g_free_hook) {
+		g_free_hook(ptr);
 	}
 
 	pthread_mutex_lock(&g_alloc_mtx);
@@ -420,18 +448,20 @@ static void lbm_free(void *ptr) {
 	assert(slot >= 0 && "lbm_free called on untracked or already-freed pointer");
 
 	if (g_allocs[slot].is_thread_mem) {
-		thread_t *tp = (thread_t *)ptr;
+		thread_t *tp = g_allocs[slot].tp;
+		assert(tp != NULL);
 		assert(atomic_load(&tp->p_state) == CH_STATE_FINAL &&
 			"w_mem freed before thread reached CH_STATE_FINAL");
 		assert(g_allocs[slot].ch_wait_returned &&
 			"w_mem freed before chThdWait() returned");
 	}
 
+	void *raw = g_allocs[slot].raw_free_ptr;
 	g_allocs[slot].in_use = false;
 	g_active_allocs--;
 	pthread_mutex_unlock(&g_alloc_mtx);
 
-	free(ptr);
+	free(raw);
 }
 
 static _Thread_local thread_t *tls_self = NULL;
@@ -466,18 +496,29 @@ static void *pthread_trampoline(void *raw) {
 thread_t *chThdCreateStatic(void *wsp, size_t size, tprio_t prio, tfunc_t pf, void *arg) {
 	(void)prio;
 	assert(wsp != NULL);
-	assert(size >= sizeof(thread_t));
+	assert(((uintptr_t)wsp % sizeof(stkalign_t)) == 0U);
+	assert(size >= THD_WORKING_AREA_SIZE(0));
+	assert((size % sizeof(stkalign_t)) == 0U);
+
+	if (g_create_hook) {
+		g_create_hook(wsp);
+	}
 
 	pthread_mutex_lock(&g_alloc_mtx);
 	int slot = -1;
 	for (int i = 0; i < MAX_TRACKED_ALLOCS; i++) {
-		if (g_allocs[i].in_use && g_allocs[i].ptr == wsp) {
-			slot = i;
-			break;
+		if (g_allocs[i].in_use) {
+			uintptr_t base = (uintptr_t)g_allocs[i].ptr;
+			uintptr_t end = base + g_allocs[i].size;
+			if ((uintptr_t)wsp >= base && (uintptr_t)wsp + size <= end) {
+				slot = i;
+				break;
+			}
 		}
 	}
 	assert(slot >= 0);
 	g_allocs[slot].is_thread_mem = true;
+	g_allocs[slot].tp = (thread_t *)wsp;
 	g_allocs[slot].ch_wait_returned = false;
 	pthread_mutex_unlock(&g_alloc_mtx);
 
@@ -519,6 +560,10 @@ msg_t chThdWait(thread_t *tp) {
 	assert(tp != NULL);
 	assert(tp != chThdGetSelfX());
 
+	if (g_wait_enter_hook) {
+		g_wait_enter_hook(tp);
+	}
+
 	pthread_mutex_lock(&tp->mtx);
 	while (atomic_load(&tp->p_state) != CH_STATE_FINAL) {
 		pthread_cond_wait(&tp->cond, &tp->mtx);
@@ -533,7 +578,7 @@ msg_t chThdWait(thread_t *tp) {
 	pthread_mutex_lock(&g_alloc_mtx);
 	int slot = -1;
 	for (int i = 0; i < MAX_TRACKED_ALLOCS; i++) {
-		if (g_allocs[i].in_use && g_allocs[i].ptr == (void *)tp) {
+		if (g_allocs[i].in_use && g_allocs[i].tp == tp) {
 			slot = i;
 			break;
 		}
@@ -585,12 +630,29 @@ static void loop_until_terminate_worker(void *arg) {
 typedef struct {
 	lib_thread thd;
 	atomic_int started;
-	int stop_calls;
+	atomic_int stop_calls;
+	pthread_mutex_t *hook_mtx;
+	pthread_cond_t *hook_cond;
+	bool *hook_entered;
+	bool *hook_release;
 } mock_lib_ctx;
 
 static void mock_lib_stop(void *arg) {
 	mock_lib_ctx *ctx = (mock_lib_ctx *)arg;
-	ctx->stop_calls++;
+	atomic_fetch_add(&ctx->stop_calls, 1);
+	if (ctx->hook_mtx) {
+		pthread_mutex_lock(ctx->hook_mtx);
+		if (ctx->hook_entered) {
+			*ctx->hook_entered = true;
+			pthread_cond_broadcast(ctx->hook_cond);
+		}
+		if (ctx->hook_release) {
+			while (!*ctx->hook_release) {
+				pthread_cond_wait(ctx->hook_cond, ctx->hook_mtx);
+			}
+		}
+		pthread_mutex_unlock(ctx->hook_mtx);
+	}
 	lib_request_terminate(ctx->thd);
 }
 
@@ -601,20 +663,22 @@ static void test_natural_exit_and_reap(void) {
 	lib_thread thd = lispif_spawn(quick_exit_worker, 1024, "quick", &ran);
 	assert(thd != NULL);
 
+	bool done = false;
 	/* Wait until thread reaches CH_STATE_FINAL; w_mem and info must still be live until reaped. */
-	for (int i = 0; i < 200; i++) {
+	for (int i = 0; i < 20000; i++) {
 		pthread_mutex_lock(&g_alloc_mtx);
 		int active = g_active_allocs;
 		pthread_mutex_unlock(&g_alloc_mtx);
 		assert(active == 2);
 		chMtxLock(&lib_thd_mutex);
-		bool done = lib_threads_head && chThdTerminatedX(lib_threads_head->thd);
+		done = lib_threads_head && chThdTerminatedX(lib_threads_head->thd);
 		chMtxUnlock(&lib_thd_mutex);
 		if (done) {
 			break;
 		}
 		usleep(500);
 	}
+	assert(done && "Timed out waiting for quick_exit_worker");
 
 	assert(atomic_load(&ran) == 1);
 	assert(g_total_waits == waits_before);
@@ -634,15 +698,17 @@ static void test_spawn_reaps_and_exceeds_old_limit(void) {
 		lib_thread thd = lispif_spawn(quick_exit_worker, 1024, "seq", &ran);
 		assert(thd != NULL);
 		/* Let the worker finish before next spawn so spawn() reaps prior exited threads. */
-		for (int j = 0; j < 200; j++) {
+		bool done = false;
+		for (int j = 0; j < 20000; j++) {
 			chMtxLock(&lib_thd_mutex);
-			bool done = lib_threads_head && chThdTerminatedX(lib_threads_head->thd);
+			done = lib_threads_head && chThdTerminatedX(lib_threads_head->thd);
 			chMtxUnlock(&lib_thd_mutex);
 			if (done) {
 				break;
 			}
 			usleep(500);
 		}
+		assert(done && "Timed out waiting for sequential worker");
 	}
 
 	lispif_reap_lib_threads();
@@ -673,15 +739,17 @@ static void test_request_terminate_and_stale_handle(void) {
 	/* Natural exit, reaped, then another live thread spawned: stale handle must not kill live thread */
 	lib_thread t_short = lispif_spawn(quick_exit_worker, 1024, "short", &ran);
 	assert(t_short != NULL);
-	for (int i = 0; i < 200; i++) {
+	bool done = false;
+	for (int i = 0; i < 20000; i++) {
 		chMtxLock(&lib_thd_mutex);
-		bool done = lib_threads_head && chThdTerminatedX(lib_threads_head->thd);
+		done = lib_threads_head && chThdTerminatedX(lib_threads_head->thd);
 		chMtxUnlock(&lib_thd_mutex);
 		if (done) {
 			break;
 		}
 		usleep(500);
 	}
+	assert(done && "Timed out waiting for short worker");
 	lispif_reap_lib_threads();
 	assert(g_active_allocs == 0);
 
@@ -722,32 +790,37 @@ static void test_stop_lib_teardown(void) {
 
 	lib_thread exited = lispif_spawn(quick_exit_worker, 1024, "exited", &ran);
 	assert(exited != NULL);
-	for (int i = 0; i < 200; i++) {
-		bool done = false;
+	bool exited_done = false;
+	for (int i = 0; i < 20000; i++) {
 		chMtxLock(&lib_thd_mutex);
 		for (lib_thd_info *c = lib_threads_head; c != NULL; c = c->next) {
 			if (c->id == (uint32_t)(uintptr_t)exited && chThdTerminatedX(c->thd)) {
-				done = true;
+				exited_done = true;
 			}
 		}
 		chMtxUnlock(&lib_thd_mutex);
-		if (done) {
+		if (exited_done) {
 			break;
 		}
 		usleep(500);
 	}
+	assert(exited_done && "Timed out waiting for exited worker");
 
+	chMtxLock(&lib_thd_mutex);
 	loaded_libs[0].stop_fun = mock_lib_stop;
 	loaded_libs[0].arg = &ctx;
 	loaded_libs[0].base_addr = 0x1234;
+	lib_slot_state[0] = LIB_SLOT_LOADED;
+	chMtxUnlock(&lib_thd_mutex);
 
 	lispif_stop_lib();
 
-	assert(ctx.stop_calls == 1);
+	assert(atomic_load(&ctx.stop_calls) == 1);
 	assert(loaded_libs[0].stop_fun == NULL);
 	assert(atomic_load(&ran) == 1);
 	assert(g_active_allocs == 0);
 	assert(lib_threads_head == NULL);
+	lispif_start_lib();
 }
 
 static void test_alloc_failure_no_leak(void) {
@@ -787,6 +860,483 @@ static void test_concurrent_spawn_and_reap(void) {
 	assert(atomic_load(&ran) == 24);
 	assert(g_active_allocs == 0);
 	assert(lib_threads_head == NULL);
+	lispif_start_lib();
+}
+
+/* Deterministic synchronization helpers and hooks for race/regression tests */
+typedef struct {
+	pthread_mutex_t mtx;
+	pthread_cond_t cond;
+	bool signaled;
+} test_event_t;
+
+static void event_init(test_event_t *ev) {
+	pthread_mutex_init(&ev->mtx, NULL);
+	pthread_cond_init(&ev->cond, NULL);
+	ev->signaled = false;
+}
+
+static void event_destroy(test_event_t *ev) {
+	pthread_cond_destroy(&ev->cond);
+	pthread_mutex_destroy(&ev->mtx);
+}
+
+static void event_signal(test_event_t *ev) {
+	pthread_mutex_lock(&ev->mtx);
+	ev->signaled = true;
+	pthread_cond_broadcast(&ev->cond);
+	pthread_mutex_unlock(&ev->mtx);
+}
+
+static void event_wait(test_event_t *ev) {
+	pthread_mutex_lock(&ev->mtx);
+	while (!ev->signaled) {
+		pthread_cond_wait(&ev->cond, &ev->mtx);
+	}
+	pthread_mutex_unlock(&ev->mtx);
+}
+
+typedef struct {
+	test_event_t entered;
+	test_event_t release;
+	atomic_int calls;
+	void *target_ptr;
+} hook_barrier_t;
+
+static hook_barrier_t *g_active_barrier = NULL;
+
+static void create_hook_barrier(void *wsp) {
+	(void)wsp;
+	hook_barrier_t *b = g_active_barrier;
+	if (atomic_fetch_add(&b->calls, 1) == 0) {
+		event_signal(&b->entered);
+		event_wait(&b->release);
+	}
+}
+
+static void wait_enter_hook_barrier(thread_t *tp) {
+	(void)tp;
+	hook_barrier_t *b = g_active_barrier;
+	if (atomic_fetch_add(&b->calls, 1) == 0) {
+		event_signal(&b->entered);
+		event_wait(&b->release);
+	}
+}
+
+static void free_hook_barrier(void *ptr) {
+	hook_barrier_t *b = g_active_barrier;
+	if (b->target_ptr == NULL || ptr == b->target_ptr) {
+		if (atomic_fetch_add(&b->calls, 1) == 0) {
+			event_signal(&b->entered);
+			event_wait(&b->release);
+		}
+	}
+}
+
+static void wait_until_thread_final(lib_thread handle) {
+	uint32_t id = (uint32_t)(uintptr_t)handle;
+	for (int i = 0; i < 20000; i++) {
+		bool done = false;
+		chMtxLock(&lib_thd_mutex);
+		lib_thd_info *info = find_thread_by_id_locked(id);
+		if (info && info->thd && chThdTerminatedX(info->thd)) {
+			done = true;
+		}
+		chMtxUnlock(&lib_thd_mutex);
+		if (done) {
+			return;
+		}
+		usleep(500);
+	}
+	assert(!"Timed out waiting for thread to reach CH_STATE_FINAL");
+}
+
+typedef struct {
+	lib_thread handle;
+	atomic_int returned;
+} terminate_arg_t;
+
+static void *terminate_pthread(void *raw) {
+	terminate_arg_t *arg = (terminate_arg_t *)raw;
+	lib_request_terminate(arg->handle);
+	atomic_store(&arg->returned, 1);
+	return NULL;
+}
+
+static void *reap_pthread(void *raw) {
+	(void)raw;
+	lispif_reap_lib_threads();
+	return NULL;
+}
+
+static void *stop_lib_pthread(void *raw) {
+	atomic_int *done = (atomic_int *)raw;
+	lispif_stop_lib();
+	atomic_store(done, 1);
+	return NULL;
+}
+
+static void *unload_lib_pthread(void *raw) {
+	lbm_value *val = (lbm_value *)raw;
+	lbm_value r = ext_unload_native_lib(val, 1);
+	assert(r == lbm_enc_sym(SYM_TRUE));
+	return NULL;
+}
+
+static void test_concurrent_terminate_and_reap_sync(void) {
+	/* Case A: second lib_request_terminate() blocks while first caller reaps */
+	atomic_int started = 0;
+	int waits_before = g_total_waits;
+	lib_thread t = lispif_spawn(loop_until_terminate_worker, 1024, "conc_term", &started);
+	assert(t != NULL);
+	while (!atomic_load(&started)) {
+		usleep(200);
+	}
+
+	hook_barrier_t b;
+	event_init(&b.entered);
+	event_init(&b.release);
+	atomic_store(&b.calls, 0);
+	b.target_ptr = NULL;
+	g_active_barrier = &b;
+	g_wait_enter_hook = wait_enter_hook_barrier;
+
+	terminate_arg_t a1 = { .handle = t, .returned = 0 };
+	terminate_arg_t a2 = { .handle = t, .returned = 0 };
+	pthread_t p1, p2;
+	assert(pthread_create(&p1, NULL, terminate_pthread, &a1) == 0);
+	event_wait(&b.entered);
+
+	assert(pthread_create(&p2, NULL, terminate_pthread, &a2) == 0);
+	usleep(5000);
+	assert(atomic_load(&a2.returned) == 0 &&
+		"Second terminate caller must wait for in-progress LIB_THD_REAPING");
+
+	event_signal(&b.release);
+	assert(pthread_join(p1, NULL) == 0);
+	assert(pthread_join(p2, NULL) == 0);
+	g_wait_enter_hook = NULL;
+	g_active_barrier = NULL;
+	event_destroy(&b.entered);
+	event_destroy(&b.release);
+
+	assert(atomic_load(&a1.returned) == 1);
+	assert(atomic_load(&a2.returned) == 1);
+	assert(g_total_waits == waits_before + 1);
+	assert(g_active_allocs == 0);
+	assert(lib_threads_head == NULL);
+
+	/* Case B: lib_request_terminate() blocks while detached reaper is in chThdWait */
+	atomic_int ran = 0;
+	waits_before = g_total_waits;
+	lib_thread t_exit = lispif_spawn(quick_exit_worker, 1024, "reap_race", &ran);
+	assert(t_exit != NULL);
+	wait_until_thread_final(t_exit);
+
+	event_init(&b.entered);
+	event_init(&b.release);
+	atomic_store(&b.calls, 0);
+	g_active_barrier = &b;
+	g_wait_enter_hook = wait_enter_hook_barrier;
+
+	pthread_t reaper;
+	assert(pthread_create(&reaper, NULL, reap_pthread, NULL) == 0);
+	event_wait(&b.entered);
+
+	terminate_arg_t term = { .handle = t_exit, .returned = 0 };
+	assert(pthread_create(&p2, NULL, terminate_pthread, &term) == 0);
+	usleep(5000);
+	assert(atomic_load(&term.returned) == 0 &&
+		"lib_request_terminate must block until detached reap completes");
+
+	event_signal(&b.release);
+	assert(pthread_join(reaper, NULL) == 0);
+	assert(pthread_join(p2, NULL) == 0);
+	g_wait_enter_hook = NULL;
+	g_active_barrier = NULL;
+	event_destroy(&b.entered);
+	event_destroy(&b.release);
+
+	assert(g_total_waits == waits_before + 1);
+	assert(g_active_allocs == 0);
+	assert(lib_threads_head == NULL);
+}
+
+static void *spawn_single_pthread(void *raw) {
+	lib_thread *out = (lib_thread *)raw;
+	static atomic_int dummy_ran = 0;
+	*out = lispif_spawn(quick_exit_worker, 1024, "in_flight", &dummy_ran);
+	return NULL;
+}
+
+static void test_shutdown_during_spawn_and_reap(void) {
+	/* Subtest 1: shutdown begins while lispif_spawn is inside chThdCreateStatic */
+	hook_barrier_t b;
+	event_init(&b.entered);
+	event_init(&b.release);
+	atomic_store(&b.calls, 0);
+	b.target_ptr = NULL;
+	g_active_barrier = &b;
+	g_create_hook = create_hook_barrier;
+
+	lib_thread spawned = NULL;
+	pthread_t spawner, stopper;
+	atomic_int stop_done = 0;
+
+	assert(pthread_create(&spawner, NULL, spawn_single_pthread, &spawned) == 0);
+	event_wait(&b.entered);
+
+	assert(pthread_create(&stopper, NULL, stop_lib_pthread, &stop_done) == 0);
+	usleep(5000);
+	assert(atomic_load(&stop_done) == 0 &&
+		"lispif_stop_lib must wait for in-flight lispif_spawn to finish");
+
+	/* New spawn after shutdown gate closes must be rejected immediately */
+	atomic_int extra_ran = 0;
+	assert(lispif_spawn(quick_exit_worker, 1024, "after_gate", &extra_ran) == NULL);
+	assert(atomic_load(&extra_ran) == 0);
+
+	event_signal(&b.release);
+	assert(pthread_join(spawner, NULL) == 0);
+	assert(pthread_join(stopper, NULL) == 0);
+	g_create_hook = NULL;
+	g_active_barrier = NULL;
+	event_destroy(&b.entered);
+	event_destroy(&b.release);
+
+	assert(spawned != NULL);
+	assert(atomic_load(&stop_done) == 1);
+	assert(g_active_allocs == 0);
+	assert(lib_threads_head == NULL);
+	lispif_start_lib();
+
+	/* Subtest 2: shutdown begins while detached reaper is inside lbm_free(target) */
+	atomic_int ran = 0;
+	lib_thread t_exit = lispif_spawn(quick_exit_worker, 1024, "reap_stop", &ran);
+	assert(t_exit != NULL);
+	wait_until_thread_final(t_exit);
+
+	lib_thd_info *target_info = NULL;
+	chMtxLock(&lib_thd_mutex);
+	target_info = find_thread_by_id_locked((uint32_t)(uintptr_t)t_exit);
+	chMtxUnlock(&lib_thd_mutex);
+	assert(target_info != NULL);
+
+	event_init(&b.entered);
+	event_init(&b.release);
+	atomic_store(&b.calls, 0);
+	b.target_ptr = target_info;
+	g_active_barrier = &b;
+	g_free_hook = free_hook_barrier;
+
+	atomic_store(&stop_done, 0);
+	pthread_t reaper;
+	assert(pthread_create(&reaper, NULL, reap_pthread, NULL) == 0);
+	event_wait(&b.entered);
+
+	assert(pthread_create(&stopper, NULL, stop_lib_pthread, &stop_done) == 0);
+	usleep(5000);
+	assert(atomic_load(&stop_done) == 0 &&
+		"lispif_stop_lib must wait for final lbm_free(info) in detached reap");
+
+	event_signal(&b.release);
+	assert(pthread_join(reaper, NULL) == 0);
+	assert(pthread_join(stopper, NULL) == 0);
+	g_free_hook = NULL;
+	g_active_barrier = NULL;
+	event_destroy(&b.entered);
+	event_destroy(&b.release);
+
+	assert(atomic_load(&stop_done) == 1);
+	assert(g_active_allocs == 0);
+	assert(lib_threads_head == NULL);
+	lispif_start_lib();
+}
+
+static void test_concurrent_unload_and_stop_lib(void) {
+	static uint8_t fake_code[16] = {0};
+	lbm_array_header_t hdr = {
+		.size = sizeof(fake_code),
+		.data = (lbm_uint *)fake_code,
+	};
+	g_stub_array_arg = &hdr;
+
+	pthread_mutex_t hmtx = PTHREAD_MUTEX_INITIALIZER;
+	pthread_cond_t hcond = PTHREAD_COND_INITIALIZER;
+	bool entered = false;
+	bool release = false;
+
+	mock_lib_ctx ctx = {
+		.thd = NULL,
+		.started = 0,
+		.stop_calls = 0,
+		.hook_mtx = &hmtx,
+		.hook_cond = &hcond,
+		.hook_entered = &entered,
+		.hook_release = &release,
+	};
+
+	ctx.thd = lispif_spawn(loop_until_terminate_worker, 1024, "unload_race", &ctx.started);
+	assert(ctx.thd != NULL);
+	while (!atomic_load(&ctx.started)) {
+		usleep(200);
+	}
+
+	chMtxLock(&lib_thd_mutex);
+	loaded_libs[0].stop_fun = mock_lib_stop;
+	loaded_libs[0].arg = &ctx;
+	loaded_libs[0].base_addr = (uint32_t)(uintptr_t)fake_code;
+	lib_slot_state[0] = LIB_SLOT_LOADED;
+	chMtxUnlock(&lib_thd_mutex);
+
+	pthread_t unloader, stopper;
+	atomic_int stop_done = 0;
+	lbm_value arr_val = g_stub_array_val;
+
+	assert(pthread_create(&unloader, NULL, unload_lib_pthread, &arr_val) == 0);
+
+	pthread_mutex_lock(&hmtx);
+	while (!entered) {
+		pthread_cond_wait(&hcond, &hmtx);
+	}
+	pthread_mutex_unlock(&hmtx);
+
+	assert(pthread_create(&stopper, NULL, stop_lib_pthread, &stop_done) == 0);
+	usleep(5000);
+	assert(atomic_load(&stop_done) == 0 &&
+		"lispif_stop_lib must wait while LIB_SLOT_STOPPING is active");
+
+	pthread_mutex_lock(&hmtx);
+	release = true;
+	pthread_cond_broadcast(&hcond);
+	pthread_mutex_unlock(&hmtx);
+
+	assert(pthread_join(unloader, NULL) == 0);
+	assert(pthread_join(stopper, NULL) == 0);
+	pthread_cond_destroy(&hcond);
+	pthread_mutex_destroy(&hmtx);
+	g_stub_array_arg = NULL;
+
+	assert(atomic_load(&ctx.stop_calls) == 1);
+	assert(atomic_load(&stop_done) == 1);
+	assert(lib_slot_state[0] == LIB_SLOT_FREE);
+	assert(g_active_allocs == 0);
+	assert(lib_threads_head == NULL);
+	lispif_start_lib();
+}
+
+typedef struct {
+	atomic_int child_ran;
+	atomic_int child_spawn_failed;
+	atomic_int done;
+} nested_spawn_ctx_t;
+
+static void parent_spawn_on_shutdown_worker(void *raw) {
+	nested_spawn_ctx_t *c = (nested_spawn_ctx_t *)raw;
+	while (!lib_should_terminate()) {
+		usleep(200);
+	}
+	lib_thread child = lispif_spawn(quick_exit_worker, 1024, "child", &c->child_ran);
+	atomic_store(&c->child_spawn_failed, child == NULL ? 1 : 0);
+	atomic_store(&c->done, 1);
+}
+
+static void test_worker_spawn_rejected_during_shutdown(void) {
+	nested_spawn_ctx_t c = { .child_ran = 0, .child_spawn_failed = 0, .done = 0 };
+	lib_thread p = lispif_spawn(parent_spawn_on_shutdown_worker, 1024, "parent_sd", &c);
+	assert(p != NULL);
+	usleep(1000);
+
+	lispif_stop_lib();
+
+	assert(atomic_load(&c.done) == 1);
+	assert(atomic_load(&c.child_spawn_failed) == 1);
+	assert(atomic_load(&c.child_ran) == 0);
+	assert(g_active_allocs == 0);
+	assert(lib_threads_head == NULL);
+	lispif_start_lib();
+}
+
+typedef struct {
+	test_event_t handle_ready;
+	_Atomic lib_thread self_handle;
+	atomic_int observed_terminate;
+} self_term_ctx_t;
+
+static void self_terminate_worker(void *raw) {
+	self_term_ctx_t *c = (self_term_ctx_t *)raw;
+	event_wait(&c->handle_ready);
+	lib_thread h = atomic_load(&c->self_handle);
+	lib_request_terminate(h);
+	if (lib_should_terminate()) {
+		atomic_store(&c->observed_terminate, 1);
+	}
+}
+
+static void test_self_termination_and_reap(void) {
+	self_term_ctx_t c;
+	event_init(&c.handle_ready);
+	atomic_store(&c.self_handle, NULL);
+	atomic_store(&c.observed_terminate, 0);
+
+	lib_thread t = lispif_spawn(self_terminate_worker, 1024, "self_term", &c);
+	assert(t != NULL);
+	atomic_store(&c.self_handle, t);
+	event_signal(&c.handle_ready);
+
+	wait_until_thread_final(t);
+	assert(atomic_load(&c.observed_terminate) == 1);
+	assert(g_active_allocs == 2);
+
+	lispif_reap_lib_threads();
+	event_destroy(&c.handle_ready);
+	assert(g_active_allocs == 0);
+	assert(lib_threads_head == NULL);
+}
+
+static void test_thread_id_exhaustion(void) {
+	atomic_int ran = 0;
+	chMtxLock(&lib_thd_mutex);
+	uint32_t saved_next_id = lib_next_thread_id;
+	bool saved_exhausted = lib_id_exhausted;
+	lib_next_thread_id = UINT32_MAX;
+	lib_id_exhausted = false;
+	chMtxUnlock(&lib_thd_mutex);
+
+	lib_thread last = lispif_spawn(quick_exit_worker, 1024, "last_id", &ran);
+	assert((uint32_t)(uintptr_t)last == UINT32_MAX);
+	wait_until_thread_final(last);
+	lispif_reap_lib_threads();
+	assert(atomic_load(&ran) == 1);
+
+	lib_thread rejected = lispif_spawn(quick_exit_worker, 1024, "wrap_fail", &ran);
+	assert(rejected == NULL);
+	assert(atomic_load(&ran) == 1);
+	assert(g_active_allocs == 0);
+
+	chMtxLock(&lib_thd_mutex);
+	lib_next_thread_id = saved_next_id;
+	lib_id_exhausted = saved_exhausted;
+	chMtxUnlock(&lib_thd_mutex);
+}
+
+static void test_stack_validation_and_alignment(void) {
+	atomic_int ran = 0;
+	assert(lispif_spawn(quick_exit_worker, 0, "zero", &ran) == NULL);
+	assert(lispif_spawn(quick_exit_worker, THD_WORKING_AREA_SIZE(0) - 1U, "tiny", &ran) == NULL);
+	assert(lispif_spawn(quick_exit_worker, SIZE_MAX, "ovf", &ran) == NULL);
+	assert(atomic_load(&ran) == 0);
+	assert(g_active_allocs == 0);
+
+	/* Verify 4-byte misaligned heap block aligns cleanly to stkalign_t without leaking raw w_mem */
+	g_misalign_next_alloc = true;
+	lib_thread t = lispif_spawn(quick_exit_worker, THD_WORKING_AREA_SIZE(64), "align", &ran);
+	assert(t != NULL);
+	wait_until_thread_final(t);
+	lispif_reap_lib_threads();
+	assert(atomic_load(&ran) == 1);
+	assert(g_active_allocs == 0);
+	assert(lib_threads_head == NULL);
 }
 
 int main(void) {
@@ -796,6 +1346,13 @@ int main(void) {
 	test_stop_lib_teardown();
 	test_alloc_failure_no_leak();
 	test_concurrent_spawn_and_reap();
+	test_concurrent_terminate_and_reap_sync();
+	test_shutdown_during_spawn_and_reap();
+	test_concurrent_unload_and_stop_lib();
+	test_worker_spawn_rejected_during_shutdown();
+	test_self_termination_and_reap();
+	test_thread_id_exhaustion();
+	test_stack_validation_and_alignment();
 
 	printf("All lisp_c_lib_threads checks passed (chThdWait calls: %d, active allocs: %d)\n",
 		g_total_waits, g_active_allocs);

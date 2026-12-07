@@ -2,11 +2,20 @@ TARGET = test
 CC = gcc
 TOP = ../..
 
-CFLAGS = -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined -pthread -std=gnu11
+SANITIZE ?= asan
+ifeq ($(SANITIZE),tsan)
+SAN_FLAGS = -fsanitize=thread
+else ifeq ($(SANITIZE),none)
+SAN_FLAGS =
+else
+SAN_FLAGS = -fsanitize=address,undefined -fno-omit-frame-pointer
+endif
+
+CFLAGS = -O2 -g -Wall -Wextra -Werror $(SAN_FLAGS) -pthread -std=gnu11
 CFLAGS += -I. -I$(TOP) -I$(TOP)/lispBM -I$(TOP)/lispBM/c_libs -I$(TOP)/lispBM/lispBM/include
 CFLAGS += -I$(TOP)/hwconf -I$(TOP)/comm -I$(TOP)/motor -I$(TOP)/util -I$(TOP)/applications -I$(TOP)/imu -I$(TOP)/encoder -I$(TOP)/driver
 
-.PHONY: default all clean run
+.PHONY: default all clean run tsan
 
 default: $(TARGET)
 all: default
@@ -19,3 +28,7 @@ clean:
 
 run: $(TARGET)
 	./$(TARGET)
+
+tsan:
+	$(MAKE) clean
+	$(MAKE) SANITIZE=tsan run
