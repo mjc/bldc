@@ -343,6 +343,10 @@ __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 			sscanf(argv[1], "%f", &current);
 
 			mc_configuration *mcconf = mempools_alloc_mcconf();
+			if (!mcconf) {
+				commands_printf("Could not allocate memory\n");
+				return;
+			}
 			*mcconf = *mc_interface_get_configuration();
 			commands_printf("Detecting encoder...");
 			if (current > 0.0 && current <= mcconf->l_current_max) {
@@ -379,9 +383,15 @@ __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 			sscanf(argv[1], "%f", &current);
 
 			mc_configuration *mcconf = mempools_alloc_mcconf();
-			*mcconf = *mc_interface_get_configuration();
 			mc_configuration *mcconf_old = mempools_alloc_mcconf();
-			*mcconf_old = *mc_interface_get_configuration();
+			if (!mcconf || !mcconf_old) {
+				mempools_free_mcconf(mcconf);
+				mempools_free_mcconf(mcconf_old);
+				commands_printf("Could not allocate memory\n");
+				return;
+			}
+			*mcconf = *mc_interface_get_configuration();
+			*mcconf_old = *mcconf;
 			commands_printf("Measuring resistance...");
 			if (current > 0.0 && current <= mcconf->l_current_max) {
 				mcconf->motor_type = MOTOR_TYPE_FOC;
@@ -411,9 +421,15 @@ __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 			commands_printf("Measuring inductance...");
 			if (duty > 0.0 && duty <= 0.9) {
 				mc_configuration *mcconf = mempools_alloc_mcconf();
-				*mcconf = *mc_interface_get_configuration();
 				mc_configuration *mcconf_old = mempools_alloc_mcconf();
-				*mcconf_old = *mc_interface_get_configuration();
+				if (!mcconf || !mcconf_old) {
+					mempools_free_mcconf(mcconf);
+					mempools_free_mcconf(mcconf_old);
+					commands_printf("Could not allocate memory\n");
+					return;
+				}
+				*mcconf = *mc_interface_get_configuration();
+				*mcconf_old = *mcconf;
 
 				mcconf->motor_type = MOTOR_TYPE_FOC;
 				mc_interface_set_configuration(mcconf);
@@ -439,9 +455,15 @@ __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 		}
 	} else if (strcmp(argv[0], "measure_res_ind") == 0) {
 		mc_configuration *mcconf = mempools_alloc_mcconf();
-		*mcconf = *mc_interface_get_configuration();
 		mc_configuration *mcconf_old = mempools_alloc_mcconf();
-		*mcconf_old = *mc_interface_get_configuration();
+		if (!mcconf || !mcconf_old) {
+			mempools_free_mcconf(mcconf);
+			mempools_free_mcconf(mcconf_old);
+			commands_printf("Could not allocate memory\n");
+			return;
+		}
+		*mcconf = *mc_interface_get_configuration();
+		*mcconf_old = *mcconf;
 
 		mcconf->motor_type = MOTOR_TYPE_FOC;
 		mc_interface_set_configuration(mcconf);
@@ -471,9 +493,15 @@ __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 			commands_printf("Measuring flux linkage foc...");
 			if (duty > 0.0 && duty <= 0.9) {
 				mc_configuration *mcconf = mempools_alloc_mcconf();
-				*mcconf = *mc_interface_get_configuration();
 				mc_configuration *mcconf_old = mempools_alloc_mcconf();
-				*mcconf_old = *mc_interface_get_configuration();
+				if (!mcconf || !mcconf_old) {
+					mempools_free_mcconf(mcconf);
+					mempools_free_mcconf(mcconf_old);
+					commands_printf("Could not allocate memory\n");
+					return;
+				}
+				*mcconf = *mc_interface_get_configuration();
+				*mcconf_old = *mcconf;
 
 				mcconf->motor_type = MOTOR_TYPE_FOC;
 				mc_interface_set_configuration(mcconf);
@@ -860,8 +888,12 @@ __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 			sscanf(argv[1], "%f", &current);
 			commands_printf("Starting hall sensor analysis...\n");
 			if (current > 0.0 && current <= mc_interface_get_configuration()->l_current_max) {
-				mc_interface_lock();
 				mc_configuration *mcconf = mempools_alloc_mcconf();
+				if (!mcconf) {
+					commands_printf("Could not allocate memory\n");
+					return;
+				}
+				mc_interface_lock();
 				*mcconf = *mc_interface_get_configuration();
 				mc_motor_type motor_type_old = mcconf->motor_type;
 				mcconf->motor_type = MOTOR_TYPE_FOC;
