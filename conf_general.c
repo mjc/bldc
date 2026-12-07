@@ -43,6 +43,12 @@
 #include <string.h>
 #include <math.h>
 
+#ifdef NO_STM32
+#define CONF_TEXT2
+#else
+#define CONF_TEXT2 __attribute__((section(".text2")))
+#endif
+
 //#define TEST_BAD_MC_CRC
 //#define TEST_BAD_APP_CRC
 
@@ -66,7 +72,7 @@ static float stored_f_zv[2];
 
 // Private functions
 static bool read_eeprom_var(eeprom_var *v, int address, uint16_t base);
-static bool store_eeprom_var(eeprom_var *v, int address, uint16_t base);
+static bool store_eeprom_vars(const eeprom_var *values, int start_address, size_t count, uint16_t base);
 
 /**
  * The virtual address of a variable in the emulated EEPROM. The EEPROM
@@ -178,7 +184,7 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
  * a page swap might longer than the capacitors have voltage left, which could make cause the motor and
  * app config to get lost.
  */
-__attribute__((section(".text2"))) bool conf_general_store_backup_data(void) {
+CONF_TEXT2 bool conf_general_store_backup_data(void) {
 	if (!timeout_flash_lock()) {
 		return false;
 	}
@@ -214,7 +220,7 @@ __attribute__((section(".text2"))) bool conf_general_store_backup_data(void) {
  * @return
  * true for success, false if variable was not found.
  */
-__attribute__((section(".text2"))) bool conf_general_read_eeprom_var_hw(eeprom_var *v, int address) {
+CONF_TEXT2 bool conf_general_read_eeprom_var_hw(eeprom_var *v, int address) {
 	if (address < 0 || address >= EEPROM_VARS_HW) {
 		return false;
 	}
@@ -233,7 +239,7 @@ __attribute__((section(".text2"))) bool conf_general_read_eeprom_var_hw(eeprom_v
  * @return
  * true for success, false if variable was not found.
  */
-__attribute__((section(".text2"))) bool conf_general_read_eeprom_var_custom(eeprom_var *v, int address) {
+CONF_TEXT2 bool conf_general_read_eeprom_var_custom(eeprom_var *v, int address) {
 	if (address < 0 || address >= EEPROM_VARS_CUSTOM) {
 		return false;
 	}
@@ -244,41 +250,80 @@ __attribute__((section(".text2"))) bool conf_general_read_eeprom_var_custom(eepr
  * Store hw-specific variable to emulated EEPROM.
  *
  * @param v
- * The variable to store the result in.
+ * The variable to store.
  *
  * @param address
- * Mapped address in EEPROM. Range 0 to 31.
+ * Mapped address in EEPROM. Range 0 to EEPROM_VARS_HW - 1.
  *
  * @return
  * true for success, false if something went wrong.
  */
-__attribute__((section(".text2"))) bool conf_general_store_eeprom_var_hw(eeprom_var *v, int address) {
-	if (address < 0 || address >= EEPROM_VARS_HW) {
+CONF_TEXT2 bool conf_general_store_eeprom_var_hw(eeprom_var *v, int address) {
+	if (v == NULL || address < 0 || address >= EEPROM_VARS_HW) {
 		return false;
 	}
-	return store_eeprom_var(v, address, EEPROM_BASE_HW);
+	return store_eeprom_vars(v, address, 1, EEPROM_BASE_HW);
 }
 
 /**
  * Store custom variable to emulated EEPROM.
  *
  * @param v
- * The variable to store the result in.
+ * The variable to store.
  *
  * @param address
- * Mapped address in EEPROM. Range 0 to 127.
+ * Mapped address in EEPROM. Range 0 to EEPROM_VARS_CUSTOM - 1.
  *
  * @return
  * true for success, false if something went wrong.
  */
-__attribute__((section(".text2"))) bool conf_general_store_eeprom_var_custom(eeprom_var *v, int address) {
-	if (address < 0 || address >= EEPROM_VARS_CUSTOM) {
-		return false;
-	}
-	return store_eeprom_var(v, address, EEPROM_BASE_CUSTOM);
+CONF_TEXT2 bool conf_general_store_eeprom_var_custom(eeprom_var *v, int address) {
+	return conf_general_store_eeprom_vars_custom(v, address, 1);
 }
 
-__attribute__((section(".text2"))) static bool read_eeprom_var(eeprom_var *v, int address, uint16_t base) {
+/**
+ * Store contiguous custom variables to emulated EEPROM in a single flash maintenance cycle.
+ *
+ * Non-atomic: 16-bit halfwords are written sequentially with no batch or
+ * per-32-bit-variable rollback. A failed or power-interrupted write can leave
+ * mixed old/new words or a torn 32-bit value (new high halfword with old low
+ * halfword); callers requiring integrity must store CRC/versioned records.
+ *
+ * Control blackout: holds utils_sys_lock_cnt() and slow-mode IWDG across all
+ * halfwords (up to EEPROM_VARS_CUSTOM = 256 words / 512 halfwords) plus any
+ * triggered EE_PageTransfer() and sector erase. Blackout duration varies with
+ * flash occupancy; physical STM32F405 bench timing (80 and 256 words
+ * including page transfer) is required validation not yet run.
+ *
+ * @param values
+ * Array of variables to store.
+ *
+ * @param start_address
+ * First mapped address in EEPROM. Range 0 to EEPROM_VARS_CUSTOM - 1.
+ *
+ * @param count
+ * Number of consecutive variables to store.
+ *
+ * @return
+ * true for success, false if validation, motor release, or a flash write fails.
+ */
+bool conf_general_store_eeprom_vars_custom(const eeprom_var *values, int start_address, size_t count) {
+	if (values == NULL || start_address < 0 || start_address >= EEPROM_VARS_CUSTOM) {
+		return false;
+	}
+
+	if (count == 0) {
+		return true;
+	}
+
+	if (count > (size_t)(EEPROM_VARS_CUSTOM - start_address)) {
+		return false;
+	}
+
+	return store_eeprom_vars(values, start_address, count, EEPROM_BASE_CUSTOM);
+}
+
+CONF_TEXT2 static bool read_eeprom_var(eeprom_var *v, int address, uint16_t base) {
 	bool is_ok = true;
 	uint16_t var0, var1;
 
@@ -293,24 +338,33 @@ __attribute__((section(".text2"))) static bool read_eeprom_var(eeprom_var *v, in
 	return is_ok;
 }
 
-__attribute__((section(".text2"))) static bool store_eeprom_var(eeprom_var *v, int address, uint16_t base) {
-	bool is_ok = true;
-	uint16_t var0, var1;
-
-	var0 = v->as_u32 >> 16;
-	var1 = v->as_u32 & 0xFFFF;
-
+/*
+ * Sequential halfword writer executed inside one timeout_flash_lock() /
+ * timeout_flash_unlock(100) window (flash_mtx, slow-IWDG, sys-locked).
+ * Not atomic on failure or power loss, and blackout time scales with
+ * written halfwords plus any triggered EE_PageTransfer().
+ */
+static bool store_eeprom_vars(const eeprom_var *values, int start_address, size_t count, uint16_t base) {
 	if (!timeout_flash_lock()) {
 		return false;
 	}
 
-	if (EE_WriteVariable(base + address * 2, var0) != FLASH_COMPLETE) {
-		is_ok = false;
-	}
+	bool is_ok = true;
 
-	if (is_ok) {
-		if (EE_WriteVariable(base + address * 2 + 1, var1) != FLASH_COMPLETE) {
+	for (size_t i = 0; i < count; i++) {
+		uint32_t raw = values[i].as_u32;
+		uint16_t var0 = (uint16_t)(raw >> 16);
+		uint16_t var1 = (uint16_t)(raw & 0xFFFFU);
+		uint16_t virt_addr = (uint16_t)(base + ((uint16_t)start_address + (uint16_t)i) * 2U);
+
+		if (EE_WriteVariable(virt_addr, var0) != FLASH_COMPLETE) {
 			is_ok = false;
+			break;
+		}
+
+		if (EE_WriteVariable((uint16_t)(virt_addr + 1U), var1) != FLASH_COMPLETE) {
+			is_ok = false;
+			break;
 		}
 	}
 
@@ -366,7 +420,7 @@ __attribute__((section(".text2"))) void conf_general_read_app_configuration(app_
  * @param conf
  * A pointer to the configuration that should be stored.
  */
-__attribute__((section(".text2"))) bool conf_general_store_app_configuration(app_configuration *conf) {
+CONF_TEXT2 bool conf_general_store_app_configuration(app_configuration *conf) {
 	if (!timeout_flash_lock()) {
 		return false;
 	}
@@ -398,6 +452,7 @@ __attribute__((section(".text2"))) bool conf_general_store_app_configuration(app
 	conf->can_mode = can_mode_before;
 #endif
 
+	// flash_mtx is released before conf_general_store_backup_data() acquires it.
 	timeout_flash_unlock(100);
 
 	g_backup.can_id = conf->controller_id;
