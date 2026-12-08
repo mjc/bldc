@@ -238,7 +238,6 @@ static bool store_halfwords_transaction(uint16_t base, const uint8_t *bytes, uns
 	chMtxUnlock(&m_eeprom_mtx);
 	return is_ok;
 }
-
 uint32_t conf_general_eeprom_free_slots(void) {
 	return EE_GetFreeSlots();
 }
@@ -260,9 +259,12 @@ bool conf_general_eeprom_compact(void) {
 }
 
 __attribute__((section(".text2"))) bool conf_general_store_backup_data(void) {
+	chMtxLock(&m_eeprom_mtx);
 	backup_data backup_copy = g_backup;
-	return store_halfwords_transaction(EEPROM_BASE_BACKUP,
+	bool is_ok = store_halfwords_transaction_locked(EEPROM_BASE_BACKUP,
 			(const uint8_t *)&backup_copy, sizeof(backup_copy) / 2);
+	chMtxUnlock(&m_eeprom_mtx);
+	return is_ok;
 }
 
 /**
