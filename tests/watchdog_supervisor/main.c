@@ -1603,6 +1603,54 @@ static void test_legacy_api_admission_and_bootloader_handoff(void) {
 	CHECK(!timeout_wdt_maintenance_acquire(), "maintenance acquire must fail after bootloader handoff");
 }
 
+static void test_recovery_deadline_miss_recorded_and_recoverable(void) {
+	/* 32 kHz LSI (~17.6 ms hardware IWDG window): timeout_thread misses its 20 ms
+	 * recovery deadline, supervisor withholds kicks and records the violation once,
+	 * then timeout_thread reports progress at 25 ms before hardware IWDG expires
+	 * and supervision resumes cleanly while keeping the violation counter. */
+	sim_reset(32000u, 110000u);
+	timeout_init();
+	run_healthy_ms(20);
+	CHECK(timeout_wdt_get_recovery_deadline_misses() == 0u,
+			"miss counter must start at 0");
+
+	CHECK(timeout_wdt_maintenance_acquire(), "acquire must succeed");
+	CHECK(timeout_wdt_maintenance_enter(), "enter must succeed");
+	sim_advance_ticks(MS2ST(2));
+	timeout_wdt_maintenance_exit();
+	CHECK(wdt_state == WDT_STATE_RECOVERY, "must be in RECOVERY after exit");
+
+	/* Feed MCPWM and CANBUS normally for 24 ms while stalling timeout_thread */
+	for (int ms = 1; ms <= 24; ms++) {
+		sim_advance_ticks(MS2ST(1));
+		timeout_feed_WDT(THREAD_MCPWM);
+		if ((ms % 5) == 0) {
+			timeout_feed_WDT(THREAD_CANBUS);
+		}
+		bool kicked = wdt_supervisor_check_and_kick();
+		if (ms < 20) {
+			CHECK(kicked, "supervisor should kick before 20 ms recovery deadline (ms=%d)", ms);
+		} else {
+			CHECK(!kicked, "supervisor must stop kicking once 20 ms recovery deadline is missed (ms=%d)", ms);
+		}
+	}
+	CHECK(!g_iwdg.reset_fired, "hardware IWDG should not yet expire 5 ms after deadline miss at 32 kHz LSI");
+	CHECK(timeout_wdt_get_recovery_deadline_misses() == 1u,
+			"recovery deadline miss must be recorded exactly once per recovery window (got %u)",
+			timeout_wdt_get_recovery_deadline_misses());
+
+	/* timeout_thread recovers at 25 ms before hardware IWDG expires */
+	sim_advance_ticks(MS2ST(1));
+	timeout_feed_WDT(THREAD_MCPWM);
+	timeout_feed_WDT(THREAD_CANBUS);
+	timeout_thread_step();
+	CHECK(wdt_supervisor_check_and_kick(),
+			"supervisor should resume kicking once stalled channel recovers before IWDG expiry");
+	CHECK(wdt_state == WDT_STATE_NORMAL, "state must return to NORMAL after recovery");
+	CHECK(timeout_wdt_get_recovery_deadline_misses() == 1u,
+			"recorded miss counter must persist after transient recovery");
+}
+
 int main(void) {
 	test_init_and_thread_priorities();
 	test_normal_and_can_phase_slip();
@@ -1620,6 +1668,7 @@ int main(void) {
 	test_flash_repeated_slowest_entry_and_dpt_restore();
 	test_flash_toctou_recheck_under_lock();
 	test_legacy_api_admission_and_bootloader_handoff();
+	test_recovery_deadline_miss_recorded_and_recoverable();
 
 	if (g_failures > 0) {
 		fprintf(stderr, "FAILED: %d failure(s) (CAN_ENABLE=%d)\n", g_failures, CAN_ENABLE);

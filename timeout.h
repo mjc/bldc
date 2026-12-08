@@ -43,8 +43,15 @@ bool timeout_has_timeout(void);
 float timeout_secs_since_update(void);
 bool timeout_kill_sw_active(void);
 systime_t timeout_get_timeout_msec(void);
+// Deprecated: do not retain transaction ownership across slow mode.
+// Prefer timeout_wdt_maintenance_* (storage) or timeout_wdt_diagnostic_* (diagnostics).
 void timeout_configure_IWDT(void);
 void timeout_configure_IWDT_slowest(void);
+
+// Synchronous, non-real-time watchdog maintenance APIs (never call from ISRs
+// or real-time control callbacks). The 30 ms recovery wait bounds only the
+// post-mutex wait for prior RECOVERY/freshness completion; waiting on the
+// maintenance mutex and motor release are not included in that 30 ms bound.
 bool timeout_wdt_maintenance_acquire(void);
 bool timeout_wdt_maintenance_enter(void);
 void timeout_wdt_maintenance_exit(void);
@@ -52,6 +59,7 @@ void timeout_wdt_maintenance_release(void);
 bool timeout_wdt_diagnostic_enter(void);
 void timeout_wdt_diagnostic_exit(void);
 void timeout_wdt_enter_bootloader_handoff(void);
+uint32_t timeout_wdt_get_recovery_deadline_misses(void);
 bool timeout_had_IWDG_reset(void);
 void timeout_feed_WDT(uint8_t index);
 float timeout_get_brake_current(void);

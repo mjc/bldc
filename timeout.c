@@ -82,6 +82,8 @@ static const wdt_channel_cfg_t wdt_channels[] = {
 static uint32_t wdt_state = WDT_STATE_NORMAL;
 static systime_t wdt_recovery_baseline[WDT_NUM_CHANNELS];
 static systime_t wdt_recovery_start = 0;
+static bool wdt_recovery_miss_recorded = false;
+static uint32_t wdt_recovery_deadline_misses = 0;
 static bool wdt_bootloader_handoff = false;
 static MUTEX_DECL(wdt_maint_mtx);
 
@@ -121,6 +123,10 @@ static bool wdt_all_channels_fresh(void) {
 	return true;
 }
 
+// Intentional recoverable freshness supervision: missing a recovery deadline
+// immediately withholds IWDG_ReloadCounter() and records the violation once per
+// recovery window, but if the delayed subsystem resumes progress before the
+// hardware IWDG expires, supervision resumes instead of forcing a reset.
 static bool wdt_recovery_channels_ok(bool *all_recovered_out) {
 	bool all_recovered = true;
 
@@ -165,6 +171,11 @@ static bool wdt_supervisor_check_and_kick(void) {
 	if (state == WDT_STATE_RECOVERY) {
 		bool all_recovered = false;
 		if (!wdt_recovery_channels_ok(&all_recovered)) {
+			if (!wdt_recovery_miss_recorded) {
+				wdt_recovery_miss_recorded = true;
+				__atomic_store_n(&wdt_recovery_deadline_misses,
+						wdt_recovery_deadline_misses + 1u, __ATOMIC_RELAXED);
+			}
 			return false;
 		}
 		if (all_recovered) {
@@ -211,6 +222,8 @@ void timeout_init(void) {
 		wdt_recovery_baseline[i] = 0;
 	}
 	wdt_recovery_start = 0;
+	wdt_recovery_miss_recorded = false;
+	__atomic_store_n(&wdt_recovery_deadline_misses, 0u, __ATOMIC_RELAXED);
 	wdt_bootloader_handoff = false;
 	__atomic_store_n(&wdt_state, WDT_STATE_NORMAL, __ATOMIC_RELEASE);
 	init_done = true;
@@ -356,8 +369,13 @@ static bool wdt_iwdg_restore_normal(void) {
 	}
 	__atomic_signal_fence(__ATOMIC_ACQUIRE);
 	wdt_recovery_start = chVTGetSystemTimeX();
+	wdt_recovery_miss_recorded = false;
 	__atomic_store_n(&wdt_state, WDT_STATE_RECOVERY, __ATOMIC_RELEASE);
 	return true;
+}
+
+uint32_t timeout_wdt_get_recovery_deadline_misses(void) {
+	return __atomic_load_n(&wdt_recovery_deadline_misses, __ATOMIC_RELAXED);
 }
 
 static bool wdt_wait_for_normal_and_fresh(systime_t wait_start) {
@@ -377,6 +395,9 @@ static bool wdt_wait_for_normal_and_fresh(systime_t wait_start) {
 	}
 }
 
+// Synchronous, non-real-time admission: acquires wdt_maint_mtx (not included in
+// WDT_RECOVERY_WAIT_TIMEOUT) and then waits up to WDT_RECOVERY_WAIT_TIMEOUT for
+// prior recovery completion and fresh mandatory channels.
 bool timeout_wdt_maintenance_acquire(void) {
 	chMtxLock(&wdt_maint_mtx);
 
@@ -535,6 +556,8 @@ void timeout_wdt_enter_bootloader_handoff(void) {
 	chMtxUnlock(&wdt_maint_mtx);
 }
 
+// Deprecated compatibility entry point: does not hold wdt_maint_mtx across the
+// slow-mode lifetime. Use timeout_wdt_maintenance_* or timeout_wdt_diagnostic_*.
 void timeout_configure_IWDT_slowest(void) {
 	if (!init_done) {
 		return;
@@ -577,6 +600,7 @@ void timeout_configure_IWDT_slowest(void) {
 	}
 }
 
+// Deprecated compatibility exit point: paired with timeout_configure_IWDT_slowest().
 void timeout_configure_IWDT(void) {
 	if (!init_done) {
 		return;

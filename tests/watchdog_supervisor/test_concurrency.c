@@ -2,11 +2,12 @@
  * Real POSIX pthread concurrency test for timeout.c maintenance ownership.
  *
  * Backs ChibiOS chMtxLock()/chMtxUnlock() with a real pthread_mutex_t and
- * races two competing flash-maintenance callers (modeling dual-motor
- * conf_general_detect_apply_all_foc() or concurrent EEPROM/flash stores)
- * against a live supervisor/feeder thread to prove exclusive ownership across
- * motor-input inhibition, motor release, FLASH_Unlock/program/FLASH_Lock,
- * and IWDG reconfiguration.
+ * races competing flash-maintenance and diagnostic callers against a live
+ * supervisor/feeder thread. A single-core CPU mutex (g_core_mtx) models the
+ * single-core STM32 execution constraint: workers release the CPU whenever
+ * sleeping or blocking on wdt_maint_mtx (allowing genuine interleaving and
+ * preemption), while holding the CPU during non-blocking steps and across
+ * utils_sys_lock_cnt() critical sections just like Cortex-M4 PRIMASK.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -25,7 +26,7 @@ mock_iwdg_regs_t mock_iwdg_regs;
 mock_exti_regs_t mock_exti_regs;
 CrashInfo crash_info;
 
-static pthread_mutex_t g_sys_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_core_mtx = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_sys_ticks = 1000u;
 static int g_sys_lock_cnt = 0;
 static bool g_shutdown_sampling_disabled = false;
@@ -49,6 +50,13 @@ static void sleep_us(uint32_t us) {
 	nanosleep(&ts, NULL);
 }
 
+static void worker_sleep_us(uint32_t us) {
+	/* Yield the simulated single core while sleeping outside utils_sys_lock_cnt(). */
+	pthread_mutex_unlock(&g_core_mtx);
+	sleep_us(us);
+	pthread_mutex_lock(&g_core_mtx);
+}
+
 mock_iwdg_regs_t *mock_iwdg_access(void) {
 	return &mock_iwdg_regs;
 }
@@ -61,7 +69,10 @@ void chSysLock(void) {}
 void chSysUnlock(void) {}
 
 void chMtxLock(mutex_t *mp) {
+	/* Never hold g_core_mtx while blocking on a ChibiOS mutex. */
+	pthread_mutex_unlock(&g_core_mtx);
 	pthread_mutex_lock(&mp->mtx);
+	pthread_mutex_lock(&g_core_mtx);
 }
 
 void chMtxUnlock(mutex_t *mp) {
@@ -69,15 +80,14 @@ void chMtxUnlock(mutex_t *mp) {
 }
 
 void utils_sys_lock_cnt(void) {
-	pthread_mutex_lock(&g_sys_mtx);
-	g_sys_lock_cnt++;
+	/* Already running on the single core; increment lock depth so no sleep yields it. */
+	__atomic_fetch_add(&g_sys_lock_cnt, 1, __ATOMIC_ACQ_REL);
 }
 
 void utils_sys_unlock_cnt(void) {
-	if (g_sys_lock_cnt > 0) {
-		g_sys_lock_cnt--;
+	if (__atomic_load_n(&g_sys_lock_cnt, __ATOMIC_ACQUIRE) > 0) {
+		__atomic_fetch_sub(&g_sys_lock_cnt, 1, __ATOMIC_ACQ_REL);
 	}
-	pthread_mutex_unlock(&g_sys_mtx);
 }
 
 void chSysHalt(const char *reason) {
@@ -89,7 +99,7 @@ void chRegSetThreadName(const char *name) { (void)name; }
 
 void chThdSleepMilliseconds(uint32_t ms) {
 	/* Real OS sleep (scaled to 200 us per simulated ms for fast execution) */
-	sleep_us(ms * 200u);
+	worker_sleep_us(ms * 200u);
 }
 
 systime_t chThdSleepUntilWindowed(systime_t prev, systime_t next) {
@@ -137,8 +147,8 @@ static void *feeder_supervisor_thread(void *arg) {
 	uint32_t ms = 0;
 	while (!__atomic_load_n(&g_stop_feeder, __ATOMIC_ACQUIRE)) {
 		sleep_us(200u); /* 1 simulated ms */
-		pthread_mutex_lock(&g_sys_mtx);
-		/* Advance SysTick only when scheduler/IRQs are not locked */
+		pthread_mutex_lock(&g_core_mtx);
+		/* Advance SysTick and run supervisor only when the single core is free */
 		__atomic_fetch_add(&g_sys_ticks, MS2ST(1), __ATOMIC_RELEASE);
 		ms++;
 		timeout_feed_WDT(THREAD_MCPWM);
@@ -149,7 +159,7 @@ static void *feeder_supervisor_thread(void *arg) {
 			timeout_thread_step();
 		}
 		wdt_supervisor_check_and_kick();
-		pthread_mutex_unlock(&g_sys_mtx);
+		pthread_mutex_unlock(&g_core_mtx);
 	}
 	return NULL;
 }
@@ -162,6 +172,7 @@ typedef struct {
 
 static void *flash_worker_thread(void *arg) {
 	worker_arg_t *w = (worker_arg_t *)arg;
+	pthread_mutex_lock(&g_core_mtx);
 	for (int i = 0; i < w->iterations; i++) {
 		if (!timeout_wdt_maintenance_acquire()) {
 			continue;
@@ -174,7 +185,7 @@ static void *flash_worker_thread(void *arg) {
 		}
 
 		mc_interface_ignore_input_both(5000);
-		sleep_us(150u); /* Simulate motor-release wait while holding maintenance ownership */
+		worker_sleep_us(150u); /* Simulate motor-release wait while holding maintenance ownership */
 
 		if (__atomic_load_n(&g_ignore_input_ms, __ATOMIC_ACQUIRE) != 5000) {
 			__atomic_fetch_add(&g_ignore_clobber_errors, 1u, __ATOMIC_RELAXED);
@@ -187,12 +198,13 @@ static void *flash_worker_thread(void *arg) {
 			continue;
 		}
 
-		/* Simulate FLASH_Unlock -> program -> FLASH_Lock strictly inside enter/exit */
+		/* Simulate FLASH_Unlock -> program -> FLASH_Lock strictly inside enter/exit
+		 * while holding g_core_mtx (modeling PRIMASK / utils_sys_lock_cnt()). */
 		int unlocked = __atomic_fetch_add(&g_flash_unlocked, 1, __ATOMIC_ACQ_REL) + 1;
 		if (unlocked != 1) {
 			__atomic_fetch_add(&g_flash_race_errors, 1u, __ATOMIC_RELAXED);
 		}
-		sleep_us(250u); /* Simulate flash programming under locked scheduler */
+		sleep_us(250u); /* Hold core across flash programming under locked scheduler */
 		if (__atomic_load_n(&g_flash_unlocked, __ATOMIC_ACQUIRE) != 1) {
 			__atomic_fetch_add(&g_flash_race_errors, 1u, __ATOMIC_RELAXED);
 		}
@@ -206,11 +218,13 @@ static void *flash_worker_thread(void *arg) {
 		timeout_wdt_maintenance_exit();
 		w->successes++;
 	}
+	pthread_mutex_unlock(&g_core_mtx);
 	return NULL;
 }
 
 static void *diagnostic_worker_thread(void *arg) {
 	worker_arg_t *w = (worker_arg_t *)arg;
+	pthread_mutex_lock(&g_core_mtx);
 	for (int i = 0; i < w->iterations; i++) {
 		if (!timeout_wdt_diagnostic_enter()) {
 			continue;
@@ -219,11 +233,12 @@ static void *diagnostic_worker_thread(void *arg) {
 		if (owners != 1) {
 			__atomic_fetch_add(&g_overlap_errors, 1u, __ATOMIC_RELAXED);
 		}
-		sleep_us(200u); /* Simulate double-pulse test without holding sys lock */
+		worker_sleep_us(200u); /* Simulate double-pulse test without holding sys lock */
 		__atomic_fetch_sub(&g_active_owners, 1, __ATOMIC_ACQ_REL);
 		timeout_wdt_diagnostic_exit();
 		w->successes++;
 	}
+	pthread_mutex_unlock(&g_core_mtx);
 	return NULL;
 }
 

@@ -1,16 +1,20 @@
 TARGET_CAN_ON = test_wdt_can_on
 TARGET_CAN_OFF = test_wdt_can_off
 TARGET_CONCURRENCY = test_wdt_concurrency
+TARGET_CONCURRENCY_TSAN = test_wdt_concurrency_tsan
 CC = gcc
 TOP = ../..
-CFLAGS = -O2 -g -Wall -Wextra -Werror -std=gnu99 -fsanitize=address,undefined -fno-omit-frame-pointer -Istubs -I$(TOP)
+BASE_CFLAGS = -O2 -g -Wall -Wextra -Werror -std=gnu99 -fno-omit-frame-pointer -Istubs -I$(TOP)
+CFLAGS = $(BASE_CFLAGS) -fsanitize=address,undefined
 LDFLAGS = -fsanitize=address,undefined -lm
+TSAN_CFLAGS = $(BASE_CFLAGS) -fsanitize=thread
+TSAN_LDFLAGS = -fsanitize=thread -lm
 
-DEPS = $(TARGET_CAN_ON).d $(TARGET_CAN_OFF).d $(TARGET_CONCURRENCY).d
+DEPS = $(TARGET_CAN_ON).d $(TARGET_CAN_OFF).d $(TARGET_CONCURRENCY).d $(TARGET_CONCURRENCY_TSAN).d
 
 .PHONY: default all clean run
 
-default: $(TARGET_CAN_ON) $(TARGET_CAN_OFF) $(TARGET_CONCURRENCY)
+default: $(TARGET_CAN_ON) $(TARGET_CAN_OFF) $(TARGET_CONCURRENCY) $(TARGET_CONCURRENCY_TSAN)
 all: default
 
 $(TARGET_CAN_ON): main.c
@@ -22,12 +26,16 @@ $(TARGET_CAN_OFF): main.c
 $(TARGET_CONCURRENCY): test_concurrency.c
 	$(CC) $(CFLAGS) -pthread -DCAN_ENABLE=1 -DWDT_TEST_USE_PTHREAD_MUTEX -MMD -MP -MF $@.d $< $(LDFLAGS) -pthread -o $@
 
-run: $(TARGET_CAN_ON) $(TARGET_CAN_OFF) $(TARGET_CONCURRENCY)
+$(TARGET_CONCURRENCY_TSAN): test_concurrency.c
+	$(CC) $(TSAN_CFLAGS) -pthread -DCAN_ENABLE=1 -DWDT_TEST_USE_PTHREAD_MUTEX -MMD -MP -MF $@.d $< $(TSAN_LDFLAGS) -pthread -o $@
+
+run: $(TARGET_CAN_ON) $(TARGET_CAN_OFF) $(TARGET_CONCURRENCY) $(TARGET_CONCURRENCY_TSAN)
 	./$(TARGET_CAN_ON)
 	./$(TARGET_CAN_OFF)
 	./$(TARGET_CONCURRENCY)
+	./$(TARGET_CONCURRENCY_TSAN)
 
 clean:
-	rm -f $(TARGET_CAN_ON) $(TARGET_CAN_OFF) $(TARGET_CONCURRENCY) *.d
+	rm -f $(TARGET_CAN_ON) $(TARGET_CAN_OFF) $(TARGET_CONCURRENCY) $(TARGET_CONCURRENCY_TSAN) *.d
 
 -include $(DEPS)
