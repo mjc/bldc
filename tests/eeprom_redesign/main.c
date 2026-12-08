@@ -170,7 +170,11 @@ static void test_skip_unchanged_and_no_hidden_transfer(void) {
 	sim_reset(200);
 	CHECK(EE_Init() == FLASH_COMPLETE, "EE_Init failed");
 
-	/* Prohibited virtual address 0xFFFF must be rejected */
+	/* Reserved virtual addresses 0x0000 and 0xFFFF must be rejected. */
+	CHECK(EE_WriteVariableNoTransfer(0U, 0x1234U) == FLASH_ERROR_PROGRAM,
+			"zero virtual address must be rejected by no-transfer writer");
+	CHECK(EE_WriteVariable(0U, 0x1234U) == FLASH_ERROR_PROGRAM,
+			"zero virtual address must be rejected by legacy writer");
 	CHECK(EE_WriteVariableNoTransfer(0xFFFFU, 0x1234U) == FLASH_ERROR_PROGRAM,
 			"0xFFFF virtual address must be rejected");
 
@@ -224,8 +228,12 @@ static void test_explicit_compaction_and_bulk_reservation(void) {
 	}
 	/* Churn variable 1000 until only 100 free slots remain (< 160 needed for an 80-word Refloat save) */
 	uint16_t churn = 1U;
-	while (EE_GetFreeSlots() > 100U) {
-		CHECK(EE_WriteVariableNoTransfer(1000U, churn++) == FLASH_COMPLETE, "churn failed");
+	uint32_t churn_slots = EE_GetFreeSlots() - 100U;
+	for (uint32_t i = 0; i < churn_slots; i++) {
+		if (EE_WriteVariableNoTransfer(1000U, churn++) != FLASH_COMPLETE) {
+			CHECK(false, "churn append failed at slot %u", i);
+			return;
+		}
 	}
 	uint16_t expected_va1000 = (uint16_t)(churn - 1U);
 	CHECK(EE_GetFreeSlots() == 100U, "expected 100 free slots, got %u", EE_GetFreeSlots());
@@ -271,9 +279,14 @@ static void test_legacy_write_variable_auto_transfer(void) {
 				"init write failed");
 	}
 	uint16_t churn = 1U;
-	while (EE_GetFreeSlots() > 0U) {
-		CHECK(EE_WriteVariableNoTransfer(1000U, churn++) == FLASH_COMPLETE, "churn failed");
+	uint32_t churn_slots = EE_GetFreeSlots();
+	for (uint32_t i = 0; i < churn_slots; i++) {
+		if (EE_WriteVariableNoTransfer(1000U, churn++) != FLASH_COMPLETE) {
+			CHECK(false, "churn append failed at slot %u", i);
+			return;
+		}
 	}
+	CHECK(EE_GetFreeSlots() == 0U, "churn must fill the page before transfer");
 	uint32_t erases_before = g_erase_calls;
 	CHECK(EE_WriteVariable(1005U, 0xBEEFU) == FLASH_COMPLETE,
 			"legacy EE_WriteVariable must auto-transfer on PAGE_FULL");
@@ -321,9 +334,14 @@ static void test_power_loss_recovery_idempotent(void) {
 
 	/* 2. Power loss mid-EE_PageTransfer(target_va, NEW_VAL): triggering NEW_VAL must survive */
 	uint16_t churn = 1U;
-	while (EE_GetFreeSlots() > 0U) {
-		CHECK(EE_WriteVariableNoTransfer(1000U, churn++) == FLASH_COMPLETE, "churn failed");
+	uint32_t churn_slots = EE_GetFreeSlots();
+	for (uint32_t i = 0; i < churn_slots; i++) {
+		if (EE_WriteVariableNoTransfer(1000U, churn++) != FLASH_COMPLETE) {
+			CHECK(false, "churn append failed at slot %u", i);
+			return;
+		}
 	}
+	CHECK(EE_GetFreeSlots() == 0U, "churn must fill the page before transfer");
 	/* Fail after RECEIVE_DATA (1) + triggering var (2) + 40 copied vars (80) = 83 programs */
 	g_fail_after_programs = 83;
 	CHECK(EE_WriteVariable(1050U, 0xCAFEU) == FLASH_ERROR_PROGRAM, "expected power loss mid-PageTransfer");

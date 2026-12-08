@@ -37,7 +37,7 @@
 /* Global variable used to store variable value in read sequence */
 uint16_t DataVar = 0;
 
-/* Virtual address defined by the user: 0xFFFF value is prohibited */
+/* Virtual address defined by the user: 0x0000 and 0xFFFF are reserved. */
 extern uint16_t VirtAddVarTab[NB_OF_VAR];
 
 /* Private function prototypes -----------------------------------------------*/
@@ -347,7 +347,7 @@ bool EE_HasSpaceFor(uint32_t num_halfwords)
  */
 uint16_t EE_WriteVariableNoTransfer(uint16_t VirtAddress, uint16_t Data)
 {
-	if (VirtAddress == 0xFFFFU)
+	if (VirtAddress == 0U || VirtAddress == 0xFFFFU)
 	{
 		return FLASH_ERROR_PROGRAM;
 	}
@@ -391,6 +391,11 @@ uint16_t EE_Compact(void)
  */
 uint16_t EE_WriteVariable(uint16_t VirtAddress, uint16_t Data)
 {
+	if (VirtAddress == 0U || VirtAddress == 0xFFFFU)
+	{
+		return FLASH_ERROR_PROGRAM;
+	}
+
 	uint16_t RecoveryStatus = EE_RecoverPending();
 	if (RecoveryStatus != FLASH_COMPLETE)
 	{
