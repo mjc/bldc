@@ -6,6 +6,18 @@
 #define __IO volatile
 
 typedef enum {
+	DISABLE = 0,
+	ENABLE = 1
+} FunctionalState;
+
+#define FLASH_ACR_DCEN ((uint32_t)0x00000100U)
+typedef struct {
+	volatile uint32_t ACR;
+} mock_flash_regs_t;
+extern mock_flash_regs_t mock_flash_regs;
+#define FLASH (&mock_flash_regs)
+
+typedef enum {
 	FLASH_BUSY = 1,
 	FLASH_ERROR_PGS,
 	FLASH_ERROR_PGP,
@@ -36,5 +48,7 @@ uint32_t test_flash_read32(uint32_t addr);
 
 FLASH_Status FLASH_EraseSector(uint32_t FLASH_Sector, uint8_t VoltageRange);
 FLASH_Status FLASH_ProgramHalfWord(uint32_t Address, uint16_t Data);
+void FLASH_DataCacheCmd(FunctionalState NewState);
+void FLASH_DataCacheReset(void);
 
 #endif
