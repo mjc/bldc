@@ -432,6 +432,10 @@ static void test_refcount_overlapping_holders(void) {
 	CHECK(mc_interface_try_input() != 0, "input must remain blocked");
 	CHECK(m_motor_1.m_ignore_iterations == 0,
 			"post_ignore_ms must wait until final holder releases");
+#ifdef HW_HAS_DUAL_MOTORS
+	CHECK(m_motor_2.m_ignore_iterations == 0,
+			"motor 2 post_ignore_ms must wait until final holder releases");
+#endif
 
 	mc_interface_maintenance_inhibit_release(100);
 	CHECK(!mc_interface_maintenance_is_inhibited(), "interlock clears on final release");
@@ -451,6 +455,10 @@ static void test_refcount_overlapping_holders(void) {
 	mc_interface_maintenance_inhibit_release(100);
 	CHECK(m_motor_1.m_ignore_iterations == 100,
 			"completed cooldown must reset before the next cycle (got %d)", m_motor_1.m_ignore_iterations);
+#ifdef HW_HAS_DUAL_MOTORS
+	CHECK(m_motor_2.m_ignore_iterations == 100,
+			"motor 2 cooldown must reset before the next cycle (got %d)", m_motor_2.m_ignore_iterations);
+#endif
 }
 
 static void test_flash_helper_final_check_and_error_paths(void) {
