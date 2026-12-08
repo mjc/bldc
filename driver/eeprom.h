@@ -90,6 +90,8 @@
 /* Exported macro ------------------------------------------------------------*/
 /* Exported functions ------------------------------------------------------- */
 uint16_t EE_Init(void);
+/* Recover an interrupted page transfer; call only with flash unlocked inside a safe maintenance window. */
+uint16_t EE_RecoverPending(void);
 uint16_t EE_ReadVariable(uint16_t VirtAddress, uint16_t* Data);
 uint16_t EE_WriteVariable(uint16_t VirtAddress, uint16_t Data);
 uint16_t EE_WriteVariableNoTransfer(uint16_t VirtAddress, uint16_t Data);

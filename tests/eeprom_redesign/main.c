@@ -286,7 +286,7 @@ static void test_legacy_write_variable_auto_transfer(void) {
 
 static void test_power_loss_recovery_idempotent(void) {
 	/* 1. Repeated power loss mid-EE_Compact(): must recover with ZERO duplicate records */
-	sim_reset(200);
+	sim_reset(201);
 	CHECK(EE_Init() == FLASH_COMPLETE, "EE_Init failed");
 	for (uint16_t i = 0; i < 200U; i++) {
 		CHECK(EE_WriteVariableNoTransfer((uint16_t)(1000U + i), (uint16_t)(0x4000U + i)) == FLASH_COMPLETE,
@@ -339,8 +339,31 @@ static void test_power_loss_recovery_idempotent(void) {
 	g_fail_after_programs = 21; /* RECEIVE_DATA + 10 vars into dirty target page */
 	CHECK(EE_Compact() == FLASH_ERROR_PROGRAM, "expected transient compact error");
 	g_fail_after_programs = -1;
+
+	/* A later transaction must recover the pending page before appending. Otherwise
+	 * the write reports success on RECEIVE_DATA while reads still select PAGE0. */
+	CHECK(EE_WriteVariableNoTransfer(1200U, 0xBEEFU) == NO_VALID_PAGE,
+			"no-transfer write must refuse a pending page transfer");
+	if (!EE_HasSpaceFor(1U)) {
+		CHECK(EE_Compact() == FLASH_COMPLETE, "pending compact recovery failed");
+	}
+	CHECK(EE_HasSpaceFor(1U), "recovered EEPROM must have room for a new variable");
+	CHECK(EE_WriteVariableNoTransfer(1200U, 0xBEEFU) == FLASH_COMPLETE,
+			"write after failed compact failed");
+	CHECK(EE_ReadVariable(1200U, &v) == 0U && v == 0xBEEFU,
+			"write after failed compact was not readable (got 0x%04x)", v);
+
+	/* A separate explicit compact must still work after the recovery append. */
+	CHECK(EE_Compact() == FLASH_COMPLETE, "post-recovery compact failed");
+	CHECK(EE_ReadVariable(1200U, &v) == 0U && v == 0xBEEFU,
+			"post-recovery compact lost the new variable");
+
+	/* Recreate a pending transfer for the original retry coverage. */
+	g_fail_after_programs = 21;
+	CHECK(EE_Compact() == FLASH_ERROR_PROGRAM, "expected second transient compact error");
+	g_fail_after_programs = -1;
 	CHECK(EE_Compact() == FLASH_COMPLETE, "in-place retry of EE_Compact after transient error failed");
-	CHECK(EE_GetFreeSlots() == EE_TOTAL_SLOTS - 200U, "in-place compact retry left wrong free slot count");
+	CHECK(EE_GetFreeSlots() == EE_TOTAL_SLOTS - 201U, "in-place compact retry left wrong free slot count");
 	CHECK(EE_ReadVariable(1050U, &v) == 0U && v == 0xCAFEU, "data lost on in-place compact retry");
 	CHECK(g_nor_violation_errors == 0U && g_oob_errors == 0U, "flash physics/OOB error");
 }
