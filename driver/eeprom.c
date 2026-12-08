@@ -50,6 +50,22 @@ static uint16_t EE_VerifyPageFullWriteVariable(uint16_t VirtAddress, uint16_t Da
 static uint16_t EE_TransferToNewPage(uint16_t SkipVirtAddress, bool has_new_var, uint16_t NewData);
 static uint16_t EE_EraseSectorIfNotEmpty(uint32_t FLASH_Sector, uint8_t VoltageRange);
 
+static bool EE_IsKnownPageStatus(uint16_t status)
+{
+	return status == ERASED || status == RECEIVE_DATA || status == VALID_PAGE;
+}
+
+static uint16_t EE_FinalizeReceivePageTransfer(uint16_t ReceivePage, uint32_t OldPageId)
+{
+	uint16_t Status = EE_EraseSectorIfNotEmpty(OldPageId, VOLTAGE_RANGE);
+	if (Status != FLASH_COMPLETE)
+	{
+		return Status;
+	}
+
+	return FLASH_ProgramHalfWord(EE_PageBaseAddress(ReceivePage), VALID_PAGE);
+}
+
 static uint32_t EE_PageBaseAddress(uint16_t Page)
 {
 	return (uint32_t)(EEPROM_START_ADDRESS + (uint32_t)(Page * PAGE_SIZE));
@@ -153,6 +169,27 @@ uint16_t EE_Init(void)
 	/* Get Page1 status */
 	PageStatus1 = EE_FLASH_READ16(PAGE1_BASE_ADDRESS);
 
+	/* A reset during sector erase can leave an unrecognized header. If the
+	 * other page is valid, keep it and erase only the damaged page. If the other
+	 * page is RECEIVE_DATA, the old-page erase had started only after its copy
+	 * completed, so finish that transfer without reading the damaged old page. */
+	if (PageStatus0 == VALID_PAGE && !EE_IsKnownPageStatus(PageStatus1))
+	{
+		return EE_EraseSectorIfNotEmpty(PAGE1_ID, VOLTAGE_RANGE);
+	}
+	if (PageStatus1 == VALID_PAGE && !EE_IsKnownPageStatus(PageStatus0))
+	{
+		return EE_EraseSectorIfNotEmpty(PAGE0_ID, VOLTAGE_RANGE);
+	}
+	if (PageStatus0 == RECEIVE_DATA && !EE_IsKnownPageStatus(PageStatus1))
+	{
+		return EE_FinalizeReceivePageTransfer(PAGE0, PAGE1_ID);
+	}
+	if (PageStatus1 == RECEIVE_DATA && !EE_IsKnownPageStatus(PageStatus0))
+	{
+		return EE_FinalizeReceivePageTransfer(PAGE1, PAGE0_ID);
+	}
+
 	/* Check for invalid header states and repair if necessary */
 	switch (PageStatus0)
 	{
@@ -178,13 +215,17 @@ uint16_t EE_Init(void)
 				return FlashStatus;
 			}
 		}
-		else /* First EEPROM access (Page0&1 are erased) or invalid state -> format EEPROM */
+		else if (PageStatus1 == ERASED) /* First EEPROM access */
 		{
 			FlashStatus = EE_Format();
 			if (FlashStatus != FLASH_COMPLETE)
 			{
 				return FlashStatus;
 			}
+		}
+		else
+		{
+			return NO_VALID_PAGE;
 		}
 		break;
 
@@ -210,24 +251,16 @@ uint16_t EE_Init(void)
 				return FlashStatus;
 			}
 		}
-		else /* Invalid state -> format eeprom */
+		else
 		{
-			FlashStatus = EE_Format();
-			if (FlashStatus != FLASH_COMPLETE)
-			{
-				return FlashStatus;
-			}
+			return NO_VALID_PAGE;
 		}
 		break;
 
 	case VALID_PAGE:
-		if (PageStatus1 == VALID_PAGE) /* Invalid state -> format eeprom */
+		if (PageStatus1 == VALID_PAGE)
 		{
-			FlashStatus = EE_Format();
-			if (FlashStatus != FLASH_COMPLETE)
-			{
-				return FlashStatus;
-			}
+			return NO_VALID_PAGE;
 		}
 		else if (PageStatus1 == ERASED) /* Page0 valid, Page1 erased */
 		{
@@ -245,23 +278,14 @@ uint16_t EE_Init(void)
 				return FlashStatus;
 			}
 		}
-		else /* Invalid state -> format eeprom */
+		else
 		{
-			FlashStatus = EE_Format();
-			if (FlashStatus != FLASH_COMPLETE)
-			{
-				return FlashStatus;
-			}
+			return NO_VALID_PAGE;
 		}
 		break;
 
-	default:  /* Any other state -> format eeprom */
-		FlashStatus = EE_Format();
-		if (FlashStatus != FLASH_COMPLETE)
-		{
-			return FlashStatus;
-		}
-		break;
+	default:
+		return NO_VALID_PAGE;
 	}
 
 	return FLASH_COMPLETE;
@@ -674,7 +698,14 @@ static uint16_t EE_EraseSectorIfNotEmpty(uint32_t FLASH_Sector, uint8_t VoltageR
 
 	for (unsigned int i = 0;i < PAGE_SIZE;i++) {
 		if (addr[i] != 0xFF) {
-			return FLASH_EraseSector(FLASH_Sector, VoltageRange);
+			uint16_t Status = FLASH_EraseSector(FLASH_Sector, VoltageRange);
+			FunctionalState data_cache_enabled = (FLASH->ACR & FLASH_ACR_DCEN) ? ENABLE : DISABLE;
+			FLASH_DataCacheCmd(DISABLE);
+			FLASH_DataCacheReset();
+			if (data_cache_enabled == ENABLE) {
+				FLASH_DataCacheCmd(ENABLE);
+			}
+			return Status;
 		}
 	}
 

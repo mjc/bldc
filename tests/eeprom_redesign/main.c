@@ -19,6 +19,7 @@
 #include "flash_helper.h"
 
 mock_pwr_t mock_pwr = { 0 };
+mock_flash_regs_t mock_flash_regs = { 0 };
 
 /* Simulated 32 KB NOR flash backing PAGE0 (Sector 1) and PAGE1 (Sector 2) */
 static uint8_t g_flash[2U * PAGE_SIZE];
@@ -29,6 +30,9 @@ static uint32_t g_nor_violation_errors = 0;
 static uint32_t g_oob_errors = 0;
 static int32_t g_fail_after_programs = -1;
 static bool g_fail_next_erase = false;
+static int32_t g_partial_erase_attempt = -1;
+static uint32_t g_erase_attempts = 0;
+static uint32_t g_data_cache_reset_calls = 0;
 
 uint16_t VirtAddVarTab[NB_OF_VAR];
 
@@ -99,9 +103,30 @@ FLASH_Status FLASH_EraseSector(uint32_t FLASH_Sector, uint8_t VoltageRange) {
 	if (base == NULL) {
 		return FLASH_ERROR_OPERATION;
 	}
+	g_erase_attempts++;
+	if ((int32_t)g_erase_attempts == g_partial_erase_attempt) {
+		/* Model a reset during erase: the header is neither a valid nor erased
+		 * marker, while part of the old contents has already disappeared. */
+		uint16_t damaged_header = 0xA55AU;
+		memcpy(base, &damaged_header, sizeof(damaged_header));
+		memset(base + sizeof(damaged_header), 0xFF, PAGE_SIZE - sizeof(damaged_header));
+		return FLASH_ERROR_OPERATION;
+	}
 	memset(base, 0xFF, PAGE_SIZE);
 	g_erase_calls++;
 	return FLASH_COMPLETE;
+}
+
+void FLASH_DataCacheCmd(FunctionalState NewState) {
+	if (NewState == ENABLE) {
+		mock_flash_regs.ACR |= FLASH_ACR_DCEN;
+	} else {
+		mock_flash_regs.ACR &= ~FLASH_ACR_DCEN;
+	}
+}
+
+void FLASH_DataCacheReset(void) {
+	g_data_cache_reset_calls++;
 }
 
 FLASH_Status FLASH_ProgramHalfWord(uint32_t Address, uint16_t Data) {
@@ -150,6 +175,10 @@ static void sim_reset(uint16_t num_vars) {
 	g_oob_errors = 0;
 	g_fail_after_programs = -1;
 	g_fail_next_erase = false;
+	g_partial_erase_attempt = -1;
+	g_erase_attempts = 0;
+	g_data_cache_reset_calls = 0;
+	mock_flash_regs.ACR = FLASH_ACR_DCEN;
 }
 
 static void test_format_and_preflight_capacity(void) {
@@ -386,6 +415,64 @@ static void test_power_loss_recovery_idempotent(void) {
 	CHECK(g_nor_violation_errors == 0U && g_oob_errors == 0U, "flash physics/OOB error");
 }
 
+static void test_torn_erase_recovery_and_data_cache(void) {
+	/* A torn erase of the target page must preserve the current valid page. */
+	sim_reset(8);
+	CHECK(EE_Init() == FLASH_COMPLETE, "target-erase test format failed");
+	for (uint16_t i = 0; i < 8U; i++) {
+		CHECK(EE_WriteVariableNoTransfer((uint16_t)(1000U + i), (uint16_t)(0x6100U + i)) == FLASH_COMPLETE,
+				"target-erase seed %u failed", i);
+	}
+	g_flash[PAGE_SIZE + 32U] = 0U; /* Force a target-sector erase. */
+	g_partial_erase_attempt = (int32_t)g_erase_attempts + 1;
+	CHECK(EE_Compact() == FLASH_ERROR_OPERATION, "expected interrupted target erase");
+	CHECK(EE_FLASH_READ16(PAGE0_BASE_ADDRESS) == VALID_PAGE,
+			"valid source header changed during interrupted target erase");
+	CHECK(EE_FLASH_READ16(PAGE1_BASE_ADDRESS) == 0xA55AU,
+			"target erase did not leave an unrecognized header");
+	CHECK((mock_flash_regs.ACR & FLASH_ACR_DCEN) != 0U,
+			"data cache enable state must be restored after erase failure");
+	g_partial_erase_attempt = -1;
+	CHECK(EE_Init() == FLASH_COMPLETE, "recovery after interrupted target erase failed");
+	CHECK(EE_FLASH_READ16(PAGE0_BASE_ADDRESS) == VALID_PAGE &&
+			EE_FLASH_READ16(PAGE1_BASE_ADDRESS) == ERASED,
+			"target recovery must retain the valid page and erase only the damaged page");
+	for (uint16_t i = 0; i < 8U; i++) {
+		uint16_t value = 0U;
+		CHECK(EE_ReadVariable((uint16_t)(1000U + i), &value) == 0U && value == (uint16_t)(0x6100U + i),
+				"target erase recovery lost variable %u", i);
+	}
+
+	/* Once the receiving page is complete, a torn erase of the old valid page
+	 * must finish from RECEIVE_DATA without consulting the damaged source. */
+	sim_reset(8);
+	CHECK(EE_Init() == FLASH_COMPLETE, "old-erase test format failed");
+	for (uint16_t i = 0; i < 8U; i++) {
+		CHECK(EE_WriteVariableNoTransfer((uint16_t)(1000U + i), (uint16_t)(0x6200U + i)) == FLASH_COMPLETE,
+				"old-erase seed %u failed", i);
+	}
+	g_partial_erase_attempt = (int32_t)g_erase_attempts + 1;
+	CHECK(EE_Compact() == FLASH_ERROR_OPERATION, "expected interrupted old-page erase");
+	CHECK(EE_FLASH_READ16(PAGE0_BASE_ADDRESS) == 0xA55AU &&
+			EE_FLASH_READ16(PAGE1_BASE_ADDRESS) == RECEIVE_DATA,
+			"expected damaged old page and complete receiving page");
+	g_partial_erase_attempt = -1;
+	uint32_t cache_resets_before = g_data_cache_reset_calls;
+	CHECK(EE_Init() == FLASH_COMPLETE, "recovery after interrupted old-page erase failed");
+	CHECK(EE_FLASH_READ16(PAGE0_BASE_ADDRESS) == ERASED &&
+			EE_FLASH_READ16(PAGE1_BASE_ADDRESS) == VALID_PAGE,
+			"recovery must finalize the complete receiving page");
+	CHECK(g_data_cache_reset_calls > cache_resets_before,
+			"sector erase must invalidate the flash data cache");
+	CHECK((mock_flash_regs.ACR & FLASH_ACR_DCEN) != 0U,
+			"data cache must be enabled after successful recovery");
+	for (uint16_t i = 0; i < 8U; i++) {
+		uint16_t value = 0U;
+		CHECK(EE_ReadVariable((uint16_t)(1000U + i), &value) == 0U && value == (uint16_t)(0x6200U + i),
+				"old-page erase recovery lost variable %u", i);
+	}
+}
+
 static void test_preflight_skip_unchanged_refloat_pattern(void) {
 	/* Model Refloat's 80-word (160-halfword) save pattern with read-only preflight:
 	 * editing 1 of 80 variables should require only 2 halfword writes (1 variable)
@@ -435,6 +522,7 @@ int main(void) {
 	test_explicit_compaction_and_bulk_reservation();
 	test_legacy_write_variable_auto_transfer();
 	test_power_loss_recovery_idempotent();
+	test_torn_erase_recovery_and_data_cache();
 	test_preflight_skip_unchanged_refloat_pattern();
 
 	if (g_failures > 0) {
