@@ -243,7 +243,10 @@ static bool store_halfwords_transaction(uint16_t base, const uint8_t *bytes,
 }
 
 uint32_t conf_general_eeprom_free_slots(void) {
-	return EE_GetFreeSlots();
+	chMtxLock(&m_eeprom_mtx);
+	uint32_t free_slots = EE_GetFreeSlots();
+	chMtxUnlock(&m_eeprom_mtx);
+	return free_slots;
 }
 
 bool conf_general_eeprom_compact(void) {
@@ -452,6 +455,9 @@ __attribute__((section(".text2"))) bool conf_general_store_app_configuration(app
 #ifdef HW_BOOT_VESC_CAN
 	conf->can_mode = can_mode_before;
 #endif
+	if (!is_ok) {
+		return false;
+	}
 
 	g_backup.can_id = conf->controller_id;
 	g_backup.can_baud = conf->can_baud_rate;
