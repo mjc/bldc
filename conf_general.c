@@ -210,7 +210,10 @@ static bool store_halfwords_transaction(uint16_t base, const uint8_t *bytes, uns
 
 	// Preflight capacity reservation: compact explicitly up front before
 	// programming any halfword so a sector erase cannot happen mid-transaction.
-	if (!EE_HasSpaceFor(needed)) {
+	if (EE_RecoverPending() != FLASH_COMPLETE) {
+		is_ok = false;
+	}
+	if (is_ok && !EE_HasSpaceFor(needed)) {
 		if (EE_Compact() != FLASH_COMPLETE || !EE_HasSpaceFor(needed)) {
 			is_ok = false;
 		}

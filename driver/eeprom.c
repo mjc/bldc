@@ -113,6 +113,29 @@ static uint16_t EE_RecoverPageTransfer(uint16_t ReceivePage, uint16_t ValidPage,
 	return FLASH_ProgramHalfWord(EE_PageBaseAddress(ReceivePage), VALID_PAGE);
 }
 
+static bool EE_TransferIsPending(void)
+{
+	return EE_FLASH_READ16(PAGE0_BASE_ADDRESS) == RECEIVE_DATA ||
+			EE_FLASH_READ16(PAGE1_BASE_ADDRESS) == RECEIVE_DATA;
+}
+
+/**
+ * @brief  Finish a page transfer left pending by an earlier flash error.
+ * @note   Must be called only inside a motor-safe flash maintenance window
+ *         with flash unlocked. A transfer error can leave one page marked
+ *         RECEIVE_DATA while the old page remains VALID_PAGE; writes must not
+ *         target that receiving page until it has been recovered.
+ */
+uint16_t EE_RecoverPending(void)
+{
+	if (!EE_TransferIsPending())
+	{
+		return FLASH_COMPLETE;
+	}
+
+	return EE_Init();
+}
+
 /**
  * @brief  Restore the pages to a known good state in case of page's status
  *   corruption after a power loss.
@@ -275,10 +298,16 @@ uint32_t EE_GetTotalSlots(void)
 
 /**
  * @brief  Returns the number of free 4-byte append slots in the active page.
- *         Returns 0 if no valid page exists.
+ *         Returns 0 if no valid page exists or a transfer is pending recovery.
  */
 uint32_t EE_GetFreeSlots(void)
 {
+	/* A RECEIVE_DATA page is not a safe write target until recovery finishes. */
+	if (EE_TransferIsPending())
+	{
+		return 0U;
+	}
+
 	uint16_t ValidPage = EE_FindValidPage(WRITE_IN_VALID_PAGE);
 	if (ValidPage == NO_VALID_PAGE)
 	{
@@ -313,12 +342,19 @@ bool EE_HasSpaceFor(uint32_t num_halfwords)
  * @brief  Writes/updates a variable in EEPROM without ever triggering a page
  *         transfer or sector erase. Unchanged values return FLASH_COMPLETE
  *         without programming flash; insufficient capacity returns PAGE_FULL.
+ *         A pending page transfer returns NO_VALID_PAGE and must be recovered
+ *         with EE_RecoverPending() inside flash maintenance first.
  */
 uint16_t EE_WriteVariableNoTransfer(uint16_t VirtAddress, uint16_t Data)
 {
 	if (VirtAddress == 0xFFFFU)
 	{
 		return FLASH_ERROR_PROGRAM;
+	}
+	if (EE_TransferIsPending())
+	{
+		/* This API promises no transfer/erase; require the caller to recover first. */
+		return NO_VALID_PAGE;
 	}
 
 	uint16_t data_old = 0;
@@ -340,6 +376,12 @@ uint16_t EE_WriteVariableNoTransfer(uint16_t VirtAddress, uint16_t Data)
  */
 uint16_t EE_Compact(void)
 {
+	if (EE_TransferIsPending())
+	{
+		/* Recovery itself compacts the receiving page into a valid page. */
+		return EE_RecoverPending();
+	}
+
 	return EE_TransferToNewPage(0U, false, 0U);
 }
 
@@ -349,6 +391,12 @@ uint16_t EE_Compact(void)
  */
 uint16_t EE_WriteVariable(uint16_t VirtAddress, uint16_t Data)
 {
+	uint16_t RecoveryStatus = EE_RecoverPending();
+	if (RecoveryStatus != FLASH_COMPLETE)
+	{
+		return RecoveryStatus;
+	}
+
 	uint16_t Status = EE_WriteVariableNoTransfer(VirtAddress, Data);
 
 	if (Status == PAGE_FULL)
