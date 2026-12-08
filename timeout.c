@@ -123,10 +123,11 @@ static bool wdt_all_channels_fresh(void) {
 	return true;
 }
 
-// Intentional recoverable freshness supervision: missing a recovery deadline
-// immediately withholds IWDG_ReloadCounter() and records the violation once per
-// recovery window, but if the delayed subsystem resumes progress before the
-// hardware IWDG expires, supervision resumes instead of forcing a reset.
+// Intentional recoverable freshness supervision: the 1 ms supervisor records
+// an observed recovery-deadline miss once per window and withholds
+// IWDG_ReloadCounter(). A deadline that expires and recovers between samples is
+// not observed. If a delayed subsystem resumes before hardware IWDG expires,
+// supervision resumes instead of forcing a reset.
 static bool wdt_recovery_channels_ok(bool *all_recovered_out) {
 	bool all_recovered = true;
 
@@ -440,7 +441,9 @@ bool timeout_wdt_maintenance_enter(void) {
 
 		// Disable shutdown sampling before utils_sys_lock_cnt() so
 		// HW_SHUTDOWN_HOLD_ON mutexes are never acquired inside chSysLock().
+		systime_t sampling_wait_start = chVTGetSystemTimeX();
 		SHUTDOWN_SET_SAMPLING_DISABLED(true);
+		wait_start += (systime_t)(chVTGetSystemTimeX() - sampling_wait_start);
 		utils_sys_lock_cnt();
 
 		// Final TOCTOU freshness check with interrupts masked so maintenance
@@ -450,13 +453,16 @@ bool timeout_wdt_maintenance_enter(void) {
 				wdt_all_channels_fresh()) {
 			if (!wdt_iwdg_enter_slowest()) {
 				utils_sys_unlock_cnt();
+				SHUTDOWN_SET_SAMPLING_DISABLED(false);
 				return false;
 			}
 			return true;
 		}
 
 		utils_sys_unlock_cnt();
+		sampling_wait_start = chVTGetSystemTimeX();
 		SHUTDOWN_SET_SAMPLING_DISABLED(false);
+		wait_start += (systime_t)(chVTGetSystemTimeX() - sampling_wait_start);
 		if ((systime_t)(chVTGetSystemTimeX() - wait_start) >= WDT_RECOVERY_WAIT_TIMEOUT) {
 			return false;
 		}
@@ -507,17 +513,26 @@ bool timeout_wdt_diagnostic_enter(void) {
 			return false;
 		}
 
+		systime_t sampling_wait_start = chVTGetSystemTimeX();
 		SHUTDOWN_SET_SAMPLING_DISABLED(true);
+		wait_start += (systime_t)(chVTGetSystemTimeX() - sampling_wait_start);
+		utils_sys_lock_cnt();
 		if (__atomic_load_n(&wdt_state, __ATOMIC_ACQUIRE) == WDT_STATE_NORMAL &&
 				wdt_all_channels_fresh()) {
 			if (!wdt_iwdg_enter_slowest()) {
+				utils_sys_unlock_cnt();
+				SHUTDOWN_SET_SAMPLING_DISABLED(false);
 				chMtxUnlock(&wdt_maint_mtx);
 				return false;
 			}
+			utils_sys_unlock_cnt();
 			return true;
 		}
 
+		utils_sys_unlock_cnt();
+		sampling_wait_start = chVTGetSystemTimeX();
 		SHUTDOWN_SET_SAMPLING_DISABLED(false);
+		wait_start += (systime_t)(chVTGetSystemTimeX() - sampling_wait_start);
 		if ((systime_t)(chVTGetSystemTimeX() - wait_start) >= WDT_RECOVERY_WAIT_TIMEOUT) {
 			chMtxUnlock(&wdt_maint_mtx);
 			return false;
@@ -533,11 +548,15 @@ void timeout_wdt_diagnostic_exit(void) {
 		return;
 	}
 
+	utils_sys_lock_cnt();
+	bool restored = false;
 	if (!wdt_bootloader_handoff &&
 			__atomic_load_n(&wdt_state, __ATOMIC_ACQUIRE) == WDT_STATE_MAINTENANCE) {
-		if (wdt_iwdg_restore_normal()) {
-			SHUTDOWN_SET_SAMPLING_DISABLED(false);
-		}
+		restored = wdt_iwdg_restore_normal();
+	}
+	utils_sys_unlock_cnt();
+	if (restored) {
+		SHUTDOWN_SET_SAMPLING_DISABLED(false);
 	}
 	chMtxUnlock(&wdt_maint_mtx);
 }
@@ -583,15 +602,25 @@ void timeout_configure_IWDT_slowest(void) {
 			return;
 		}
 
+		systime_t sampling_wait_start = chVTGetSystemTimeX();
 		SHUTDOWN_SET_SAMPLING_DISABLED(true);
+		wait_start += (systime_t)(chVTGetSystemTimeX() - sampling_wait_start);
+		utils_sys_lock_cnt();
 		if (__atomic_load_n(&wdt_state, __ATOMIC_ACQUIRE) == WDT_STATE_NORMAL &&
 				wdt_all_channels_fresh()) {
-			(void)wdt_iwdg_enter_slowest();
+			bool entered = wdt_iwdg_enter_slowest();
+			utils_sys_unlock_cnt();
+			if (!entered) {
+				SHUTDOWN_SET_SAMPLING_DISABLED(false);
+			}
 			chMtxUnlock(&wdt_maint_mtx);
 			return;
 		}
 
+		utils_sys_unlock_cnt();
+		sampling_wait_start = chVTGetSystemTimeX();
 		SHUTDOWN_SET_SAMPLING_DISABLED(false);
+		wait_start += (systime_t)(chVTGetSystemTimeX() - sampling_wait_start);
 		if ((systime_t)(chVTGetSystemTimeX() - wait_start) >= WDT_RECOVERY_WAIT_TIMEOUT) {
 			chMtxUnlock(&wdt_maint_mtx);
 			return;
@@ -616,7 +645,10 @@ void timeout_configure_IWDT(void) {
 		return;
 	}
 
-	if (wdt_iwdg_restore_normal()) {
+	utils_sys_lock_cnt();
+	bool restored = wdt_iwdg_restore_normal();
+	utils_sys_unlock_cnt();
+	if (restored) {
 		SHUTDOWN_SET_SAMPLING_DISABLED(false);
 	}
 	chMtxUnlock(&wdt_maint_mtx);

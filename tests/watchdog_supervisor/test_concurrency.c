@@ -11,7 +11,9 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -41,6 +43,7 @@ static int g_flash_unlocked = 0;
 static uint32_t g_overlap_errors = 0;
 static uint32_t g_flash_race_errors = 0;
 static uint32_t g_ignore_clobber_errors = 0;
+static uint32_t g_contended_acquisitions = 0;
 static bool g_stop_feeder = false;
 
 static void sleep_us(uint32_t us) {
@@ -71,7 +74,14 @@ void chSysUnlock(void) {}
 void chMtxLock(mutex_t *mp) {
 	/* Never hold g_core_mtx while blocking on a ChibiOS mutex. */
 	pthread_mutex_unlock(&g_core_mtx);
-	pthread_mutex_lock(&mp->mtx);
+	int result = pthread_mutex_trylock(&mp->mtx);
+	if (result == EBUSY) {
+		__atomic_fetch_add(&g_contended_acquisitions, 1u, __ATOMIC_RELAXED);
+		pthread_mutex_lock(&mp->mtx);
+	} else if (result != 0) {
+		fprintf(stderr, "FAIL: pthread_mutex_trylock returned %d\n", result);
+		abort();
+	}
 	pthread_mutex_lock(&g_core_mtx);
 }
 
@@ -242,6 +252,18 @@ static void *diagnostic_worker_thread(void *arg) {
 	return NULL;
 }
 
+static bool join_with_timeout(pthread_t thread, const char *name) {
+	struct timespec deadline;
+	clock_gettime(CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += 30;
+	int result = pthread_timedjoin_np(thread, NULL, &deadline);
+	if (result != 0) {
+		fprintf(stderr, "FAIL: timed out joining %s (pthread error %d)\n", name, result);
+		return false;
+	}
+	return true;
+}
+
 int main(void) {
 	timeout_init();
 
@@ -255,18 +277,41 @@ int main(void) {
 		fprintf(stderr, "FAIL: failed to create feeder thread\n");
 		return 1;
 	}
+
+	/* Hold real maintenance ownership until a worker is observed blocked on it.
+	 * This guarantees the test exercises contention instead of relying on host
+	 * thread scheduling to overlap the stress workers. */
+	pthread_mutex_lock(&g_core_mtx);
+	if (!timeout_wdt_maintenance_acquire()) {
+		fprintf(stderr, "FAIL: could not acquire setup maintenance ownership\n");
+		return 1;
+	}
 	if (pthread_create(&w1, NULL, flash_worker_thread, &a1) != 0 ||
 			pthread_create(&w2, NULL, flash_worker_thread, &a2) != 0 ||
 			pthread_create(&w_diag, NULL, diagnostic_worker_thread, &a_diag) != 0) {
 		fprintf(stderr, "FAIL: failed to create worker threads\n");
 		return 1;
 	}
+	for (unsigned int tries = 0; tries < 1000u &&
+			__atomic_load_n(&g_contended_acquisitions, __ATOMIC_ACQUIRE) == 0u; tries++) {
+		worker_sleep_us(1000u);
+	}
+	if (__atomic_load_n(&g_contended_acquisitions, __ATOMIC_ACQUIRE) == 0u) {
+		fprintf(stderr, "FAIL: no worker attempted maintenance while another caller owned it\n");
+		return 1;
+	}
+	timeout_wdt_maintenance_release();
+	pthread_mutex_unlock(&g_core_mtx);
 
-	pthread_join(w1, NULL);
-	pthread_join(w2, NULL);
-	pthread_join(w_diag, NULL);
+	if (!join_with_timeout(w1, "flash worker 1") ||
+			!join_with_timeout(w2, "flash worker 2") ||
+			!join_with_timeout(w_diag, "diagnostic worker")) {
+		return 1;
+	}
 	__atomic_store_n(&g_stop_feeder, true, __ATOMIC_RELEASE);
-	pthread_join(feeder, NULL);
+	if (!join_with_timeout(feeder, "supervisor feeder")) {
+		return 1;
+	}
 
 	int failures = 0;
 	if (a1.successes != a1.iterations || a2.successes != a2.iterations ||
@@ -278,6 +323,10 @@ int main(void) {
 	}
 	if (g_overlap_errors != 0u) {
 		fprintf(stderr, "FAIL: concurrent maintenance ownership overlap (%u)\n", g_overlap_errors);
+		failures++;
+	}
+	if (g_contended_acquisitions == 0u) {
+		fprintf(stderr, "FAIL: maintenance ownership contention was not exercised\n");
 		failures++;
 	}
 	if (g_flash_race_errors != 0u) {

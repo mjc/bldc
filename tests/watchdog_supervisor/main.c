@@ -1000,7 +1000,10 @@ static void test_flash_slow_mode_and_sleep_resync(void) {
 	CHECK(g_iwdg.prescaler == IWDG_Prescaler_4 && g_iwdg.reload == 140u,
 			"pre-write abort must not write PR/RLR");
 	CHECK(!wdt_supervisor_check_and_kick(), "supervisor must stay paused after slowest pre-write halt");
-	CHECK(g_iwdg.reset_fired, "hardware IWDG must expire when IWDG->SR stays stuck in fast mode");
+	/* Target chSysHalt requests a software reset. The host halt stub returns, so
+	 * advance time separately if also checking the still-fast hardware IWDG. */
+	sim_advance_ticks(MS2ST(13));
+	CHECK(g_iwdg.reset_fired, "hardware IWDG must expire after the host halt stub returns");
 
 	/* 2. Enter slow mode, post-write iwdg_wait_sr_clear() stuck */
 	sim_reset(47000u, 31000u);
@@ -1411,8 +1414,12 @@ static void test_flash_already_stale_backpressure_and_expiry(void) {
 	for (int ms = 0; ms < 20; ms++) {
 		timeout_feed_WDT(THREAD_MCPWM);
 		timeout_feed_WDT(THREAD_CANBUS);
+		if (ms < 19) {
+			wdt_supervisor_check_and_kick();
+		}
 		sim_advance_ticks(MS2ST(1));
 	}
+	CHECK(!g_iwdg.reset_fired, "watchdog must be alive immediately before refused maintenance");
 	bp_sim_configure(true, true, false, 1u, 5u, 10u);
 	uint32_t reloads_before = g_iwdg.reload_count;
 	CHECK(!run_maintenance_chunk(50000.0, true),
@@ -1490,8 +1497,12 @@ static void test_flash_repeated_slowest_entry_and_dpt_restore(void) {
 	for (int ms = 0; ms < 20; ms++) {
 		timeout_feed_WDT(THREAD_MCPWM);
 		timeout_feed_WDT(THREAD_CANBUS);
+		if (ms < 19) {
+			wdt_supervisor_check_and_kick();
+		}
 		sim_advance_ticks(MS2ST(1));
 	}
+	CHECK(!g_iwdg.reset_fired, "watchdog must be alive immediately before refused diagnostic");
 	bp_sim_configure(true, true, false, 1u, 10u, 10u);
 	uint32_t reloads_before_diag = g_iwdg.reload_count;
 	CHECK(!timeout_wdt_diagnostic_enter(), "diagnostic enter must return false when timeout_thread is deadlocked");

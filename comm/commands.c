@@ -572,14 +572,17 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 			}
 
 			commands_apply_mcconf_hw_limits(mcconf);
-			conf_general_store_mc_configuration(mcconf, mc_interface_get_motor_thread() == 2);
-			mc_interface_set_configuration(mcconf);
-			chThdSleepMilliseconds(200);
+			if (conf_general_store_mc_configuration(mcconf, mc_interface_get_motor_thread() == 2)) {
+				mc_interface_set_configuration(mcconf);
+				chThdSleepMilliseconds(200);
 
-			int32_t ind = 0;
-			uint8_t send_buffer[50];
-			send_buffer[ind++] = packet_id;
-			reply_func(send_buffer, ind);
+				int32_t ind = 0;
+				uint8_t send_buffer[50];
+				send_buffer[ind++] = packet_id;
+				reply_func(send_buffer, ind);
+			} else {
+				commands_printf("Warning: Could not store mcconf");
+			}
 		} else {
 			commands_printf("Warning: Could not set mcconf due to wrong signature");
 		}
@@ -630,21 +633,23 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 			commands_apply_appconf_hw_limits(appconf);
 
-			if (packet_id == COMM_SET_APPCONF) {
-				conf_general_store_app_configuration(appconf);
+			bool stored = packet_id == COMM_SET_APPCONF_NO_STORE ||
+					conf_general_store_app_configuration(appconf);
+			if (stored) {
+				app_set_configuration(appconf);
+				timeout_configure(appconf->timeout_msec, appconf->timeout_brake_current, appconf->kill_sw_mode);
+
+				if (packet_id == COMM_SET_APPCONF) {
+					chThdSleepMilliseconds(200);
+				}
+
+				int32_t ind = 0;
+				uint8_t send_buffer[50];
+				send_buffer[ind++] = packet_id;
+				reply_func(send_buffer, ind);
+			} else {
+				commands_printf("Warning: Could not store appconf");
 			}
-
-			app_set_configuration(appconf);
-			timeout_configure(appconf->timeout_msec, appconf->timeout_brake_current, appconf->kill_sw_mode);
-
-			if (packet_id == COMM_SET_APPCONF) {
-				chThdSleepMilliseconds(200);
-			}
-
-			int32_t ind = 0;
-			uint8_t send_buffer[50];
-			send_buffer[ind++] = packet_id;
-			reply_func(send_buffer, ind);
 		} else {
 			commands_printf("Warning: Could not set appconf due to wrong signature");
 		}

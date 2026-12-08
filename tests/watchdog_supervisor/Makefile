@@ -12,27 +12,29 @@ TSAN_LDFLAGS = -fsanitize=thread -lm
 
 DEPS = $(TARGET_CAN_ON).d $(TARGET_CAN_OFF).d $(TARGET_CONCURRENCY).d $(TARGET_CONCURRENCY_TSAN).d
 
-.PHONY: default all clean run
+.PHONY: default all clean run run-tsan
 
 default: $(TARGET_CAN_ON) $(TARGET_CAN_OFF) $(TARGET_CONCURRENCY) $(TARGET_CONCURRENCY_TSAN)
 all: default
 
-$(TARGET_CAN_ON): main.c
+$(TARGET_CAN_ON): main.c Makefile
 	$(CC) $(CFLAGS) -DCAN_ENABLE=1 -MMD -MP -MF $@.d $< $(LDFLAGS) -o $@
 
-$(TARGET_CAN_OFF): main.c
+$(TARGET_CAN_OFF): main.c Makefile
 	$(CC) $(CFLAGS) -DCAN_ENABLE=0 -MMD -MP -MF $@.d $< $(LDFLAGS) -o $@
 
-$(TARGET_CONCURRENCY): test_concurrency.c
+$(TARGET_CONCURRENCY): test_concurrency.c Makefile
 	$(CC) $(CFLAGS) -pthread -DCAN_ENABLE=1 -DWDT_TEST_USE_PTHREAD_MUTEX -MMD -MP -MF $@.d $< $(LDFLAGS) -pthread -o $@
 
-$(TARGET_CONCURRENCY_TSAN): test_concurrency.c
+$(TARGET_CONCURRENCY_TSAN): test_concurrency.c Makefile
 	$(CC) $(TSAN_CFLAGS) -pthread -DCAN_ENABLE=1 -DWDT_TEST_USE_PTHREAD_MUTEX -MMD -MP -MF $@.d $< $(TSAN_LDFLAGS) -pthread -o $@
 
-run: $(TARGET_CAN_ON) $(TARGET_CAN_OFF) $(TARGET_CONCURRENCY) $(TARGET_CONCURRENCY_TSAN)
+run: $(TARGET_CAN_ON) $(TARGET_CAN_OFF) $(TARGET_CONCURRENCY)
 	./$(TARGET_CAN_ON)
 	./$(TARGET_CAN_OFF)
 	./$(TARGET_CONCURRENCY)
+
+run-tsan: $(TARGET_CONCURRENCY_TSAN)
 	./$(TARGET_CONCURRENCY_TSAN)
 
 clean:

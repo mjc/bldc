@@ -49,9 +49,12 @@ void timeout_configure_IWDT(void);
 void timeout_configure_IWDT_slowest(void);
 
 // Synchronous, non-real-time watchdog maintenance APIs (never call from ISRs
-// or real-time control callbacks). The 30 ms recovery wait bounds only the
-// post-mutex wait for prior RECOVERY/freshness completion; waiting on the
-// maintenance mutex and motor release are not included in that 30 ms bound.
+// or real-time control callbacks). The 30 ms recovery wait bounds freshness and
+// recovery waiting; time blocked on the maintenance mutex, motor release, or
+// shutdown-sampling mutexes is excluded.
+// Storage pairing: acquire, then either enter==false -> release, or enter==true
+// -> exit. Diagnostic pairing: call exit only after enter returns true; a
+// successful enter retains maintenance ownership for the diagnostic lifetime.
 bool timeout_wdt_maintenance_acquire(void);
 bool timeout_wdt_maintenance_enter(void);
 void timeout_wdt_maintenance_exit(void);
@@ -59,6 +62,8 @@ void timeout_wdt_maintenance_release(void);
 bool timeout_wdt_diagnostic_enter(void);
 void timeout_wdt_diagnostic_exit(void);
 void timeout_wdt_enter_bootloader_handoff(void);
+// Number of recovery windows in which the 1 ms supervisor observed a missed
+// channel deadline; deadlines that expire and recover between samples are not counted.
 uint32_t timeout_wdt_get_recovery_deadline_misses(void);
 bool timeout_had_IWDG_reset(void);
 void timeout_feed_WDT(uint8_t index);
