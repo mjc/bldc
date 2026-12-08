@@ -31,6 +31,7 @@ static uint32_t g_iwdg_atomic_reconfig_checks = 0;
 static uint32_t g_mtx_lock_calls = 0;
 static uint32_t g_mtx_contended_waits = 0;
 static uint32_t g_sample_hw_calls = 0;
+static uint32_t g_disable_gate_calls = 0;
 static uint32_t g_flash_erase_calls = 0;
 static uint32_t g_flash_prog_calls = 0;
 static uint16_t g_force_erase_result = FLASH_COMPLETE;
@@ -212,6 +213,10 @@ void FLASH_Unlock(void) {}
 void FLASH_Lock(void) {}
 void FLASH_ClearFlag(uint32_t flags) { (void)flags; }
 
+void test_disable_gate(void) {
+	g_disable_gate_calls++;
+}
+
 uint16_t FLASH_EraseSector(uint32_t sector, uint8_t voltage_range) {
 	(void)sector;
 	(void)voltage_range;
@@ -316,6 +321,16 @@ int main(void) {
 	/* Sampling works again after flash write completes */
 	assert(shutdown_sample_button() == true);
 	assert(g_sample_hw_calls == sample_calls_before + 1);
+
+	/* An unavailable shutdown sample cannot be treated as confirmation while
+	 * watchdog maintenance has sampling disabled. */
+	shutdown_set_sampling_disabled(true);
+	uint32_t gate_calls_before = g_disable_gate_calls;
+	uint32_t shutdown_samples_before = g_sample_hw_calls;
+	assert(!do_shutdown(true));
+	assert(g_disable_gate_calls == gate_calls_before);
+	assert(g_sample_hw_calls == shutdown_samples_before);
+	shutdown_set_sampling_disabled(false);
 
 	/* 2. Flash error paths must unlock before timeout_configure_IWDT() */
 	g_force_erase_result = FLASH_ERROR_PROGRAM;
