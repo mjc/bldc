@@ -317,6 +317,7 @@ static void reset_env(bool virtual_clock) {
 	atomic_store(&g_tick_spam_timeout_thread, false);
 
 	__atomic_store_n(&m_maintenance_inhibit_count, 0U, __ATOMIC_RELEASE);
+	m_maintenance_post_ignore_ms = 0;
 	memset((void *)&m_motor_1, 0, sizeof(m_motor_1));
 	m_motor_1.m_conf.motor_type = MOTOR_TYPE_FOC;
 #ifdef HW_HAS_DUAL_MOTORS
@@ -423,7 +424,9 @@ static void test_refcount_overlapping_holders(void) {
 	CHECK(mc_interface_maintenance_inhibit_acquire(1.0f), "first acquire");
 	CHECK(mc_interface_maintenance_inhibit_acquire(1.0f), "second acquire");
 
-	mc_interface_maintenance_inhibit_release(100);
+	/* An earlier flash failure must preserve its longer settle window until the
+	 * last overlapping holder releases, even if that holder requests only 100ms. */
+	mc_interface_maintenance_inhibit_release(5000);
 	CHECK(mc_interface_maintenance_is_inhibited(),
 			"interlock must remain active while second holder still holds it");
 	CHECK(mc_interface_try_input() != 0, "input must remain blocked");
@@ -432,7 +435,22 @@ static void test_refcount_overlapping_holders(void) {
 
 	mc_interface_maintenance_inhibit_release(100);
 	CHECK(!mc_interface_maintenance_is_inhibited(), "interlock clears on final release");
-	CHECK(m_motor_1.m_ignore_iterations == 100, "post_ignore_ms applied on final release");
+	CHECK(m_motor_1.m_ignore_iterations == 5000,
+			"longest post_ignore_ms applied on final release (got %d)", m_motor_1.m_ignore_iterations);
+#ifdef HW_HAS_DUAL_MOTORS
+	CHECK(m_motor_2.m_ignore_iterations == 5000,
+			"longest post_ignore_ms applied to motor 2 (got %d)", m_motor_2.m_ignore_iterations);
+#endif
+
+	/* A completed cycle must not leak its pending timeout into the next one. */
+	m_motor_1.m_ignore_iterations = 0;
+#ifdef HW_HAS_DUAL_MOTORS
+	m_motor_2.m_ignore_iterations = 0;
+#endif
+	CHECK(mc_interface_maintenance_inhibit_acquire(1.0f), "next-cycle acquire");
+	mc_interface_maintenance_inhibit_release(100);
+	CHECK(m_motor_1.m_ignore_iterations == 100,
+			"completed cooldown must reset before the next cycle (got %d)", m_motor_1.m_ignore_iterations);
 }
 
 static void test_flash_helper_final_check_and_error_paths(void) {
