@@ -8,7 +8,7 @@
 #define HW_SAMPLE_SHUTDOWN() test_hw_sample_shutdown()
 #define HW_SHUTDOWN_HOLD_OFF() ((void)0)
 #define HW_SHUTDOWN_NO
-#define DISABLE_GATE() ((void)0)
+#define DISABLE_GATE() test_disable_gate()
 #define ENABLE_GATE() ((void)0)
 
 #define HW_ICU_GPIO 0
@@ -36,5 +36,6 @@
 #define CURRENT_CAL3_M2 1.0
 
 bool test_hw_sample_shutdown(void);
+void test_disable_gate(void);
 
 #endif
