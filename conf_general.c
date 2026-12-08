@@ -181,14 +181,12 @@ static uint32_t count_changed_halfwords(uint16_t base, const uint8_t *bytes, uns
 	return changed;
 }
 
-static bool store_halfwords_transaction(uint16_t base, const uint8_t *bytes, unsigned int num_halfwords) {
-	chMtxLock(&m_eeprom_mtx);
-
+static bool store_halfwords_transaction_locked(uint16_t base, const uint8_t *bytes,
+		unsigned int num_halfwords) {
 	// Read-only preflight: skip motor release, scheduler lock, IWDG slow mode,
 	// and flash unlock completely when every stored halfword is already identical.
 	uint32_t needed = count_changed_halfwords(base, bytes, num_halfwords);
 	if (needed == 0U) {
-		chMtxUnlock(&m_eeprom_mtx);
 		return true;
 	}
 
@@ -196,7 +194,6 @@ static bool store_halfwords_transaction(uint16_t base, const uint8_t *bytes, uns
 	mc_interface_release_motor_override_both();
 
 	if (!mc_interface_wait_for_motor_release_both(3.0)) {
-		chMtxUnlock(&m_eeprom_mtx);
 		return false;
 	}
 
@@ -233,8 +230,15 @@ static bool store_halfwords_transaction(uint16_t base, const uint8_t *bytes, uns
 	timeout_configure_IWDT();
 	mc_interface_ignore_input_both(100);
 	utils_sys_unlock_cnt();
-	chMtxUnlock(&m_eeprom_mtx);
 
+	return is_ok;
+}
+
+static bool store_halfwords_transaction(uint16_t base, const uint8_t *bytes,
+		unsigned int num_halfwords) {
+	chMtxLock(&m_eeprom_mtx);
+	bool is_ok = store_halfwords_transaction_locked(base, bytes, num_halfwords);
+	chMtxUnlock(&m_eeprom_mtx);
 	return is_ok;
 }
 
@@ -272,9 +276,12 @@ bool conf_general_eeprom_compact(void) {
 }
 
 __attribute__((section(".text2"))) bool conf_general_store_backup_data(void) {
+	chMtxLock(&m_eeprom_mtx);
 	backup_data backup_copy = g_backup;
-	return store_halfwords_transaction(EEPROM_BASE_BACKUP,
+	bool is_ok = store_halfwords_transaction_locked(EEPROM_BASE_BACKUP,
 			(const uint8_t *)&backup_copy, sizeof(backup_copy) / 2);
+	chMtxUnlock(&m_eeprom_mtx);
+	return is_ok;
 }
 
 /**
