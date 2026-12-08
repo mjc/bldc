@@ -106,6 +106,7 @@ static volatile motor_if_state_t m_motor_1;
 static volatile motor_if_state_t m_motor_2;
 #endif
 static volatile uint32_t m_maintenance_inhibit_count = 0;
+static int m_maintenance_post_ignore_ms = 0;
 
 // Sampling variables
 #ifndef ADC_SAMPLE_MAX_LEN
@@ -172,6 +173,7 @@ static THD_FUNCTION(stat_thread, arg);
 
 void mc_interface_init(bool reset_conf) {
 	__atomic_store_n(&m_maintenance_inhibit_count, 0U, __ATOMIC_RELEASE);
+	m_maintenance_post_ignore_ms = 0;
 	memset((void*)&m_motor_1, 0, sizeof(motor_if_state_t));
 #ifdef HW_HAS_DUAL_MOTORS
 	memset((void*)&m_motor_2, 0, sizeof(motor_if_state_t));
@@ -1842,19 +1844,23 @@ bool mc_interface_maintenance_inhibit_acquire(float release_timeout_s) {
 void mc_interface_maintenance_inhibit_release(int post_ignore_ms) {
 	utils_sys_lock_cnt();
 	uint32_t count = m_maintenance_inhibit_count;
+	if (post_ignore_ms > m_maintenance_post_ignore_ms) {
+		m_maintenance_post_ignore_ms = post_ignore_ms;
+	}
 	if (count > 0U) {
 		count--;
 		__atomic_store_n(&m_maintenance_inhibit_count, count, __ATOMIC_RELEASE);
 	}
-	if (count == 0U && post_ignore_ms > 0) {
-		if (m_motor_1.m_ignore_iterations < post_ignore_ms) {
-			m_motor_1.m_ignore_iterations = post_ignore_ms;
+	if (count == 0U) {
+		if (m_motor_1.m_ignore_iterations < m_maintenance_post_ignore_ms) {
+			m_motor_1.m_ignore_iterations = m_maintenance_post_ignore_ms;
 		}
 #ifdef HW_HAS_DUAL_MOTORS
-		if (m_motor_2.m_ignore_iterations < post_ignore_ms) {
-			m_motor_2.m_ignore_iterations = post_ignore_ms;
+		if (m_motor_2.m_ignore_iterations < m_maintenance_post_ignore_ms) {
+			m_motor_2.m_ignore_iterations = m_maintenance_post_ignore_ms;
 		}
 #endif
+		m_maintenance_post_ignore_ms = 0;
 	}
 	utils_sys_unlock_cnt();
 }
