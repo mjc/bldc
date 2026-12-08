@@ -60,6 +60,7 @@ static size_t g_thread_count = 0;
 static bool g_shutdown_sampling_disabled = false;
 static int g_sys_lock_cnt = 0;
 static uint32_t g_shutdown_called_under_sys_lock = 0;
+static uint32_t g_iwdg_reconfig_without_sys_lock = 0;
 static uint32_t g_mtx_lock_count = 0;
 static uint32_t g_mtx_unlock_count = 0;
 static uint32_t g_sleep_ms_total = 0;
@@ -69,6 +70,8 @@ static systime_t g_last_sleep_ticks = 0;
 static uint32_t g_halt_count = 0;
 static const char *g_halt_reason = NULL;
 static int g_ignore_input_ms = 0;
+static int g_selected_motor = 1;
+static mc_state g_motor_state[2] = {MC_STATE_OFF, MC_STATE_OFF};
 
 static uint32_t iwdg_prescaler_div(uint8_t pr) {
 	switch (pr) {
@@ -94,6 +97,7 @@ static void sim_reset(uint32_t lsi_hz, systime_t start_ticks) {
 	g_shutdown_sampling_disabled = false;
 	g_sys_lock_cnt = 0;
 	g_shutdown_called_under_sys_lock = 0;
+	g_iwdg_reconfig_without_sys_lock = 0;
 	g_mtx_lock_count = 0;
 	g_mtx_unlock_count = 0;
 	g_sleep_ms_total = 0;
@@ -103,6 +107,9 @@ static void sim_reset(uint32_t lsi_hz, systime_t start_ticks) {
 	g_halt_count = 0;
 	g_halt_reason = NULL;
 	g_ignore_input_ms = 0;
+	g_selected_motor = 1;
+	g_motor_state[0] = MC_STATE_OFF;
+	g_motor_state[1] = MC_STATE_OFF;
 	g_preempt_hook = NULL;
 	g_brake_hook = NULL;
 	g_systime_hook = NULL;
@@ -242,6 +249,9 @@ void IWDG_SetPrescaler(uint8_t prescaler) {
 		return;
 	}
 	g_iwdg.prescaler = prescaler;
+	if (g_sys_lock_cnt == 0) {
+		g_iwdg_reconfig_without_sys_lock++;
+	}
 	if (g_iwdg.sr_use_lsi_delay || g_iwdg.sr_stuck) {
 		mock_iwdg_regs.SR |= IWDG_SR_PVU;
 		g_iwdg.sr_busy_rem_us = 5e6 / (double)g_iwdg.lsi_hz; /* RM0090: <= 5 LSI cycles */
@@ -254,6 +264,9 @@ void IWDG_SetReload(uint16_t reload) {
 		return;
 	}
 	g_iwdg.reload = reload;
+	if (g_sys_lock_cnt == 0) {
+		g_iwdg_reconfig_without_sys_lock++;
+	}
 	if (g_iwdg.sr_use_lsi_delay || g_iwdg.sr_stuck) {
 		mock_iwdg_regs.SR |= IWDG_SR_RVU;
 		g_iwdg.sr_busy_rem_us = 5e6 / (double)g_iwdg.lsi_hz; /* RM0090: <= 5 LSI cycles */
@@ -291,7 +304,9 @@ int palReadPad(int port, int pin) { (void)port; (void)pin; return 0; }
 float ADC_VOLTS(int ind) { (void)ind; return 0.0f; }
 void mc_interface_release_motor_override(void) {}
 void mc_interface_unlock(void) {}
-void mc_interface_select_motor_thread(int motor) { (void)motor; }
+void mc_interface_select_motor_thread(int motor) { g_selected_motor = motor; }
+int mc_interface_get_motor_thread(void) { return g_selected_motor; }
+mc_state mc_interface_get_state(void) { return g_motor_state[g_selected_motor - 1]; }
 void mc_interface_set_brake_current(float current) {
 	(void)current;
 	if (g_brake_hook != NULL) {
@@ -1528,6 +1543,14 @@ static void toctou_stale_shutdown_hook(bool disabled) {
 	}
 }
 
+static void toctou_motor_running_hook(bool disabled) {
+	if (disabled) {
+		/* A motor command is accepted after the earlier release wait and just
+		 * before maintenance masks scheduling for its final admission check. */
+		g_motor_state[0] = MC_STATE_RUNNING;
+	}
+}
+
 static void test_flash_toctou_recheck_under_lock(void) {
 	/* A. Channel becomes stale while SHUTDOWN_SET_SAMPLING_DISABLED(true) runs,
 	 * then recovers on retry: timeout_wdt_maintenance_enter() must catch the
@@ -1571,6 +1594,25 @@ static void test_flash_toctou_recheck_under_lock(void) {
 	CHECK(g_mtx_lock_count == g_mtx_unlock_count && wdt_maint_mtx.locked == 0,
 			"TOCTOU B mutex imbalanced");
 	CHECK(g_iwdg.reset_fired, "TOCTOU B deadlocked channel must trigger IWDG reset");
+
+	/* C. The motor becomes active while shutdown sampling is disabled, after
+	 * the caller's release wait. Maintenance must refuse admission under lock. */
+	sim_reset(47000u, 99000u);
+	timeout_init();
+	run_healthy_ms(10);
+	timeout_thread_step();
+	CHECK(timeout_wdt_maintenance_acquire(), "TOCTOU C acquire failed");
+	g_shutdown_hook = toctou_motor_running_hook;
+	uint32_t reloads_before_motor_check = g_iwdg.reload_count;
+	CHECK(!timeout_wdt_maintenance_enter(), "TOCTOU C must refuse a running motor");
+	CHECK(wdt_state == WDT_STATE_NORMAL, "TOCTOU C must not enter MAINTENANCE");
+	CHECK(g_iwdg.prescaler == IWDG_Prescaler_4 && g_iwdg.reload == 140,
+			"TOCTOU C must leave the fast IWDG configuration unchanged");
+	CHECK(g_iwdg.reload_count == reloads_before_motor_check,
+			"TOCTOU C must not reload IWDG after motor-safe check fails");
+	CHECK(g_sys_lock_cnt == 0 && !g_shutdown_sampling_disabled,
+			"TOCTOU C must release scheduler and shutdown sampling locks");
+	timeout_wdt_maintenance_release();
 }
 
 static void test_legacy_api_admission_and_bootloader_handoff(void) {
@@ -1604,8 +1646,11 @@ static void test_legacy_api_admission_and_bootloader_handoff(void) {
 	sim_reset(47000u, 105000u);
 	timeout_init();
 	run_healthy_ms(20);
+	g_iwdg_reconfig_without_sys_lock = 0;
 	timeout_wdt_enter_bootloader_handoff();
 	CHECK(wdt_state == WDT_STATE_MAINTENANCE, "bootloader handoff must enter MAINTENANCE");
+	CHECK(g_iwdg_reconfig_without_sys_lock == 0,
+			"bootloader handoff must reconfigure IWDG under scheduler lock");
 	CHECK(g_shutdown_sampling_disabled, "bootloader handoff must disable shutdown sampling");
 	uint32_t reloads_after_handoff = g_iwdg.reload_count;
 	timeout_configure_IWDT();

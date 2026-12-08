@@ -45,6 +45,8 @@ static uint32_t g_flash_race_errors = 0;
 static uint32_t g_ignore_clobber_errors = 0;
 static uint32_t g_contended_acquisitions = 0;
 static bool g_stop_feeder = false;
+static int g_selected_motor = 1;
+static mc_state g_motor_state[2] = {MC_STATE_OFF, MC_STATE_OFF};
 
 static void sleep_us(uint32_t us) {
 	struct timespec ts;
@@ -144,7 +146,9 @@ int palReadPad(int port, int pin) { (void)port; (void)pin; return 0; }
 float ADC_VOLTS(int ind) { (void)ind; return 0.0f; }
 void mc_interface_release_motor_override(void) {}
 void mc_interface_unlock(void) {}
-void mc_interface_select_motor_thread(int motor) { (void)motor; }
+void mc_interface_select_motor_thread(int motor) { g_selected_motor = motor; }
+int mc_interface_get_motor_thread(void) { return g_selected_motor; }
+mc_state mc_interface_get_state(void) { return g_motor_state[g_selected_motor - 1]; }
 void mc_interface_set_brake_current(float current) { (void)current; }
 void mc_interface_ignore_input_both(int time_ms) {
 	__atomic_store_n(&g_ignore_input_ms, time_ms, __ATOMIC_RELEASE);

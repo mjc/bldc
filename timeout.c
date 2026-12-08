@@ -396,6 +396,20 @@ static bool wdt_wait_for_normal_and_fresh(systime_t wait_start) {
 	}
 }
 
+// Called with the scheduler locked so a command cannot energize either motor
+// between the final safe-state check and watchdog maintenance admission.
+static bool wdt_motors_released(void) {
+	int motor_last = mc_interface_get_motor_thread();
+	mc_interface_select_motor_thread(1);
+	bool released = mc_interface_get_state() == MC_STATE_OFF;
+#ifdef HW_HAS_DUAL_MOTORS
+	mc_interface_select_motor_thread(2);
+	released = released && mc_interface_get_state() == MC_STATE_OFF;
+#endif
+	mc_interface_select_motor_thread(motor_last);
+	return released;
+}
+
 // Synchronous, non-real-time admission: acquires wdt_maint_mtx (not included in
 // WDT_RECOVERY_WAIT_TIMEOUT) and then waits up to WDT_RECOVERY_WAIT_TIMEOUT for
 // prior recovery completion and fresh mandatory channels.
@@ -430,6 +444,11 @@ bool timeout_wdt_maintenance_enter(void) {
 	if (!init_done) {
 		SHUTDOWN_SET_SAMPLING_DISABLED(true);
 		utils_sys_lock_cnt();
+		if (!wdt_motors_released()) {
+			utils_sys_unlock_cnt();
+			SHUTDOWN_SET_SAMPLING_DISABLED(false);
+			return false;
+		}
 		return true;
 	}
 
@@ -449,14 +468,21 @@ bool timeout_wdt_maintenance_enter(void) {
 		// Final TOCTOU freshness check with interrupts masked so maintenance
 		// cannot start with an expired mandatory heartbeat (for instance if
 		// SHUTDOWN_SET_SAMPLING_DISABLED waited on a mutex).
-		if (__atomic_load_n(&wdt_state, __ATOMIC_ACQUIRE) == WDT_STATE_NORMAL &&
-				wdt_all_channels_fresh()) {
+		bool channels_fresh = __atomic_load_n(&wdt_state, __ATOMIC_ACQUIRE) == WDT_STATE_NORMAL &&
+				wdt_all_channels_fresh();
+		bool motors_released = channels_fresh && wdt_motors_released();
+		if (channels_fresh && motors_released) {
 			if (!wdt_iwdg_enter_slowest()) {
 				utils_sys_unlock_cnt();
 				SHUTDOWN_SET_SAMPLING_DISABLED(false);
 				return false;
 			}
 			return true;
+		}
+		if (channels_fresh && !motors_released) {
+			utils_sys_unlock_cnt();
+			SHUTDOWN_SET_SAMPLING_DISABLED(false);
+			return false;
 		}
 
 		utils_sys_unlock_cnt();
@@ -568,10 +594,12 @@ void timeout_wdt_enter_bootloader_handoff(void) {
 
 	chMtxLock(&wdt_maint_mtx);
 	SHUTDOWN_SET_SAMPLING_DISABLED(true);
+	utils_sys_lock_cnt();
 	wdt_bootloader_handoff = true;
 	if (__atomic_load_n(&wdt_state, __ATOMIC_ACQUIRE) != WDT_STATE_MAINTENANCE) {
 		(void)wdt_iwdg_enter_slowest();
 	}
+	utils_sys_unlock_cnt();
 	chMtxUnlock(&wdt_maint_mtx);
 }
 
