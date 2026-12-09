@@ -61,7 +61,10 @@ static void user_delay_ms(uint32_t ms) {
 static bool reset_init_bmi(struct bmi160_dev *sensor, IMU_FILTER filter) {
 	sensor->delay_ms = user_delay_ms;
 
-	bmi160_init(sensor);
+	int8_t res = bmi160_init(sensor);
+	if (res != BMI160_OK) {
+		return false;
+	}
 
 	// Poll scheme (mirrors the LSM6DS3 non-DRDY path): run both sensors at their max ODR so the
 	// asynchronous poll always reads the freshest sample.
@@ -91,7 +94,7 @@ static bool reset_init_bmi(struct bmi160_dev *sensor, IMU_FILTER filter) {
 	}
 
 	chThdSleepMilliseconds(50);
-	int8_t res = bmi160_set_sens_conf(sensor);
+	res = bmi160_set_sens_conf(sensor);
 	chThdSleepMilliseconds(50);
 
 	return res == BMI160_OK;
