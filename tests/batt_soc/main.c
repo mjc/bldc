@@ -1,4 +1,5 @@
 #include "batt_esr.h"
+#include "batt_ocv_collect.h"
 #include "batt_ocv_learn.h"
 #include "batt_soc.h"
 #include "batt_soc_can.h"
@@ -1926,6 +1927,503 @@ static void test_ocv_learn_monotonicity_nan_huber_and_mismatch(void) {
 	ASSERT_TRUE(!st_nan.pack_mismatch);
 }
 
+static void step_collect_const(batt_ocv_collect_state_t *c, batt_ocv_learn_state_t *l,
+		batt_ocv_collect_input_t *in, float duration_s, float dt,
+		float v_cell_start, float v_cell_end, float total_ah, bool *emitted_any) {
+	int steps = (int)roundf(duration_s / dt);
+	if (steps < 1) {
+		steps = 1;
+	}
+	const float dt_step = duration_s / (float)steps;
+	const float dq_step = total_ah / (float)steps;
+	for (int s = 0; s < steps; s++) {
+		const float frac = (float)(s + 1) / (float)steps;
+		in->v_in = (v_cell_start + (v_cell_end - v_cell_start) * frac) * (float)in->cells;
+		in->delta_ah_net = dq_step;
+		in->dt = dt_step;
+		if (batt_ocv_collect_step(c, in, l) && emitted_any) {
+			*emitted_any = true;
+		}
+	}
+}
+
+static void test_ocv_collect_rest_drift_and_chemistry(void) {
+	ASSERT_TRUE(sizeof(batt_ocv_collect_state_t) <= 160);
+
+	batt_ocv_learn_state_t lrn;
+	batt_ocv_learn_init(&lrn, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f); // 17.0 Ah usable
+	batt_ocv_collect_state_t col;
+	batt_ocv_collect_init(&col, 60.0f);
+
+	batt_ocv_collect_input_t in = {
+		.type = BATTERY_TYPE_LIIRON_2_6__3_6,
+		.cells = 14,
+		.si_battery_ah = 20.0f,
+		.can_allowlist_epoch = 1U,
+		.v_in = 14.0f * 3.30f,
+		.i_batt_tot = 0.0f,
+		.delta_ah_net = 0.0f,
+		.dt = 1.0f,
+		.meas_valid = true,
+		.pack_complete = true,
+	};
+	// LiFePO4 and Lead-Acid must never qualify or emit.
+	bool em = false;
+	step_collect_const(&col, &lrn, &in, 80.0f, 1.0f, 3.30f, 3.30f, 0.0f, &em);
+	ASSERT_TRUE(!batt_ocv_collect_is_rest_qualified(&col));
+	ASSERT_TRUE(!em);
+	in.type = BATTERY_TYPE_LEAD_ACID;
+	step_collect_const(&col, &lrn, &in, 80.0f, 1.0f, 3.80f, 3.80f, 0.0f, &em);
+	ASSERT_TRUE(!batt_ocv_collect_is_rest_qualified(&col));
+
+	// Switch to 12S Li-ion: settle at 4.00 V/cell for 60 s -> qualified anchor.
+	batt_ocv_collect_reset(&col);
+	in.type = BATTERY_TYPE_LIION_3_0__4_2;
+	in.cells = 12;
+	in.si_battery_ah = 20.0f;
+	step_collect_const(&col, &lrn, &in, 70.0f, 1.0f, 4.00f, 4.00f, 0.0f, &em);
+	ASSERT_TRUE(batt_ocv_collect_is_rest_qualified(&col));
+	ASSERT_TRUE(col.has_anchor);
+	ASSERT_NEAR(col.v_start_cell, 4.00f, 0.002f);
+
+	// Discharge 3.5 Ah down to 3.70 V under 15 A load.
+	in.i_batt_tot = 15.0f;
+	step_collect_const(&col, &lrn, &in, 840.0f, 1.0f, 3.90f, 3.55f, 3.50f, &em);
+	ASSERT_TRUE(!batt_ocv_collect_is_rest_qualified(&col));
+	ASSERT_TRUE(col.in_trip);
+
+	// Short 12 s rest (Track B horizon) must NOT qualify collector or emit.
+	in.i_batt_tot = 0.0f;
+	step_collect_const(&col, &lrn, &in, 12.0f, 1.0f, 3.70f, 3.70f, 0.0f, &em);
+	ASSERT_TRUE(!batt_ocv_collect_is_rest_qualified(&col));
+	ASSERT_TRUE(lrn.update_count == 0U);
+
+	// Resume load briefly (0.05 Ah) then oscillate > 5 mV/30s without tripping charger detect.
+	in.i_batt_tot = 10.0f;
+	step_collect_const(&col, &lrn, &in, 5.0f, 1.0f, 3.65f, 3.65f, 0.05f, &em);
+	in.i_batt_tot = 0.0f;
+	step_collect_const(&col, &lrn, &in, 25.0f, 1.0f, 3.670f, 3.6825f, 0.0f, &em);
+	step_collect_const(&col, &lrn, &in, 25.0f, 1.0f, 3.6825f, 3.6700f, 0.0f, &em);
+	step_collect_const(&col, &lrn, &in, 15.0f, 1.0f, 3.6700f, 3.6800f, 0.0f, &em);
+	ASSERT_TRUE(!batt_ocv_collect_is_rest_qualified(&col));
+	ASSERT_TRUE(lrn.update_count == 0U);
+
+	// Now hold flat at 3.700 V for 60 s -> qualifies and emits 4.00 -> 3.70, 3.55 Ah!
+	step_collect_const(&col, &lrn, &in, 60.0f, 1.0f, 3.700f, 3.700f, 0.0f, &em);
+	ASSERT_TRUE(em);
+	ASSERT_TRUE(batt_ocv_collect_is_rest_qualified(&col));
+	ASSERT_TRUE(lrn.update_count == 1U);
+	ASSERT_TRUE(col.intervals_emitted == 1U);
+	ASSERT_NEAR(col.v_start_cell, 3.700f, 0.002f);
+
+	// Pure drift-envelope check (kills removing rest_drift_within_limit):
+	// +-0.38 mV/s wave stays strictly below 0.40 mV/s slope, yet 30s filtered envelope > 5 mV.
+	batt_ocv_collect_state_t col_d;
+	batt_ocv_collect_init(&col_d, 30.0f);
+	in.i_batt_tot = 0.0f;
+	step_collect_const(&col_d, &lrn, &in, 25.0f, 1.0f, 3.700f, 3.7095f, 0.0f, &em);
+	step_collect_const(&col_d, &lrn, &in, 15.0f, 1.0f, 3.7095f, 3.7038f, 0.0f, &em);
+	ASSERT_TRUE(!batt_ocv_collect_is_rest_qualified(&col_d));
+
+	// Pure slope check (kills removing dv_cell_dt guard):
+	// Settled flat 35 s (qualified), then 4 s at 3.7048 V (~3.0 mV filtered drift < 5 mV,
+	// while dv_cell_dt exceeds 0.40 mV/s).
+	batt_ocv_collect_reset(&col_d);
+	step_collect_const(&col_d, &lrn, &in, 35.0f, 1.0f, 3.700f, 3.700f, 0.0f, &em);
+	ASSERT_TRUE(batt_ocv_collect_is_rest_qualified(&col_d));
+	step_collect_const(&col_d, &lrn, &in, 4.0f, 1.0f, 3.7048f, 3.7048f, 0.0f, &em);
+	ASSERT_TRUE(!batt_ocv_collect_is_rest_qualified(&col_d));
+
+	// Steady 0.16 mV/s ramp (4.8 mV per 30 s < 5.0 mV) with 1 s ticks must qualify by 30 s
+	// and never toggle off/on across 5 s bucket rollovers.
+	batt_ocv_collect_reset(&col_d);
+	step_collect_const(&col_d, &lrn, &in, 35.0f, 1.0f, 3.700f, 3.7056f, 0.0f, &em);
+	ASSERT_TRUE(batt_ocv_collect_is_rest_qualified(&col_d));
+	for (int s = 0; s < 25; s++) {
+		const float v0 = 3.7056f + 0.00016f * (float)s;
+		step_collect_const(&col_d, &lrn, &in, 1.0f, 1.0f, v0, v0 + 0.00016f, 0.0f, &em);
+		ASSERT_TRUE(batt_ocv_collect_is_rest_qualified(&col_d));
+	}
+
+	// Irregular 6 s dt at constant voltage with 30 s dwell must qualify at 30 s (5 ticks), not 36 s.
+	batt_ocv_collect_reset(&col_d);
+	step_collect_const(&col_d, &lrn, &in, 24.0f, 6.0f, 3.700f, 3.700f, 0.0f, &em);
+	ASSERT_TRUE(!batt_ocv_collect_is_rest_qualified(&col_d));
+	step_collect_const(&col_d, &lrn, &in, 6.0f, 6.0f, 3.700f, 3.700f, 0.0f, &em);
+	ASSERT_TRUE(batt_ocv_collect_is_rest_qualified(&col_d));
+
+	// Dwell clamping + quiescent 0.15 A idle draw must not trigger in_trip.
+	batt_ocv_collect_set_rest_dwell(&col_d, 10.0f);
+	ASSERT_NEAR(col_d.rest_dwell_req_s, BATT_OCV_COLLECT_REST_DWELL_MIN_S, 1e-4f);
+	batt_ocv_collect_set_rest_dwell(&col_d, 900.0f);
+	ASSERT_NEAR(col_d.rest_dwell_req_s, BATT_OCV_COLLECT_REST_DWELL_MAX_S, 1e-4f);
+	batt_ocv_collect_set_rest_dwell(&col_d, NAN);
+	ASSERT_NEAR(col_d.rest_dwell_req_s, BATT_OCV_COLLECT_REST_DWELL_DEFAULT_S, 1e-4f);
+	in.i_batt_tot = 0.15f;
+	step_collect_const(&col_d, &lrn, &in, 5.0f, 1.0f, 3.700f, 3.700f, 0.15f * 5.0f / 3600.0f, &em);
+	ASSERT_TRUE(!col_d.in_trip);
+	in.i_batt_tot = 0.0f;
+
+	// Float32 boundary 4.20 -> 4.10 V (0.099999905 V in float32) must qualify and emit.
+	batt_ocv_collect_init(&col_d, 30.0f);
+	batt_ocv_learn_state_t lrn_b;
+	batt_ocv_learn_init(&lrn_b, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f);
+	step_collect_const(&col_d, &lrn_b, &in, 35.0f, 1.0f, 4.20f, 4.20f, 0.0f, &em);
+	in.i_batt_tot = 15.0f;
+	step_collect_const(&col_d, &lrn_b, &in, 180.0f, 1.0f, 4.10f, 4.10f, 1.5f, &em);
+	in.i_batt_tot = 0.0f;
+	em = false;
+	step_collect_const(&col_d, &lrn_b, &in, 35.0f, 1.0f, 4.10f, 4.10f, 0.0f, &em);
+	ASSERT_TRUE(em);
+	ASSERT_TRUE(lrn_b.update_count == 1U);
+}
+
+static void test_ocv_collect_aborts_and_interval_gates(void) {
+	batt_ocv_learn_state_t lrn;
+	batt_ocv_learn_init(&lrn, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f);
+	batt_ocv_collect_state_t col;
+	batt_ocv_collect_init(&col, 60.0f);
+
+	batt_ocv_collect_input_t in = {
+		.type = BATTERY_TYPE_LIION_3_0__4_2,
+		.cells = 12,
+		.si_battery_ah = 20.0f,
+		.can_allowlist_epoch = 1U,
+		.i_batt_tot = 0.0f,
+		.meas_valid = true,
+		.pack_complete = true,
+	};
+	bool em = false;
+
+	// 1. Anchor at 3.90 V -> discharge to 3.84 V (-0.06 V < 0.10 V) micro-hop defers,
+	//    then another -0.08 V hop down to 3.76 V aggregates to 0.14 V and emits!
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 3.90f, 3.90f, 0.0f, &em);
+	in.i_batt_tot = 12.0f;
+	step_collect_const(&col, &lrn, &in, 180.0f, 1.0f, 3.84f, 3.84f, 1.2f, &em);
+	in.i_batt_tot = 0.0f;
+	em = false;
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 3.84f, 3.84f, 0.0f, &em);
+	ASSERT_TRUE(!em);
+	ASSERT_TRUE(col.has_anchor);
+	ASSERT_TRUE(col.in_trip);
+	ASSERT_NEAR(col.v_start_cell, 3.90f, 0.003f);
+
+	in.i_batt_tot = 12.0f;
+	step_collect_const(&col, &lrn, &in, 180.0f, 1.0f, 3.76f, 3.76f, 1.4f, &em);
+	in.i_batt_tot = 0.0f;
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 3.76f, 3.76f, 0.0f, &em);
+	ASSERT_TRUE(em);
+	ASSERT_TRUE(lrn.update_count == 1U);
+	ASSERT_NEAR(col.v_start_cell, 3.76f, 0.003f);
+
+	// 1b. Minimum-Ah gate (kills removing min_dq check): dv >= 0.10 V with Ah < 5% Q_usable defers.
+	in.i_batt_tot = 8.0f;
+	step_collect_const(&col, &lrn, &in, 120.0f, 1.0f, 3.64f, 3.64f, 0.50f, &em);
+	in.i_batt_tot = 0.0f;
+	em = false;
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 3.64f, 3.64f, 0.0f, &em);
+	ASSERT_TRUE(!em);
+	ASSERT_TRUE(col.has_anchor && col.in_trip);
+	in.i_batt_tot = 8.0f;
+	step_collect_const(&col, &lrn, &in, 120.0f, 1.0f, 3.58f, 3.58f, 0.55f, &em);
+	in.i_batt_tot = 0.0f;
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 3.58f, 3.58f, 0.0f, &em);
+	ASSERT_TRUE(em);
+	ASSERT_TRUE(lrn.update_count == 2U);
+
+	// 2. Both regen rejection predicates verified independently:
+	//    2a: v_end >= v_start despite positive Ah -> rejects and re-anchors.
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 3.75f, 3.75f, 0.0f, &em);
+	in.i_batt_tot = 5.0f;
+	step_collect_const(&col, &lrn, &in, 100.0f, 1.0f, 3.85f, 3.85f, 1.0f, &em);
+	in.i_batt_tot = 0.0f;
+	em = false;
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 3.85f, 3.85f, 0.0f, &em);
+	ASSERT_TRUE(!em);
+	ASSERT_TRUE(col.intervals_rejected == 1U);
+	//    2b: v_end < v_start with negative net Ah -> rejects and re-anchors.
+	in.i_batt_tot = -5.0f;
+	step_collect_const(&col, &lrn, &in, 100.0f, 1.0f, 3.70f, 3.70f, -0.5f, &em);
+	in.i_batt_tot = 0.0f;
+	em = false;
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 3.70f, 3.70f, 0.0f, &em);
+	ASSERT_TRUE(!em);
+	ASSERT_TRUE(col.intervals_rejected == 2U);
+	ASSERT_NEAR(col.v_start_cell, 3.70f, 0.003f);
+
+	// 2c. Zero-time tick starting from qualified rest clears rest qualification and preserves Ah;
+	//     negative-time tick aborts cleanly.
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 3.70f, 3.70f, 0.0f, &em);
+	ASSERT_TRUE(batt_ocv_collect_is_rest_qualified(&col));
+	in.v_in = 3.70f * 12.0f;
+	in.delta_ah_net = 0.05f;
+	in.dt = 0.0f;
+	ASSERT_TRUE(!batt_ocv_collect_step(&col, &in, &lrn));
+	ASSERT_TRUE(!batt_ocv_collect_is_rest_qualified(&col));
+	ASSERT_TRUE(col.in_trip);
+	ASSERT_NEAR(col.interval_ah_sum, 0.05f, 1e-4f);
+	const uint32_t aborts_before_neg_dt = col.abort_count;
+	in.delta_ah_net = 0.0f;
+	in.dt = -0.1f;
+	ASSERT_TRUE(!batt_ocv_collect_step(&col, &in, &lrn));
+	ASSERT_TRUE(col.abort_count == aborts_before_neg_dt + 1U);
+	ASSERT_TRUE(!col.has_anchor);
+	in.dt = 1.0f;
+
+	// 3. Hard invalidation aborts: pack_complete=false, allowlist epoch bump,
+	//    ext_charger_detected, self-contained idle rise, meas_valid=false, fault_active, config edit.
+	const uint32_t aborts_before_loop = col.abort_count;
+	for (int kind = 0; kind < 7; kind++) {
+		step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 4.00f, 4.00f, 0.0f, &em);
+		ASSERT_TRUE(col.has_anchor);
+		in.i_batt_tot = 10.0f;
+		step_collect_const(&col, &lrn, &in, 200.0f, 1.0f, 3.80f, 3.80f, 1.5f, &em);
+		ASSERT_TRUE(col.in_trip);
+
+		if (kind == 0) {
+			in.pack_complete = false;
+			step_collect_const(&col, &lrn, &in, 1.0f, 1.0f, 3.80f, 3.80f, 0.01f, &em);
+			in.pack_complete = true;
+		} else if (kind == 1) {
+			in.can_allowlist_epoch = 2U + (uint32_t)kind;
+			step_collect_const(&col, &lrn, &in, 1.0f, 1.0f, 3.80f, 3.80f, 0.01f, &em);
+		} else if (kind == 2) {
+			in.ext_charger_detected = true;
+			step_collect_const(&col, &lrn, &in, 1.0f, 1.0f, 3.80f, 3.80f, 0.01f, &em);
+			in.ext_charger_detected = false;
+		} else if (kind == 3) {
+			// Self-contained external charger idle ramp (+1.5 mV/cell/s for 45 s).
+			in.i_batt_tot = 0.0f;
+			step_collect_const(&col, &lrn, &in, 45.0f, 1.0f, 3.80f, 3.8675f, 0.0f, &em);
+		} else if (kind == 4) {
+			in.meas_valid = false;
+			step_collect_const(&col, &lrn, &in, 1.0f, 1.0f, 3.80f, 3.80f, 0.01f, &em);
+			in.meas_valid = true;
+		} else if (kind == 5) {
+			in.fault_active = true;
+			step_collect_const(&col, &lrn, &in, 1.0f, 1.0f, 3.80f, 3.80f, 0.01f, &em);
+			in.fault_active = false;
+		} else {
+			in.si_battery_ah = 22.0f;
+			step_collect_const(&col, &lrn, &in, 1.0f, 1.0f, 3.80f, 3.80f, 0.01f, &em);
+			in.si_battery_ah = 20.0f;
+		}
+		ASSERT_TRUE(!col.has_anchor);
+		ASSERT_TRUE(!col.in_trip);
+		in.i_batt_tot = 0.0f;
+	}
+	ASSERT_TRUE(col.abort_count == aborts_before_loop + 7U);
+	ASSERT_TRUE(lrn.update_count == 2U);
+
+	// 3b. Slow unmetered charger (+0.3 mV/cell/s) and delayed-onset idle rise must abort before
+	//     emitting at 30 s dwell (and exercise chg_dwell_s <= 0.0f holdoff) at both 1 Hz and 100 Hz.
+	for (int hz_idx = 0; hz_idx < 2; hz_idx++) {
+		batt_ocv_collect_state_t col_s;
+		batt_ocv_collect_init(&col_s, 30.0f);
+		const float dt_s = (hz_idx == 0) ? 1.0f : 0.01f;
+		step_collect_const(&col_s, &lrn, &in, 35.0f, dt_s, 4.00f, 4.00f, 0.0f, &em);
+		in.i_batt_tot = 10.0f;
+		step_collect_const(&col_s, &lrn, &in, 250.0f, 1.0f, 3.735f, 3.735f, 2.5f, &em);
+		in.i_batt_tot = 0.0f;
+		em = false;
+		const int chg_ticks = (hz_idx == 0) ? 40 : 4000;
+		for (int t = 0; t < chg_ticks; t++) {
+			in.v_in = (3.720f + 0.0003f * (float)t * dt_s) * 12.0f;
+			in.delta_ah_net = 0.0f;
+			in.dt = dt_s;
+			if (batt_ocv_collect_step(&col_s, &in, &lrn)) {
+				em = true;
+			}
+		}
+		ASSERT_TRUE(!em);
+		ASSERT_TRUE(col_s.abort_count >= 1U);
+
+		// Delayed-onset stepped ramp: flat 0..14 s, then rising across 21..35 s so chg_dwell_s > 0
+		// must hold off qualification at 30 s until abort confirms at 35 s.
+		batt_ocv_collect_init(&col_s, 30.0f);
+		step_collect_const(&col_s, &lrn, &in, 35.0f, dt_s, 4.00f, 4.00f, 0.0f, &em);
+		in.i_batt_tot = 10.0f;
+		step_collect_const(&col_s, &lrn, &in, 250.0f, 1.0f, 3.720f, 3.720f, 2.5f, &em);
+		in.i_batt_tot = 0.0f;
+		em = false;
+		const int delay_ticks = (hz_idx == 0) ? 40 : 4000;
+		for (int t = 0; t < delay_ticks; t++) {
+			const float ts = ((float)t + 1.0f) * dt_s;
+			float v = 3.7200f;
+			if (ts >= 28.0f) {
+				v = 3.7264f;
+			} else if (ts >= 21.0f) {
+				v = 3.7236f;
+			} else if (ts >= 14.0f) {
+				v = 3.7218f;
+			}
+			in.v_in = v * 12.0f;
+			in.delta_ah_net = 0.0f;
+			in.dt = dt_s;
+			if (batt_ocv_collect_step(&col_s, &in, &lrn)) {
+				em = true;
+			}
+		}
+		ASSERT_TRUE(!em);
+		ASSERT_TRUE(col_s.abort_count >= 1U);
+	}
+	ASSERT_TRUE(lrn.update_count == 2U);
+
+	// 3c. Post-ride 80 mV exponential rebound (tau = 30 s) must NOT abort and must emit once settled.
+	const uint32_t aborts_before_reb = col.abort_count;
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 4.00f, 4.00f, 0.0f, &em);
+	in.i_batt_tot = 20.0f;
+	step_collect_const(&col, &lrn, &in, 250.0f, 1.0f, 3.72f, 3.72f, 2.5f, &em);
+	in.i_batt_tot = 0.0f;
+	em = false;
+	for (int t = 1; t <= 180; t++) {
+		const float v = 3.72f + 0.080f * (1.0f - expf(-(float)t / 30.0f));
+		in.v_in = v * 12.0f;
+		in.delta_ah_net = 0.0f;
+		in.dt = 1.0f;
+		if (batt_ocv_collect_step(&col, &in, &lrn)) {
+			em = true;
+		}
+	}
+	ASSERT_TRUE(col.abort_count == aborts_before_reb);
+	ASSERT_TRUE(em);
+	ASSERT_TRUE(lrn.update_count == 3U);
+
+	// 3d. Mismatched learner guard: editing collector si_battery_ah or cells without updating learner rejects.
+	in.si_battery_ah = 10.0f;
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 4.00f, 4.00f, 0.0f, &em);
+	in.i_batt_tot = 10.0f;
+	step_collect_const(&col, &lrn, &in, 200.0f, 1.0f, 3.75f, 3.75f, 1.5f, &em);
+	in.i_batt_tot = 0.0f;
+	em = false;
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 3.75f, 3.75f, 0.0f, &em);
+	ASSERT_TRUE(!em);
+	ASSERT_TRUE(lrn.update_count == 3U);
+	in.si_battery_ah = 20.0f;
+
+	in.cells = 10;
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 4.00f, 4.00f, 0.0f, &em);
+	in.i_batt_tot = 10.0f;
+	step_collect_const(&col, &lrn, &in, 200.0f, 1.0f, 3.75f, 3.75f, 1.5f, &em);
+	in.i_batt_tot = 0.0f;
+	em = false;
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 3.75f, 3.75f, 0.0f, &em);
+	ASSERT_TRUE(!em);
+	ASSERT_TRUE(lrn.update_count == 3U);
+	in.cells = 12;
+
+	// 4. Max span 7200 s boundary at 100 Hz precision (active at 720,000, aborted by 720,005),
+	//    plus re-anchoring after rest-time timeout & floor creep.
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 4.00f, 4.00f, 0.0f, &em);
+	in.i_batt_tot = 1.0f;
+	const float dt100 = 0.01f;
+	for (int t = 0; t < 720000; t++) {
+		in.v_in = 3.85f * 12.0f;
+		in.delta_ah_net = 3.0f / 720000.0f;
+		in.dt = dt100;
+		batt_ocv_collect_step(&col, &in, &lrn);
+	}
+	ASSERT_TRUE(col.in_trip);
+	in.i_batt_tot = 0.0f;
+	em = false;
+	step_collect_const(&col, &lrn, &in, 0.05f, dt100, 3.85f, 3.85f, 0.0f, &em);
+	ASSERT_TRUE(!col.in_trip);
+	ASSERT_TRUE(!col.has_anchor);
+	step_collect_const(&col, &lrn, &in, 30.0f, dt100, 3.85f, 3.85f, 0.0f, &em);
+	ASSERT_TRUE(!em);
+	ASSERT_TRUE(!col.in_trip);
+
+	// Defer micro-hop then sit resting across 7200 s timeout -> must re-anchor cleanly at 3.84 V.
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 3.90f, 3.90f, 0.0f, &em);
+	in.i_batt_tot = 12.0f;
+	step_collect_const(&col, &lrn, &in, 120.0f, 1.0f, 3.84f, 3.84f, 0.8f, &em);
+	in.i_batt_tot = 0.0f;
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 3.84f, 3.84f, 0.0f, &em);
+	ASSERT_TRUE(col.in_trip);
+	step_collect_const(&col, &lrn, &in, 7100.0f, 10.0f, 3.84f, 3.84f, 0.0f, &em);
+	ASSERT_TRUE(!col.in_trip);
+	ASSERT_TRUE(col.has_anchor);
+	ASSERT_NEAR(col.v_start_cell, 3.84f, 0.002f);
+
+	// Settle just below 3.20 V (no anchor), then creep into window while qualified -> anchors cleanly.
+	step_collect_const(&col, &lrn, &in, 65.0f, 1.0f, 3.19f, 3.19f, 0.0f, &em);
+	ASSERT_TRUE(batt_ocv_collect_is_rest_qualified(&col));
+	ASSERT_TRUE(!col.has_anchor);
+	step_collect_const(&col, &lrn, &in, 150.0f, 1.0f, 3.19f, 3.21f, 0.0f, &em);
+	ASSERT_TRUE(batt_ocv_collect_is_rest_qualified(&col));
+	ASSERT_TRUE(col.has_anchor);
+}
+
+static void test_ocv_collect_kahan_100hz_multi_ride(void) {
+	// End-to-end 100 Hz Kahan accumulation feeding batt_ocv_learn across a nonlinear pack.
+	const float q_true[BATT_OCV_LEARN_BINS] = {
+		0.25f, 0.35f, 0.55f, 0.85f, 1.35f,
+		1.75f, 2.10f, 2.05f, 1.65f, 1.25f,
+		1.15f, 1.15f, 1.10f, 0.95f, 0.85f,
+		0.75f, 0.65f, 0.55f, 0.40f, 0.30f
+	}; // sum = 20.00 Ah
+
+	batt_ocv_learn_state_t lrn;
+	batt_ocv_learn_init(&lrn, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f / 0.85f);
+	batt_ocv_collect_state_t col;
+	batt_ocv_collect_init(&col, 60.0f);
+
+	batt_ocv_collect_input_t in = {
+		.type = BATTERY_TYPE_LIION_3_0__4_2,
+		.cells = 12,
+		.si_battery_ah = 20.0f / 0.85f,
+		.meas_valid = true,
+		.pack_complete = true,
+	};
+
+	uint32_t rng = 0x55AA1234U;
+	for (int ride = 0; ride < 60; ride++) {
+		rng = rng * 1664525U + 1013904223U;
+		float u0 = (float)(rng >> 16) / 65536.0f;
+		rng = rng * 1664525U + 1013904223U;
+		float u1 = (float)(rng >> 16) / 65536.0f;
+		float v_start = 3.45f + 0.70f * u0;
+		float v_end = v_start - (0.14f + 0.30f * u1);
+		if (v_end < 3.22f) {
+			v_end = 3.22f;
+		}
+		if (v_start - v_end < 0.12f) {
+			continue;
+		}
+		const float dq = synth_curve_q_rem(q_true, v_start) - synth_curve_q_rem(q_true, v_end);
+		if (dq < 1.2f) {
+			continue;
+		}
+
+		// Reset collector cleanly between disjoint synthetic ride days and anchor pre-ride rest at 10 Hz,
+		// then drive at 100 Hz (small 5e-5 Ah steps!) before resting 65 s at 10 Hz.
+		batt_ocv_collect_reset(&col);
+		in.i_batt_tot = 0.0f;
+		bool em = false;
+		step_collect_const(&col, &lrn, &in, 65.0f, 0.2f, v_start, v_start, 0.0f, &em);
+		ASSERT_TRUE(col.has_anchor);
+
+		in.i_batt_tot = 20.0f;
+		const float ride_s = (dq / 20.0f) * 3600.0f;
+		const int ticks_100hz = (int)roundf(ride_s * 100.0f);
+		const float step_dq = dq / (float)ticks_100hz;
+		const float step_dt = ride_s / (float)ticks_100hz;
+		for (int k = 0; k < ticks_100hz; k++) {
+			in.v_in = (v_end - 0.10f) * 12.0f; // heavy load sag during riding
+			in.delta_ah_net = step_dq;
+			in.dt = step_dt;
+			batt_ocv_collect_step(&col, &in, &lrn);
+		}
+		ASSERT_NEAR(col.interval_ah_sum, dq, 1e-3f); // Kahan sum preserved over tens of thousands of 100 Hz ticks
+
+		in.i_batt_tot = 0.0f;
+		em = false;
+		step_collect_const(&col, &lrn, &in, 70.0f, 0.2f, v_end, v_end, 0.0f, &em);
+		ASSERT_TRUE(em);
+	}
+	ASSERT_TRUE(lrn.update_count >= 35U);
+}
+
 int main(void) {
 	test_liion_ocv_curve_and_bounds();
 	test_lifepo4_ocv_curve_and_plateau();
@@ -1954,6 +2452,9 @@ int main(void) {
 	test_ocv_learn_partial_rides_convergence();
 	test_ocv_learn_unobserved_bins_and_wrong_qusable();
 	test_ocv_learn_monotonicity_nan_huber_and_mismatch();
+	test_ocv_collect_rest_drift_and_chemistry();
+	test_ocv_collect_aborts_and_interval_gates();
+	test_ocv_collect_kahan_100hz_multi_ride();
 
 	if (g_failures > 0) {
 		fprintf(stderr, "batt_soc tests FAILED (%d failures)\n", g_failures);
