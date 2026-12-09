@@ -53,6 +53,7 @@
 #define EEPROM_BASE_CUSTOM		4000
 #define EEPROM_BASE_MCCONF_2	5000
 #define EEPROM_BASE_BACKUP		6000
+#define EEPROM_BASE_BATT_OCV	7000
 
 // Global variables
 uint16_t VirtAddVarTab[NB_OF_VAR];
@@ -87,6 +88,12 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
 	for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
 		VirtAddVarTab[ind++] = EEPROM_BASE_BACKUP + i;
 	}
+
+#if BATT_OCV_LEARN_ENABLE
+	for (unsigned int i = 0;i < (EEPROM_VARS_BATT_OCV * 2);i++) {
+		VirtAddVarTab[ind++] = EEPROM_BASE_BATT_OCV + i;
+	}
+#endif
 
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
@@ -510,6 +517,99 @@ __attribute__((section(".text2"))) bool conf_general_store_mc_configuration(mc_c
 
 	return is_ok;
 }
+
+#if BATT_OCV_LEARN_ENABLE
+#if defined(__GNUC__) && !defined(__clang__)
+#define CONF_BATT_OCV_OPT __attribute__((optimize("Os")))
+#else
+#define CONF_BATT_OCV_OPT
+#endif
+
+batt_ocv_ee_read_res_t CONF_BATT_OCV_OPT conf_general_read_eeprom_var_batt_ocv(uint32_t *out, int slot) {
+	if (!out || slot < 0 || slot >= EEPROM_VARS_BATT_OCV) {
+		return BATT_OCV_EE_READ_ERR;
+	}
+	const uint16_t addr = (uint16_t)(EEPROM_BASE_BATT_OCV + slot * 2);
+	// Verify sector page-status stability across the unlocked EE_ReadVariable scans so
+	// a concurrent EE_PageTransfer cannot return 0xFFFF from an erased old page.
+	for (int attempt = 0; attempt < 3; attempt++) {
+		const uint16_t p0_a = *(__IO uint16_t *)PAGE0_BASE_ADDRESS;
+		const uint16_t p1_a = *(__IO uint16_t *)PAGE1_BASE_ADDRESS;
+		__DMB();
+		uint16_t v0 = 0;
+		uint16_t v1 = 0;
+		const uint16_t s0 = EE_ReadVariable(addr, &v0);
+		const uint16_t s1 = EE_ReadVariable((uint16_t)(addr + 1U), &v1);
+		__DMB();
+		const uint16_t p0_b = *(__IO uint16_t *)PAGE0_BASE_ADDRESS;
+		const uint16_t p1_b = *(__IO uint16_t *)PAGE1_BASE_ADDRESS;
+		if (p0_a == p0_b && p1_a == p1_b &&
+				p0_a != RECEIVE_DATA && p1_a != RECEIVE_DATA &&
+				(p0_a == VALID_PAGE || p1_a == VALID_PAGE) &&
+				s0 != NO_VALID_PAGE && s1 != NO_VALID_PAGE) {
+			if (s0 == 1 && s1 == 1) {
+				*out = 0U;
+				return BATT_OCV_EE_READ_EMPTY;
+			}
+			*out = ((uint32_t)((s0 == 0) ? v0 : 0U) << 16) |
+					(uint32_t)((s1 == 0) ? v1 : 0U);
+			return (s0 == 0 && s1 == 0) ? BATT_OCV_EE_READ_OK : BATT_OCV_EE_READ_PARTIAL;
+		}
+	}
+	return BATT_OCV_EE_READ_ERR;
+}
+
+bool CONF_BATT_OCV_OPT conf_general_store_eeprom_ops_batt_ocv(const batt_ocv_ee_op_t *ops,
+		size_t count, bool motors_active_check) {
+	if (!ops || count == 0U) {
+		return false;
+	}
+	for (size_t i = 0U; i < count; i++) {
+		if (ops[i].slot >= EEPROM_VARS_BATT_OCV) {
+			return false;
+		}
+	}
+
+	utils_sys_lock_cnt();
+	if (motors_active_check) {
+		int m_old = mc_interface_get_motor_thread();
+		mc_interface_select_motor_thread(1);
+		bool idle = (mc_interface_get_state() == MC_STATE_OFF);
+#ifdef HW_HAS_DUAL_MOTORS
+		mc_interface_select_motor_thread(2);
+		idle = idle && (mc_interface_get_state() == MC_STATE_OFF);
+#endif
+		mc_interface_select_motor_thread(m_old);
+		if (!idle) {
+			utils_sys_unlock_cnt();
+			return false;
+		}
+	}
+
+	timeout_configure_IWDT_slowest();
+	FLASH_Unlock();
+	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
+			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+
+	bool is_ok = true;
+	for (size_t i = 0U; i < count; i++) {
+		const uint16_t base_addr = (uint16_t)(EEPROM_BASE_BATT_OCV + ops[i].slot * 2U);
+		const uint16_t var0 = (uint16_t)(ops[i].val >> 16);
+		const uint16_t var1 = (uint16_t)(ops[i].val & 0xFFFFU);
+		if (EE_WriteVariable(base_addr, var0) != FLASH_COMPLETE ||
+				EE_WriteVariable((uint16_t)(base_addr + 1U), var1) != FLASH_COMPLETE) {
+			is_ok = false;
+			break;
+		}
+	}
+
+	FLASH_Lock();
+	timeout_configure_IWDT();
+	utils_sys_unlock_cnt();
+
+	return is_ok;
+}
+#endif
 
 __attribute__((section(".text2"))) bool conf_general_detect_motor_param(float current, float min_rpm, float low_duty,
 		float *int_limit, float *bemf_coupling_k, int8_t *hall_table, int *hall_res) {
