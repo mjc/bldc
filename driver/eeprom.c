@@ -129,7 +129,7 @@ static uint16_t EE_RecoverPageTransfer(uint16_t ReceivePage, uint16_t ValidPage,
 	return FLASH_ProgramHalfWord(EE_PageBaseAddress(ReceivePage), VALID_PAGE);
 }
 
-static bool EE_TransferIsPending(void)
+bool EE_HasPendingTransfer(void)
 {
 	return EE_FLASH_READ16(PAGE0_BASE_ADDRESS) == RECEIVE_DATA ||
 			EE_FLASH_READ16(PAGE1_BASE_ADDRESS) == RECEIVE_DATA;
@@ -144,7 +144,7 @@ static bool EE_TransferIsPending(void)
  */
 uint16_t EE_RecoverPending(void)
 {
-	if (!EE_TransferIsPending())
+	if (!EE_HasPendingTransfer())
 	{
 		return FLASH_COMPLETE;
 	}
@@ -327,7 +327,7 @@ uint32_t EE_GetTotalSlots(void)
 uint32_t EE_GetFreeSlots(void)
 {
 	/* A RECEIVE_DATA page is not a safe write target until recovery finishes. */
-	if (EE_TransferIsPending())
+	if (EE_HasPendingTransfer())
 	{
 		return 0U;
 	}
@@ -375,7 +375,7 @@ uint16_t EE_WriteVariableNoTransfer(uint16_t VirtAddress, uint16_t Data)
 	{
 		return FLASH_ERROR_PROGRAM;
 	}
-	if (EE_TransferIsPending())
+	if (EE_HasPendingTransfer())
 	{
 		/* This API promises no transfer/erase; require the caller to recover first. */
 		return NO_VALID_PAGE;
@@ -400,7 +400,7 @@ uint16_t EE_WriteVariableNoTransfer(uint16_t VirtAddress, uint16_t Data)
  */
 uint16_t EE_Compact(void)
 {
-	if (EE_TransferIsPending())
+	if (EE_HasPendingTransfer())
 	{
 		/* Recovery itself compacts the receiving page into a valid page. */
 		return EE_RecoverPending();
