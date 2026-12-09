@@ -3,8 +3,8 @@ TARGET = $(BUILD_DIR)/test
 LIBS = -lm -lpthread -std=gnu99
 CC = gcc
 CFLAGS = -O2 -g -pthread -Wall -Wextra -Wundef -Werror -std=gnu99 -I. -I../.. -I../../util -DNO_STM32
-SOURCES = main.c ../../util/batt_esr.c ../../util/batt_soc.c ../../util/batt_soc_can.c ../../util/utils_math.c
-HEADERS = ch.h ../../datatypes.h ../../util/batt_esr.h ../../util/batt_soc.h ../../util/batt_soc_can.h ../../util/ema.h ../../util/utils_math.h
+SOURCES = main.c ../../util/batt_esr.c ../../util/batt_ocv_learn.c ../../util/batt_soc.c ../../util/batt_soc_can.c ../../util/utils_math.c
+HEADERS = ch.h ../../datatypes.h ../../util/batt_esr.h ../../util/batt_ocv_learn.h ../../util/batt_soc.h ../../util/batt_soc_can.h ../../util/ema.h ../../util/utils_math.h
 OBJECTS = $(addprefix $(BUILD_DIR)/,$(notdir $(SOURCES:.c=.o)))
 
 .PHONY: default all clean run check sanitize tsan
