@@ -183,9 +183,19 @@ static uint32_t count_changed_halfwords(uint16_t base, const uint8_t *bytes, uns
 
 static bool store_halfwords_transaction_locked(uint16_t base, const uint8_t *bytes,
 		unsigned int num_halfwords) {
+	if (num_halfwords == 0U) {
+		return true;
+	}
+	if (bytes == NULL) {
+		return false;
+	}
+
 	// Read-only preflight: skip motor release, scheduler lock, IWDG slow mode,
-	// and flash unlock completely when every stored halfword is already identical.
-	uint32_t needed = count_changed_halfwords(base, bytes, num_halfwords);
+	// and flash unlock completely only when no transfer is pending and every
+	// stored halfword is already identical.
+	bool pending_transfer = EE_HasPendingTransfer();
+	uint32_t needed = pending_transfer ? num_halfwords :
+			count_changed_halfwords(base, bytes, num_halfwords);
 	if (needed == 0U) {
 		return true;
 	}
@@ -205,18 +215,22 @@ static bool store_halfwords_transaction_locked(uint16_t base, const uint8_t *byt
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 
-	// Preflight capacity reservation: compact explicitly up front before
-	// programming any halfword so a sector erase cannot happen mid-transaction.
+	// Recover any pending page transfer before computing the final diff and
+	// capacity reservation so committed RECEIVE_DATA records are included.
+	bool recheck_needed = pending_transfer || EE_HasPendingTransfer();
 	if (EE_RecoverPending() != FLASH_COMPLETE) {
 		is_ok = false;
 	}
-	if (is_ok && !EE_HasSpaceFor(needed)) {
+	if (is_ok && recheck_needed) {
+		needed = count_changed_halfwords(base, bytes, num_halfwords);
+	}
+	if (is_ok && needed > 0U && !EE_HasSpaceFor(needed)) {
 		if (EE_Compact() != FLASH_COMPLETE || !EE_HasSpaceFor(needed)) {
 			is_ok = false;
 		}
 	}
 
-	if (is_ok) {
+	if (is_ok && needed > 0U) {
 		for (unsigned int i = 0; i < num_halfwords; i++) {
 			uint16_t var = ((uint16_t)bytes[2 * i] << 8) | (uint16_t)bytes[2 * i + 1];
 			if (EE_WriteVariableNoTransfer((uint16_t)(base + i), var) != FLASH_COMPLETE) {

@@ -90,6 +90,8 @@
 /* Exported macro ------------------------------------------------------------*/
 /* Exported functions ------------------------------------------------------- */
 uint16_t EE_Init(void);
+/* Return true when either EEPROM page is still marked RECEIVE_DATA. */
+bool EE_HasPendingTransfer(void);
 /* Recover an interrupted page transfer; call only with flash unlocked inside a safe maintenance window. */
 uint16_t EE_RecoverPending(void);
 uint16_t EE_ReadVariable(uint16_t VirtAddress, uint16_t* Data);
