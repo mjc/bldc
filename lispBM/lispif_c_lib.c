@@ -84,6 +84,8 @@ typedef struct lib_thd_info {
 #endif
 static lib_info loaded_libs[LIB_NUM_MAX] = {0};
 static uint32_t lib_slot_state[LIB_NUM_MAX] = {0};
+static uintptr_t lib_code_start[LIB_NUM_MAX] = {0};
+static size_t lib_code_size[LIB_NUM_MAX] = {0};
 
 static bool lib_init_done = false;
 
@@ -98,6 +100,7 @@ static bool lib_id_exhausted = false;
 static bool lib_shutting_down = false;
 static uint32_t lib_spawning_count = 0;
 static uint32_t lib_reaping_count = 0;
+static uint32_t lib_stop_in_progress = 0;
 static MUTEX_DECL(lib_thd_mutex);
 static CONDVAR_DECL(lib_thd_cv);
 
@@ -286,13 +289,13 @@ lib_thread lispif_spawn(void (*func)(void*), size_t stack_size, const char *name
 /*
  * Requests termination of thd.
  *
- * For any other thread, blocks until the target exits and its working area is
- * reaped (concurrent callers already waiting on the entry unblock after both
- * w_mem and metadata reclamation finish; callers arriving after the entry is
- * unlinked observe it as gone while lispif_stop_lib() drains lib_reaping_count).
- * When called by the target thread on itself, sets the termination flag and
- * returns asynchronously; the worker must return from its thread function so
- * the runtime can reap it.
+ * For any other thread, blocks until the target exits (~2s timeout, after which
+ * firmware halts for a watchdog reset) and its working area is reaped (concurrent
+ * callers already waiting on the entry unblock after both w_mem and metadata
+ * reclamation finish; callers arriving after the entry is unlinked observe it as
+ * gone while lispif_stop_lib() drains lib_reaping_count). When called by the target
+ * thread on itself, sets the termination flag and returns asynchronously; the
+ * worker must return from its thread function so the runtime can reap it.
  */
 static void lib_request_terminate(lib_thread thd) {
 	uint32_t id = (uint32_t)(uintptr_t)thd;
@@ -950,6 +953,14 @@ static void lib_shutdown_disable(bool disable) {
 	SHUTDOWN_SET_SAMPLING_DISABLED(disable);
 }
 
+#ifndef LIB_CALL_INIT
+#define LIB_CALL_INIT(addr, info) \
+	(((bool(*)(lib_info *))((uint32_t)((addr) + 4U) | 1U))(info))
+#endif
+
+static void clear_slot_extensions(int slot_idx);
+static bool stop_lib_slot_locked(int slot_idx);
+
 lbm_value ext_load_native_lib(lbm_value *args, lbm_uint argn) {
 	lbm_value res = lbm_enc_sym(SYM_EERROR);
 
@@ -1321,6 +1332,8 @@ lbm_value ext_load_native_lib(lbm_value *args, lbm_uint argn) {
 		if (__atomic_load_n(&lib_slot_state[i], __ATOMIC_RELAXED) == LIB_SLOT_FREE) {
 			loaded_libs[i].stop_fun = NULL;
 			loaded_libs[i].arg = NULL;
+			lib_code_start[i] = (uintptr_t)array->data;
+			lib_code_size[i] = (size_t)array->size;
 			__atomic_store_n(&loaded_libs[i].base_addr, addr, __ATOMIC_RELEASE);
 			__atomic_store_n(&lib_slot_state[i], LIB_SLOT_LOADING, __ATOMIC_RELEASE);
 			slot_idx = i;
@@ -1332,9 +1345,7 @@ lbm_value ext_load_native_lib(lbm_value *args, lbm_uint argn) {
 	bool ok = false;
 	bool invalid_stop = false;
 	if (slot_idx >= 0) {
-		uint32_t entry = addr + 4; // Skip program pointer
-		entry |= 1; // Ensure that thumb mode is used (??)
-		ok = ((bool(*)(lib_info *info))entry)(&loaded_libs[slot_idx]);
+		ok = LIB_CALL_INIT(addr, &loaded_libs[slot_idx]);
 
 		chMtxLock(&lib_thd_mutex);
 		if (loaded_libs[slot_idx].stop_fun != NULL && !utils_is_func_valid(loaded_libs[slot_idx].stop_fun)) {
@@ -1343,13 +1354,22 @@ lbm_value ext_load_native_lib(lbm_value *args, lbm_uint argn) {
 		}
 		if (ok) {
 			__atomic_store_n(&lib_slot_state[slot_idx], LIB_SLOT_LOADED, __ATOMIC_RELEASE);
+			chCondBroadcast(&lib_thd_cv);
+		} else if (!invalid_stop && loaded_libs[slot_idx].stop_fun != NULL) {
+			stop_lib_slot_locked(slot_idx);
 		} else {
+			__atomic_store_n(&lib_slot_state[slot_idx], LIB_SLOT_STOPPING, __ATOMIC_RELEASE);
+			chMtxUnlock(&lib_thd_mutex);
+			clear_slot_extensions(slot_idx);
+			chMtxLock(&lib_thd_mutex);
 			__atomic_store_n(&lib_slot_state[slot_idx], LIB_SLOT_FREE, __ATOMIC_RELEASE);
 			__atomic_store_n(&loaded_libs[slot_idx].base_addr, 0, __ATOMIC_RELEASE);
 			loaded_libs[slot_idx].stop_fun = NULL;
 			loaded_libs[slot_idx].arg = NULL;
+			lib_code_start[slot_idx] = 0;
+			lib_code_size[slot_idx] = 0;
+			chCondBroadcast(&lib_thd_cv);
 		}
-		chCondBroadcast(&lib_thd_cv);
 		chMtxUnlock(&lib_thd_mutex);
 	}
 
@@ -1367,6 +1387,30 @@ lbm_value ext_load_native_lib(lbm_value *args, lbm_uint argn) {
 	return res;
 }
 
+static void clear_slot_extensions(int slot_idx) {
+	uintptr_t start = lib_code_start[slot_idx];
+	size_t size = lib_code_size[slot_idx];
+	if (start == 0 || size == 0 || extension_table == NULL) {
+		return;
+	}
+	if (size > (size_t)(UINTPTR_MAX - start)) {
+		return;
+	}
+	uintptr_t end = start + size;
+	lbm_uint n = lbm_get_num_extensions();
+	for (lbm_uint i = 0; i < n; i++) {
+		uintptr_t fn_raw = (uintptr_t)extension_table[i].fptr;
+		uintptr_t fn_addr = fn_raw & ~(uintptr_t)1U;
+		uintptr_t name_addr = (uintptr_t)extension_table[i].name;
+		bool fn_in_lib = (fn_raw >= start && fn_raw < end) ||
+				(fn_addr >= start && fn_addr < end);
+		bool name_in_lib = (name_addr >= start && name_addr < end);
+		if (fn_in_lib || name_in_lib) {
+			lbm_clr_extension(EXTENSION_SYMBOLS_START + i);
+		}
+	}
+}
+
 static bool stop_lib_slot_locked(int slot_idx) {
 	void (*stop_fn)(void *arg) = loaded_libs[slot_idx].stop_fun;
 	void *stop_arg = loaded_libs[slot_idx].arg;
@@ -1379,10 +1423,14 @@ static bool stop_lib_slot_locked(int slot_idx) {
 		stop_fn(stop_arg);
 	}
 
+	clear_slot_extensions(slot_idx);
+
 	chMtxLock(&lib_thd_mutex);
 	__atomic_store_n(&lib_slot_state[slot_idx], LIB_SLOT_FREE, __ATOMIC_RELEASE);
 	__atomic_store_n(&loaded_libs[slot_idx].base_addr, 0, __ATOMIC_RELEASE);
 	loaded_libs[slot_idx].arg = NULL;
+	lib_code_start[slot_idx] = 0;
+	lib_code_size[slot_idx] = 0;
 	chCondBroadcast(&lib_thd_cv);
 	return true;
 }
@@ -1458,6 +1506,9 @@ lbm_value ext_unload_native_lib(lbm_value *args, lbm_uint argn) {
 
 void lispif_start_lib(void) {
 	chMtxLock(&lib_thd_mutex);
+	while (lib_stop_in_progress > 0) {
+		chCondWait(&lib_thd_cv);
+	}
 	lib_shutting_down = false;
 	chCondBroadcast(&lib_thd_cv);
 	chMtxUnlock(&lib_thd_mutex);
@@ -1468,6 +1519,7 @@ void lispif_stop_lib(void) {
 	const systime_t timeout_ticks = MS2ST(LIB_SHUTDOWN_TIMEOUT_MS);
 
 	chMtxLock(&lib_thd_mutex);
+	lib_stop_in_progress++;
 	lib_shutting_down = true;
 	chCondBroadcast(&lib_thd_cv);
 
@@ -1527,6 +1579,8 @@ void lispif_stop_lib(void) {
 		}
 		break;
 	}
+	lib_stop_in_progress--;
+	chCondBroadcast(&lib_thd_cv);
 	chMtxUnlock(&lib_thd_mutex);
 }
 
