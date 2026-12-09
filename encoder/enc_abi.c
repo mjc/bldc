@@ -57,15 +57,13 @@ bool enc_abi_init(ABI_config_t *cfg) {
 
 	// Interrupt on index pulse
 
-	// Connect EXTI Line to pin
-	SYSCFG_EXTILineConfig(cfg->exti_portsrc, cfg->exti_pinsrc);
-
-	// Configure and enable the EXTI Line
+	// Configure SYSCFG EXTICR + EXTI atomically against concurrent EXTI setup (e.g. IMU DRDY).
 	EXTI_InitStructure.EXTI_Line = cfg->exti_line;
 	EXTI_InitStructure.EXTI_Mode = EXTI_Mode_Interrupt;
 	EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Rising;
 	EXTI_InitStructure.EXTI_LineCmd = ENABLE;
 	chSysLock();
+	SYSCFG_EXTILineConfig(cfg->exti_portsrc, cfg->exti_pinsrc);
 	EXTI_Init(&EXTI_InitStructure);
 	chSysUnlock();
 
