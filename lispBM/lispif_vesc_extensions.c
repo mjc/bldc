@@ -3918,6 +3918,7 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 
 	int changed_mc = 0;
 	int changed_app = 0;
+	bool allocated_confs = false;
 
 	mc_configuration *mcconf = (mc_configuration*)mc_interface_get_configuration();
 	app_configuration *appconf = (app_configuration*)app_get_configuration();
@@ -4151,9 +4152,7 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 	}
 
 	// Unsafe changes that require reconfiguration.
-	bool alloced = false;
 	if (changed_mc == 0 && changed_app == 0) {
-		alloced = true;
 		mcconf = mempools_alloc_mcconf();
 		appconf = mempools_alloc_appconf();
 		if (!mcconf || !appconf) {
@@ -4161,6 +4160,7 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 			mempools_free_appconf(appconf);
 			return ENC_SYM_MERROR;
 		}
+		allocated_confs = true;
 		*mcconf = *mc_interface_get_configuration();
 		*appconf = *app_get_configuration();
 
@@ -4443,8 +4443,8 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 		res = ENC_SYM_TRUE;
 	}
 
-	// Also when the name matched nothing, so that the pool slots are not leaked
-	if (alloced) {
+	// Free only the temporary pool copies; active configuration pointers are not owned here.
+	if (allocated_confs) {
 		mempools_free_mcconf(mcconf);
 		mempools_free_appconf(appconf);
 	}
