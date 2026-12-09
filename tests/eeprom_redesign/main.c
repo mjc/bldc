@@ -338,6 +338,7 @@ static void test_power_loss_recovery_idempotent(void) {
 	/* Cut power after 1 (RECEIVE_DATA header) + 2*100 (100 variables) = 201 halfword programs */
 	g_fail_after_programs = 201;
 	CHECK(EE_Compact() == FLASH_ERROR_PROGRAM, "expected simulated power loss during EE_Compact");
+	CHECK(EE_HasPendingTransfer(), "mid-compact power loss must report pending transfer");
 	CHECK(EE_FLASH_READ16(PAGE0_BASE_ADDRESS) == VALID_PAGE, "PAGE0 must stay VALID_PAGE on mid-compact power loss");
 	CHECK(EE_FLASH_READ16(PAGE1_BASE_ADDRESS) == RECEIVE_DATA, "PAGE1 must be RECEIVE_DATA");
 
