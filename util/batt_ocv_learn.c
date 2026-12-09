@@ -24,6 +24,7 @@
 #include "batt_ocv_learn.h"
 #include "batt_soc.h"
 #include "utils_math.h"
+#include <float.h>
 #include <math.h>
 #include <string.h>
 
@@ -291,10 +292,11 @@ bool batt_ocv_learn_observe(batt_ocv_learn_state_t *st, float v_start_cell,
 	return true;
 }
 
-bool batt_ocv_learn_eval(const batt_ocv_learn_state_t *st, float v_cell,
-		batt_ocv_learn_eval_t *out) {
-	if (!st || !st->initialized || !out || st->cells <= 0 ||
-			st->q_usable <= 0.0f || !isfinite(v_cell)) {
+static bool compute_effective_bins(const batt_ocv_learn_state_t *st,
+		float *v_min_out, float *v_max_out, float q_eff_out[BATT_OCV_LEARN_BINS],
+		float *q_tot_out, float *cov_out, float *alpha_out) {
+	if (!st || !st->initialized || st->cells <= 0 ||
+			st->cells > INT16_MAX || st->q_usable <= 0.0f) {
 		return false;
 	}
 
@@ -306,15 +308,9 @@ bool batt_ocv_learn_eval(const batt_ocv_learn_state_t *st, float v_cell,
 
 	const float dv = (v_max_cell - v_min_cell) / (float)BATT_OCV_LEARN_BINS;
 	const float alpha = compute_eb_alpha(st, v_min_cell, v_max_cell, dv);
-	float v_clamped = v_cell;
-	utils_truncate_number(&v_clamped, v_min_cell, v_max_cell);
-
-	float q_rem = 0.0f;
 	float q_tot = 0.0f;
-	float e_rem_cell = 0.0f;
 	float e_tot_cell = 0.0f;
 	float cov_prior = 0.0f;
-
 	float bin_lo = v_min_cell;
 	for (int i = 0; i < BATT_OCV_LEARN_BINS; i++) {
 		const float bin_hi = bin_upper_edge(v_min_cell, v_max_cell, dv, i);
@@ -323,40 +319,254 @@ bool batt_ocv_learn_eval(const batt_ocv_learn_state_t *st, float v_cell,
 		const float q_prior = bin_prior_ah(st->type, st->q_usable,
 				v_min_cell, v_max_cell, dv, i, bin_lo);
 		const float q_eff = c_i * st->q[i] + (1.0f - c_i) * alpha * q_prior;
-
+		if (!isfinite(q_eff) || q_eff < 0.0f) {
+			return false;
+		}
+		if (q_eff_out) {
+			q_eff_out[i] = q_eff;
+		}
 		q_tot += q_eff;
 		e_tot_cell += q_eff * bin_mid;
 		cov_prior += c_i * q_prior;
+		bin_lo = bin_hi;
+	}
+
+	const float wh_tot = e_tot_cell * (float)st->cells;
+	if (!isfinite(q_tot) || q_tot <= 0.0f ||
+			!isfinite(e_tot_cell) || e_tot_cell <= 0.0f || !isfinite(wh_tot)) {
+		return false;
+	}
+
+	*v_min_out = v_min_cell;
+	*v_max_out = v_max_cell;
+	*q_tot_out = q_tot;
+	*cov_out = clamp_unit(cov_prior / st->q_usable);
+	*alpha_out = alpha;
+	return true;
+}
+
+static bool eval_bins_at_v(const float q_eff[BATT_OCV_LEARN_BINS],
+		float v_min_cell, float v_max_cell, int cells, float v_cell,
+		float *q_rem_out, float *q_tot_out, float *wh_rem_out, float *wh_tot_out) {
+	if (cells <= 0 || !isfinite(v_cell) ||
+			!isfinite(v_min_cell) || !isfinite(v_max_cell) || v_max_cell <= v_min_cell) {
+		return false;
+	}
+
+	const float dv = (v_max_cell - v_min_cell) / (float)BATT_OCV_LEARN_BINS;
+	float v_clamped = v_cell;
+	utils_truncate_number(&v_clamped, v_min_cell, v_max_cell);
+
+	float q_rem = 0.0f;
+	float q_tot = 0.0f;
+	float e_rem_cell = 0.0f;
+	float e_tot_cell = 0.0f;
+
+	float bin_lo = v_min_cell;
+	for (int i = 0; i < BATT_OCV_LEARN_BINS; i++) {
+		const float bin_hi = bin_upper_edge(v_min_cell, v_max_cell, dv, i);
+		const float bin_mid = 0.5f * (bin_lo + bin_hi);
+		const float q_i = q_eff[i];
+		if (!isfinite(q_i) || q_i < 0.0f) {
+			return false;
+		}
+
+		q_tot += q_i;
+		e_tot_cell += q_i * bin_mid;
 
 		if (v_clamped >= bin_hi) {
-			q_rem += q_eff;
-			e_rem_cell += q_eff * bin_mid;
+			q_rem += q_i;
+			e_rem_cell += q_i * bin_mid;
 		} else if (v_clamped > bin_lo) {
 			const float frac = clamp_unit((v_clamped - bin_lo) / (bin_hi - bin_lo));
 			const float partial_mid = bin_lo + 0.5f * frac * (bin_hi - bin_lo);
-			const float q_part = frac * q_eff;
+			const float q_part = frac * q_i;
 			q_rem += q_part;
 			e_rem_cell += q_part * partial_mid;
 		}
 		bin_lo = bin_hi;
 	}
 
-	const float n_cells = (float)st->cells;
+	const float n_cells = (float)cells;
 	const float wh_total = e_tot_cell * n_cells;
 	const float wh_rem = (e_rem_cell > 0.0f) ? (e_rem_cell * n_cells) : 0.0f;
 	if (q_tot <= 0.0f || e_tot_cell <= 0.0f || wh_total <= 0.0f ||
-			!isfinite(q_tot) || !isfinite(e_tot_cell) ||
-			!isfinite(wh_total) || !isfinite(wh_rem)) {
+			!isfinite(q_tot) || !isfinite(wh_total) || !isfinite(wh_rem)) {
+		return false;
+	}
+
+	*q_rem_out = q_rem;
+	*q_tot_out = q_tot;
+	*wh_rem_out = wh_rem;
+	*wh_tot_out = wh_total;
+	return true;
+}
+
+bool batt_ocv_learn_export_curve(const batt_ocv_learn_state_t *st, bool min_cov_gate,
+		batt_ocv_curve_t *out, batt_ocv_learn_eval_t *summary_out) {
+	if (summary_out) {
+		memset(summary_out, 0, sizeof(*summary_out));
+	}
+	float v_min = 0.0f;
+	float v_max = 0.0f;
+	float q_tot = 0.0f;
+	float cov = 0.0f;
+	float alpha = 1.0f;
+	float *q_dst = out ? out->q_eff : NULL;
+
+	if (!compute_effective_bins(st, &v_min, &v_max, q_dst, &q_tot, &cov, &alpha)) {
+		if (out) {
+			memset(out, 0, sizeof(*out));
+		}
+		return false;
+	}
+
+	const bool active = !st->pack_mismatch &&
+			(!min_cov_gate || (st->update_count > 0U && cov >= BATT_OCV_LEARN_ACTIVE_MIN_COV));
+	if (out) {
+		out->q_total_ah = q_tot;
+		out->ah_config = st->ah_config;
+		out->v_min_cell = v_min;
+		out->v_max_cell = v_max;
+		out->type = st->type;
+		out->cells = (int16_t)st->cells;
+		out->valid = active;
+	}
+	if (summary_out) {
+		summary_out->q_total_ah = q_tot;
+		summary_out->coverage = cov;
+		summary_out->alpha = alpha;
+		summary_out->pack_mismatch = st->pack_mismatch;
+	}
+	return active;
+}
+
+bool batt_ocv_curve_eval_v(const batt_ocv_curve_t *curve, BATTERY_TYPE type, int cells,
+		float v_cell, float *ah_soc_out, float *wh_level_out, float *wh_rem_out) {
+	if (!curve || !curve->valid || curve->type != type || cells <= 0 ||
+			(int)curve->cells != cells || !isfinite(curve->q_total_ah) ||
+			curve->q_total_ah <= 0.0f) {
+		return false;
+	}
+
+	float q_rem = 0.0f;
+	float q_tot = 0.0f;
+	float wh_rem = 0.0f;
+	float wh_tot = 0.0f;
+	if (!eval_bins_at_v(curve->q_eff, curve->v_min_cell, curve->v_max_cell,
+			cells, v_cell, &q_rem, &q_tot, &wh_rem, &wh_tot)) {
+		return false;
+	}
+
+	if (ah_soc_out) {
+		*ah_soc_out = clamp_unit(q_rem / q_tot);
+	}
+	if (wh_level_out) {
+		*wh_level_out = clamp_unit(wh_rem / wh_tot);
+	}
+	if (wh_rem_out) {
+		*wh_rem_out = wh_rem;
+	}
+	return true;
+}
+
+bool batt_ocv_curve_eval_soc(const batt_ocv_curve_t *curve, BATTERY_TYPE type, int cells,
+		float ah_soc, float ah_left, float *wh_level_out, float *wh_rem_out) {
+	if (!curve || !curve->valid || curve->type != type || cells <= 0 ||
+			(int)curve->cells != cells || !isfinite(curve->q_total_ah) ||
+			curve->q_total_ah <= 0.0f || !isfinite(ah_soc) ||
+			!isfinite(curve->v_min_cell) || !isfinite(curve->v_max_cell) ||
+			curve->v_max_cell <= curve->v_min_cell) {
+		return false;
+	}
+
+	const float dv = (curve->v_max_cell - curve->v_min_cell) / (float)BATT_OCV_LEARN_BINS;
+	const float soc_clamped = clamp_unit(ah_soc);
+	const float q_target = soc_clamped * curve->q_total_ah;
+	float q_accum = 0.0f;
+	float e_rem_cell = 0.0f;
+	float e_tot_cell = 0.0f;
+
+	float bin_lo = curve->v_min_cell;
+	for (int i = 0; i < BATT_OCV_LEARN_BINS; i++) {
+		const float bin_hi = bin_upper_edge(curve->v_min_cell, curve->v_max_cell, dv, i);
+		const float bin_mid = 0.5f * (bin_lo + bin_hi);
+		const float q_i = curve->q_eff[i];
+		if (!isfinite(q_i) || q_i < 0.0f) {
+			return false;
+		}
+		if (q_accum + q_i <= q_target) {
+			q_accum += q_i;
+			e_rem_cell += q_i * bin_mid;
+		} else if (q_accum < q_target && q_i > 0.0f) {
+			const float frac = clamp_unit((q_target - q_accum) / q_i);
+			const float partial_mid = bin_lo + 0.5f * frac * (bin_hi - bin_lo);
+			const float q_part = frac * q_i;
+			e_rem_cell += q_part * partial_mid;
+			q_accum += q_part;
+		}
+		e_tot_cell += q_i * bin_mid;
+		bin_lo = bin_hi;
+	}
+
+	const float wh_tot = e_tot_cell * (float)cells;
+	const float wh_rem_raw = e_rem_cell * (float)cells;
+	if (e_tot_cell <= 0.0f || !isfinite(e_tot_cell) || !isfinite(e_rem_cell) ||
+			!isfinite(wh_tot) || !isfinite(wh_rem_raw)) {
+		return false;
+	}
+
+	if (wh_level_out) {
+		*wh_level_out = clamp_unit(e_rem_cell / e_tot_cell);
+	}
+	if (wh_rem_out) {
+		float wh = 0.0f;
+		if (ah_left > 0.0f && isfinite(ah_left) && soc_clamped > 0.0f) {
+			float v_left_avg = (q_accum > 0.0f) ?
+					(e_rem_cell / q_accum) : curve->v_min_cell;
+			utils_truncate_number(&v_left_avg, curve->v_min_cell, curve->v_max_cell);
+			wh = ah_left * v_left_avg * (float)cells;
+			if (!isfinite(wh)) {
+				wh = FLT_MAX;
+			}
+		}
+		*wh_rem_out = (wh > 0.0f) ? wh : 0.0f;
+	}
+	return true;
+}
+
+bool batt_ocv_learn_eval(const batt_ocv_learn_state_t *st, float v_cell,
+		batt_ocv_learn_eval_t *out) {
+	if (!out) {
+		return false;
+	}
+
+	float v_min_cell = 0.0f;
+	float v_max_cell = 0.0f;
+	float q_tot = 0.0f;
+	float cov = 0.0f;
+	float alpha = 1.0f;
+	float q_eff[BATT_OCV_LEARN_BINS];
+	if (!compute_effective_bins(st, &v_min_cell, &v_max_cell, q_eff, &q_tot, &cov, &alpha)) {
+		return false;
+	}
+
+	float q_rem = 0.0f;
+	float q_tot_eval = 0.0f;
+	float wh_rem = 0.0f;
+	float wh_total = 0.0f;
+	if (!eval_bins_at_v(q_eff, v_min_cell, v_max_cell, st->cells, v_cell,
+			&q_rem, &q_tot_eval, &wh_rem, &wh_total)) {
 		return false;
 	}
 
 	out->q_rem_ah = q_rem;
-	out->q_total_ah = q_tot;
-	out->ah_soc = clamp_unit(q_rem / q_tot);
+	out->q_total_ah = q_tot_eval;
+	out->ah_soc = clamp_unit(q_rem / q_tot_eval);
 	out->wh_rem = wh_rem;
 	out->wh_total = wh_total;
-	out->wh_level = clamp_unit(e_rem_cell / e_tot_cell);
-	out->coverage = clamp_unit(cov_prior / st->q_usable);
+	out->wh_level = clamp_unit(wh_rem / wh_total);
+	out->coverage = cov;
 	out->alpha = alpha;
 	out->pack_mismatch = st->pack_mismatch;
 	return true;

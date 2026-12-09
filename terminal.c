@@ -121,6 +121,16 @@ static __attribute__((noinline)) void cmd_batt_soc(int argc, char **argv) {
 		commands_printf("Level raw  : %.1f %%", (double)(st.raw_level * 100.0f));
 		commands_printf("Level      : %.1f %% (%.1f Wh left)",
 				(double)(st.level * 100.0f), (double)st.wh_left);
+#if BATT_OCV_LEARN_ENABLE
+		commands_printf("OCV learn  : %s (%s, cov %.0f%%, %lu upd, %.2f / %.2f Ah%s)",
+				st.ocv_enabled ? "enabled" : "disabled",
+				st.ocv_pack_mismatch ? "PACK_MISMATCH" : (st.ocv_active ? "active" : "prior"),
+				(double)(st.ocv_coverage * 100.0f),
+				(unsigned long)st.ocv_updates,
+				(double)st.ocv_q_total_ah,
+				(double)st.ocv_q_usable_config_ah,
+				st.ocv_rest_qualified ? ", rest OK" : (st.ocv_collecting ? ", collecting" : ""));
+#endif
 		commands_printf("CAN peers  : %d / %d active",
 				st.can_active_peers, st.can_configured_peers);
 		bool any_peer = false;
@@ -219,14 +229,61 @@ static __attribute__((noinline)) void cmd_batt_soc(int argc, char **argv) {
 		} else {
 			commands_printf("Failed to save shared-pack CAN peer allowlist to EEPROM\n");
 		}
+#if BATT_OCV_LEARN_ENABLE
+	} else if ((argc == 2 || argc == 3) && strcmp(argv[1], "ocv") == 0 &&
+			(argc == 2 || strcmp(argv[2], "status") == 0)) {
+		mc_batt_soc_status_t st;
+		mc_interface_get_batt_soc_status(&st);
+		commands_printf("OCV learn  : %s (%s)",
+				st.ocv_enabled ? "enabled" : "disabled",
+				st.ocv_pack_mismatch ? "PACK_MISMATCH" : (st.ocv_active ? "active" : "prior"));
+		commands_printf("Coverage   : %.1f %% (%lu updates, %lu aborts, %s)",
+				(double)(st.ocv_coverage * 100.0f),
+				(unsigned long)st.ocv_updates,
+				(unsigned long)st.ocv_aborts,
+				st.ocv_rest_qualified ? "rest qualified" :
+				(st.ocv_collecting ? "in trip" : "idle"));
+		commands_printf("Capacity   : %.3f Ah learned vs %.3f Ah configured (alpha %.3f)",
+				(double)st.ocv_q_total_ah,
+				(double)st.ocv_q_usable_config_ah,
+				(double)st.ocv_alpha);
+		if (st.ocv_pack_mismatch) {
+			commands_printf("WARNING    : PACK_MISMATCH - model frozen until consistent rides or 'batt_soc ocv reset'\n");
+		} else {
+			commands_printf("");
+		}
+	} else if (argc == 3 && strcmp(argv[1], "ocv") == 0 && strcmp(argv[2], "enable") == 0) {
+		mc_interface_batt_ocv_set_enabled(true);
+		commands_printf("Adaptive OCV curve learning enabled\n");
+	} else if (argc == 3 && strcmp(argv[1], "ocv") == 0 && strcmp(argv[2], "disable") == 0) {
+		mc_interface_batt_ocv_set_enabled(false);
+		commands_printf("Adaptive OCV curve learning disabled (using stock curve)\n");
+	} else if (argc == 3 && strcmp(argv[1], "ocv") == 0 && strcmp(argv[2], "reset") == 0) {
+		mc_interface_batt_ocv_reset();
+		commands_printf("Adaptive OCV curve state reset to stock prior\n");
+#endif
 	} else {
-		commands_printf("Usage: batt_soc | batt_soc mode <voltage|esr|coulomb> | batt_soc reset | batt_soc set <0..100> | batt_soc esr reset|auto|set <mohm> | batt_soc can add|del <id> | batt_soc can clear|save\n");
+		commands_printf("Usage: batt_soc | batt_soc mode <voltage|esr|coulomb> | batt_soc reset | batt_soc set <0..100> | batt_soc esr reset|auto|set <mohm> | batt_soc can add|del <id> | batt_soc can clear|save"
+#if BATT_OCV_LEARN_ENABLE
+				" | batt_soc ocv status|enable|disable|reset"
+#endif
+				"\n");
 	}
 }
 
 static __attribute__((noinline)) void cmd_batt_soc_help(void) {
-	commands_printf("batt_soc [mode <voltage|esr|coulomb>|reset|set <0..100>|esr reset|auto|set <mohm>|can add|del <id>|clear|save]");
-	commands_printf("  Print battery SoC/ESR status, switch SoC mode, or configure ESR/CAN overrides.");
+	commands_printf("batt_soc [mode <voltage|esr|coulomb>|reset|set <0..100>|esr reset|auto|set <mohm>|can add|del <id>|clear|save"
+#if BATT_OCV_LEARN_ENABLE
+			"|ocv status|enable|disable|reset"
+#endif
+			"]");
+	commands_printf("  Print battery SoC/ESR status, switch SoC mode, or configure "
+#if BATT_OCV_LEARN_ENABLE
+			"ESR/CAN/OCV"
+#else
+			"ESR/CAN"
+#endif
+			" overrides.");
 }
 __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 	// Echo command so user can see what they previously ran
