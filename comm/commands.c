@@ -185,6 +185,22 @@ static void send_func_dummy(unsigned char *data, unsigned int len) {
 	(void)data; (void)len;
 }
 
+static void commands_reply_warning(
+		void(*reply_func)(unsigned char *data, unsigned int len),
+		const char *msg) {
+	if (!reply_func || !msg) {
+		return;
+	}
+	uint8_t send_buffer[64];
+	send_buffer[0] = COMM_PRINT;
+	int len = snprintf((char*)(send_buffer + 1), sizeof(send_buffer) - 1, "%s", msg);
+	if (len > 0) {
+		unsigned int total = (len < (int)(sizeof(send_buffer) - 1)) ?
+				(unsigned int)(len + 1) : (unsigned int)sizeof(send_buffer);
+		reply_func(send_buffer, total);
+	}
+}
+
 /**
  * Process a received buffer with commands and data.
  *
@@ -581,7 +597,7 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 				send_buffer[ind++] = packet_id;
 				reply_func(send_buffer, ind);
 			} else {
-				commands_printf("Warning: Could not store mcconf");
+				commands_reply_warning(reply_func, "Warning: Could not store mcconf");
 			}
 		} else {
 			commands_printf("Warning: Could not set mcconf due to wrong signature");
@@ -648,7 +664,7 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 				send_buffer[ind++] = packet_id;
 				reply_func(send_buffer, ind);
 			} else {
-				commands_printf("Warning: Could not store appconf");
+				commands_reply_warning(reply_func, "Warning: Could not store appconf");
 			}
 		} else {
 			commands_printf("Warning: Could not set appconf due to wrong signature");
