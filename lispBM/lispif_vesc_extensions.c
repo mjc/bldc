@@ -3807,6 +3807,7 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 
 	int changed_mc = 0;
 	int changed_app = 0;
+	bool allocated_confs = false;
 
 	mc_configuration *mcconf = (mc_configuration*)mc_interface_get_configuration();
 	app_configuration *appconf = (app_configuration*)app_get_configuration();
@@ -3997,6 +3998,7 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 			mempools_free_appconf(appconf);
 			return ENC_SYM_MERROR;
 		}
+		allocated_confs = true;
 		*mcconf = *mc_interface_get_configuration();
 		*appconf = *app_get_configuration();
 
@@ -4272,7 +4274,7 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 		res = ENC_SYM_TRUE;
 	}
 
-	if (changed_mc == 2 || changed_app == 2) {
+	if (allocated_confs) {
 		mempools_free_mcconf(mcconf);
 		mempools_free_appconf(appconf);
 	}
