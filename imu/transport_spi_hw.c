@@ -105,16 +105,6 @@ static void deinit(transport_t *t) {
 	spiStop(dev_of(t));
 }
 
-static const transport_interface_t spi_hw_interface = {
-	.name = "spi-hw",
-	.cpu_bound = false,
-	.max_sample_rate = max_sample_rate,
-	.read_reg = read_reg,
-	.write_reg = write_reg,
-	.recover = NULL,
-	.deinit = deinit,
-};
-
 // CR1.BR field value (0-7) for the fastest prescaler whose SPI clock does not
 // exceed bus_hz (0 = SPI_HW_DEFAULT_HZ). SPI clock = pclk / 2^(br + 1).
 static uint8_t hz_to_cr1br(SPIDriver *spid, uint32_t bus_hz) {
@@ -141,6 +131,36 @@ static uint8_t hz_to_cr1br(SPIDriver *spid, uint32_t bus_hz) {
 	return 7; // equals prescaler /256
 }
 
+static uint16_t make_cr1(SPIDriver *spid, uint32_t bus_hz) {
+	return (uint16_t)((hz_to_cr1br(spid, bus_hz) << 3) | SPI_MODE_3 | SPI_DATASIZE_8BIT);
+}
+
+static void cap_speed(transport_t *t, uint32_t max_hz) {
+	SPIDriver *spid = dev_of(t);
+	uint32_t max_bus_hz = t->bus.spi_hw.max_bus_hz;
+	uint32_t target_hz = (max_hz == 0 || max_hz >= max_bus_hz) ? max_bus_hz : max_hz;
+	uint16_t cr1 = make_cr1(spid, target_hz);
+
+	spiAcquireBus(spid);
+	if (t->bus.spi_hw.cfg.cr1 != cr1) {
+		t->bus.spi_hw.cfg.cr1 = cr1;
+		spiStart(spid, &t->bus.spi_hw.cfg);
+	}
+	spiReleaseBus(spid);
+}
+
+static const transport_interface_t spi_hw_interface = {
+	.name = "spi-hw",
+	.cpu_bound = false,
+	.is_spi = true,
+	.max_sample_rate = max_sample_rate,
+	.read_reg = read_reg,
+	.write_reg = write_reg,
+	.cap_speed = cap_speed,
+	.recover = NULL,
+	.deinit = deinit,
+};
+
 void transport_spi_hw_init(transport_t *t, SPIDriver *spid, uint32_t af,
 		stm32_gpio_t *nss_gpio, uint8_t nss_pin, stm32_gpio_t *sck_gpio, uint8_t sck_pin,
 		stm32_gpio_t *mosi_gpio, uint8_t mosi_pin, stm32_gpio_t *miso_gpio, uint8_t miso_pin,
@@ -157,9 +177,11 @@ void transport_spi_hw_init(transport_t *t, SPIDriver *spid, uint32_t af,
 	palSetPadMode(miso_gpio, miso_pin,
 			PAL_MODE_ALTERNATE(af) | PAL_STM32_OSPEED_HIGHEST | PAL_STM32_PUDR_FLOATING);
 
+	uint32_t effective_hz = bus_hz ? bus_hz : SPI_HW_DEFAULT_HZ;
+	t->bus.spi_hw.max_bus_hz = effective_hz;
 	t->bus.spi_hw.cfg = (SPIConfig){
 		NULL, nss_gpio, nss_pin,
-		(uint16_t)((hz_to_cr1br(spid, bus_hz) << 3) | SPI_MODE_3 | SPI_DATASIZE_8BIT)
+		make_cr1(spid, effective_hz)
 	};
 	spid->err_cb = spi_err_cb;
 	spiStart(spid, &t->bus.spi_hw.cfg);

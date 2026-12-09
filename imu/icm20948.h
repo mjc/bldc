@@ -29,9 +29,14 @@ imu_device_t icm20948_device(transport_t *transport);
 #define ICM20948_BANK_SEL						0x7F
 
 // Bank 0 registers
+#define ICM20948_WHO_AM_I						0x00
+#define ICM20948_USER_CTRL						0x03
 #define ICM20948_PWR_MGMT_1						0x06
 #define ICM20948_PIN_CFG						0x0F
 #define ICM20948_ACCEL_XOUT_H					0x2D
+
+#define ICM20948_WHO_AM_I_VAL					0xEA
+#define ICM20948_USER_CTRL_I2C_IF_DIS			0x10
 
 // Bank 2 registers
 #define ICM20948_ACCEL_CONFIG					0x14
