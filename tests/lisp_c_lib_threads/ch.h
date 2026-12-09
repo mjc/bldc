@@ -63,6 +63,7 @@ typedef struct {
 
 extern _Thread_local mutex_t *test_locked_mtx;
 extern _Thread_local bool test_in_isr;
+extern void (*test_cond_wait_enter_hook)(condition_variable_t *cp);
 
 static inline void chMtxObjectInit(mutex_t *mp) {
 	pthread_mutex_init(&mp->mtx, NULL);
@@ -90,6 +91,9 @@ static inline msg_t chCondWait(condition_variable_t *cp) {
 	assert(!test_in_isr && "chCondWait is illegal in ISR context");
 	mutex_t *mp = test_locked_mtx;
 	assert(mp != NULL);
+	if (test_cond_wait_enter_hook) {
+		test_cond_wait_enter_hook(cp);
+	}
 	pthread_cond_wait(&cp->cv, &mp->mtx);
 	test_locked_mtx = mp;
 	return MSG_OK;
@@ -100,6 +104,9 @@ static inline msg_t chCondWaitTimeout(condition_variable_t *cp, systime_t time) 
 	assert(time != TIME_IMMEDIATE);
 	mutex_t *mp = test_locked_mtx;
 	assert(mp != NULL);
+	if (test_cond_wait_enter_hook) {
+		test_cond_wait_enter_hook(cp);
+	}
 	struct timespec ts;
 	clock_gettime(CLOCK_REALTIME, &ts);
 	uint64_t add_ns = (uint64_t)time * (1000000000ULL / CH_CFG_ST_FREQUENCY);
