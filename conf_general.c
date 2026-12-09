@@ -176,6 +176,7 @@ static bool conf_general_enter_flash_maintenance(void) {
 	mc_interface_release_motor_override_both();
 
 	if (!mc_interface_wait_for_motor_release_both(3.0)) {
+		mc_interface_ignore_input_both(100);
 		timeout_wdt_maintenance_release();
 		return false;
 	}
