@@ -964,11 +964,15 @@ void mc_interface_release_motor_override(void) {
 	switch (motor_now()->m_conf.motor_type) {
 	case MOTOR_TYPE_BLDC:
 	case MOTOR_TYPE_DC:
-		mcpwm_release_motor();
+		if (mcpwm_init_done()) {
+			mcpwm_release_motor();
+		}
 		break;
 
 	case MOTOR_TYPE_FOC:
-		mcpwm_foc_release_motor();
+		if (mcpwm_foc_init_done()) {
+			mcpwm_foc_release_motor();
+		}
 		break;
 
 	default:
