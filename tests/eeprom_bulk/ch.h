@@ -26,6 +26,10 @@ typedef struct {
 #define chThdSleep(t)				((void)(t))
 #define chThdSleepMilliseconds(ms)	((void)(ms))
 
+static inline systime_t chVTGetSystemTimeX(void) {
+	return 0;
+}
+
 #define MUTEX_DECL(name)			mutex_t name = { PTHREAD_MUTEX_INITIALIZER, 0 }
 void chMtxLock(mutex_t *mp);
 void chMtxUnlock(mutex_t *mp);

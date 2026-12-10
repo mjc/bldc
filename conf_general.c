@@ -17,7 +17,9 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
     */
 
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize ("Os")
+#endif
 
 #include "conf_general.h"
 #include "ch.h"
@@ -45,8 +47,13 @@
 
 #ifdef NO_STM32
 #define CONF_TEXT2
+#define CONF_RAM4
+#if defined(__APPLE__)
+#define sincosf(x, s, c) __sincosf((x), (s), (c))
+#endif
 #else
 #define CONF_TEXT2 __attribute__((section(".text2")))
+#define CONF_RAM4 __attribute__((section(".ram4")))
 #endif
 
 //#define TEST_BAD_MC_CRC
@@ -62,7 +69,7 @@
 
 // Global variables
 bool conf_general_permanent_nrf_found = false;
-__attribute__((section(".ram4"))) volatile backup_data g_backup;
+CONF_RAM4 volatile backup_data g_backup;
 
 #ifdef HW_HAS_DUAL_MOTORS
 // Cache only the rates in valid EEPROM records. A live timer change can
@@ -160,27 +167,29 @@ uint16_t VirtAddVar(uint16_t ind) {
 	return 0;
 }
 
-__attribute__((section(".text2"))) void conf_general_init(void) {
+CONF_TEXT2 void conf_general_init(void) {
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 	eeprom_dcache_suspend();
-	EE_Init();
+	uint16_t ee_init_status = EE_Init();
 	eeprom_dcache_resume();
 	FLASH_Lock();
 
 	// Read backup data into static staging buffer to avoid overflowing main()'s 1024 B stack.
-	bool is_ok = true;
+	bool is_ok = (ee_init_status == FLASH_COMPLETE);
 	uint8_t *data_addr = (uint8_t*)&m_backup_staging;
 	uint16_t var;
 
-	for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
-		if (EE_ReadVariable(EEPROM_BASE_BACKUP + i, &var) == 0) {
-			data_addr[2 * i] = (var >> 8) & 0xFF;
-			data_addr[2 * i + 1] = var & 0xFF;
-		} else {
-			is_ok = false;
-			break;
+	if (is_ok) {
+		for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
+			if (EE_ReadVariable(EEPROM_BASE_BACKUP + i, &var) == 0) {
+				data_addr[2 * i] = (var >> 8) & 0xFF;
+				data_addr[2 * i + 1] = var & 0xFF;
+			} else {
+				is_ok = false;
+				break;
+			}
 		}
 	}
 
@@ -431,7 +440,7 @@ static bool store_eeprom_vars(const eeprom_var *values, int start_address, size_
  * @param conf
  * A pointer to a app_configuration struct to write the read configuration to.
  */
-__attribute__((section(".text2"))) void conf_general_read_app_configuration(app_configuration *conf) {
+CONF_TEXT2 void conf_general_read_app_configuration(app_configuration *conf) {
 	bool is_ok = true;
 	uint8_t *conf_addr = (uint8_t*)conf;
 	uint16_t var;
@@ -520,7 +529,7 @@ CONF_TEXT2 bool conf_general_store_app_configuration(app_configuration *conf) {
  * @param conf
  * A pointer to a mc_configuration struct to write the read configuration to.
  */
-__attribute__((section(".text2"))) void conf_general_read_mc_configuration(mc_configuration *conf, bool is_motor_2) {
+CONF_TEXT2 void conf_general_read_mc_configuration(mc_configuration *conf, bool is_motor_2) {
 	bool is_ok = true;
 	uint8_t *conf_addr = (uint8_t*)conf;
 	uint16_t var;
@@ -556,7 +565,7 @@ __attribute__((section(".text2"))) void conf_general_read_mc_configuration(mc_co
 #endif
 }
 
-__attribute__((section(".text2"))) static bool write_mc_configuration(mc_configuration *conf, bool is_motor_2) {
+CONF_TEXT2 static bool write_mc_configuration(mc_configuration *conf, bool is_motor_2) {
 	bool is_ok = true;
 	uint8_t *conf_addr = (uint8_t*)conf;
 	unsigned int base = is_motor_2 ? EEPROM_BASE_MCCONF_2 : EEPROM_BASE_MCCONF;
@@ -585,7 +594,7 @@ __attribute__((section(".text2"))) static bool write_mc_configuration(mc_configu
  * @param conf
  * A pointer to the configuration that should be stored.
  */
-__attribute__((section(".text2"))) bool conf_general_store_mc_configuration(mc_configuration *conf, bool is_motor_2) {
+CONF_TEXT2 bool conf_general_store_mc_configuration(mc_configuration *conf, bool is_motor_2) {
 	if (!eeprom_lock()) {
 		return false;
 	}
@@ -614,7 +623,7 @@ __attribute__((section(".text2"))) bool conf_general_store_mc_configuration(mc_c
 }
 
 /* Calculate DTG register */
-__attribute__((section(".text2"))) uint8_t conf_general_calculate_deadtime(float deadtime_ns, float core_clock_freq) {
+CONF_TEXT2 uint8_t conf_general_calculate_deadtime(float deadtime_ns, float core_clock_freq) {
 	uint8_t DTG = 0;
 	float timebase = 1.0 / (core_clock_freq / 1000000.0) * 1000.0;
 
@@ -808,7 +817,7 @@ static __attribute__((noinline)) int measure_coasting_flux(float *linkage_undriv
  * @return
  * Fault code
  */
-__attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloop(float current, float duty,
+CONF_TEXT2 int conf_general_measure_flux_linkage_openloop(float current, float duty,
 		float erpm_per_sec, float res, float ind, float *linkage,
 		float *linkage_undriven, float *undriven_samples, bool *result,
 		float *enc_offset, float *enc_ratio, bool *enc_inverted) {
@@ -1094,7 +1103,7 @@ release:
 // The .text2 sector has no room for this and the next function on
 // two-motor controllers.
 #ifndef HW_HAS_DUAL_MOTORS
-__attribute__((section(".text2")))
+CONF_TEXT2
 #endif
 int conf_general_autodetect_apply_sensors_foc(float current,
 											  bool store_mcconf_on_success, bool send_mcconf_on_success, int *result) {
@@ -1271,7 +1280,7 @@ int conf_general_autodetect_apply_sensors_foc(float current,
 }
 
 #ifndef HW_HAS_DUAL_MOTORS
-__attribute__((section(".text2")))
+CONF_TEXT2
 #endif
 void conf_general_calc_apply_foc_cc_kp_ki_gain(mc_configuration *mcconf, float tc) {
 	float r = mcconf->foc_motor_r;
@@ -1289,7 +1298,7 @@ void conf_general_calc_apply_foc_cc_kp_ki_gain(mc_configuration *mcconf, float t
 	mcconf->foc_observer_gain = gain * 1e6;
 }
 
-__attribute__((section(".text2"))) static int measure_r_l_imax(float current_min, float current_max,
+CONF_TEXT2 static int measure_r_l_imax(float current_min, float current_max,
 							float max_power_loss, float *r, float *l, float *ld_lq_diff, float *i_max) {
 	float current_start = current_max / 50;
 	if (current_start < (current_min * 1.1)) {

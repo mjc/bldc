@@ -31,8 +31,18 @@ typedef struct {
 } PWR_TypeDef;
 
 typedef struct {
-	uint32_t CR1;
+	volatile uint32_t CR1;
+	uint32_t reserved0[8];
+	volatile uint32_t CNT;
+	uint32_t reserved1[3];
+	volatile uint32_t CCR1;
+	volatile uint32_t CCR2;
+	volatile uint32_t CCR3;
 } TIM_TypeDef;
+
+#define TIM_CR1_UDIS			0x00000002U
+extern TIM_TypeDef test_tim5;
+#define TIM5					(&test_tim5)
 
 #define assert_param(expr)		((void)(expr))
 

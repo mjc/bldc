@@ -24,16 +24,11 @@ bool test_c_if_native_capability_store(bool populate_bulk, const uint32_t *raw_v
 #define TEST_SIM_PAGE_CAP			600U
 
 typedef enum {
-	OP_MTX_LOCK = 1,
-	OP_MTX_UNLOCK,
-	OP_IGNORE_7000,
-	OP_IGNORE_100,
-	OP_RELEASE_OVERRIDE,
-	OP_WAIT_RELEASE,
-	OP_SYS_LOCK,
-	OP_SYS_UNLOCK,
-	OP_IWDT_SLOWEST,
-	OP_IWDT_RESTORE,
+	OP_FLASH_MTX_LOCK = 1,
+	OP_FLASH_MTX_UNLOCK,
+	OP_TIMEOUT_FLASH_LOCK_FAIL,
+	OP_TIMEOUT_FLASH_LOCK,
+	OP_TIMEOUT_FLASH_UNLOCK_100,
 	OP_FLASH_UNLOCK,
 	OP_FLASH_CLEAR,
 	OP_DCACHE_DISABLE,
@@ -50,6 +45,7 @@ typedef struct {
 
 PWR_TypeDef test_pwr = {0};
 FLASH_TypeDef test_flash = {0};
+TIM_TypeDef test_tim5 = {0};
 volatile uint16_t ADC_Value[HW_ADC_CHANNELS] = {0};
 
 static struct {
@@ -64,28 +60,18 @@ static struct {
 	sim_ee_record_t page_log[2][TEST_SIM_PAGE_CAP];
 	int page_transfers;
 
-	bool motor_release_ok;
-	int simulated_wait_ms;
-	int ignore_remaining_ms;
-	int min_ignore_during_wait;
-
+	bool flash_lock_ok;
+	bool flash_locked;
 	bool flash_unlocked;
-	bool iwdt_slow_mode;
-	int sys_lock_depth;
+	int last_unlock_ignore_ms;
 
 	int fail_write_call_index; // 1-based; 0 = never fail
 	uint16_t fail_write_status;
+	uint16_t force_ee_init_status;
 
-	int mtx_lock_calls;
-	int mtx_unlock_calls;
-	int ignore_7000_calls;
-	int ignore_100_calls;
-	int release_override_calls;
-	int wait_release_calls;
-	int sys_lock_calls;
-	int sys_unlock_calls;
-	int iwdt_slowest_calls;
-	int iwdt_restore_calls;
+	int timeout_lock_calls;
+	int timeout_lock_fail_calls;
+	int timeout_unlock_calls;
 	int flash_unlock_calls;
 	int flash_clear_calls;
 	int flash_lock_calls;
@@ -104,40 +90,35 @@ static struct {
 	size_t op_count;
 
 	// Concurrency / contention observation
+	pthread_mutex_t flash_mtx;
 	bool track_concurrency;
 	int active_maintenance_callers;
 	pthread_t active_owner;
-	bool use_wait_barrier;
-	bool flip_release_ok_after_first;
+	bool use_lock_barrier;
+	bool flip_lock_ok_after_first;
 	int write_sleep_us;
 	pthread_mutex_t sync_mtx;
 	pthread_cond_t sync_cond;
-	bool wait_entered;
-	bool release_wait_barrier;
+	bool lock_entered;
+	bool release_lock_barrier;
 } mock;
 
 static void mock_reset(void) {
 	memset(&mock, 0, sizeof(mock));
 	test_flash.ACR = FLASH_ACR_DCEN;
-	mock.motor_release_ok = true;
+	mock.flash_lock_ok = true;
 	mock.fail_write_status = FLASH_ERROR_PROGRAM;
+	mock.force_ee_init_status = FLASH_COMPLETE;
 	mock.sim_page_cap = TEST_SIM_PAGE_CAP;
-	mock.min_ignore_during_wait = INT_MAX;
+	pthread_mutex_init(&mock.flash_mtx, NULL);
 	pthread_mutex_init(&mock.sync_mtx, NULL);
 	pthread_cond_init(&mock.sync_cond, NULL);
 }
 
 static void mock_reset_counters(void) {
-	mock.mtx_lock_calls = 0;
-	mock.mtx_unlock_calls = 0;
-	mock.ignore_7000_calls = 0;
-	mock.ignore_100_calls = 0;
-	mock.release_override_calls = 0;
-	mock.wait_release_calls = 0;
-	mock.sys_lock_calls = 0;
-	mock.sys_unlock_calls = 0;
-	mock.iwdt_slowest_calls = 0;
-	mock.iwdt_restore_calls = 0;
+	mock.timeout_lock_calls = 0;
+	mock.timeout_lock_fail_calls = 0;
+	mock.timeout_unlock_calls = 0;
 	mock.flash_unlock_calls = 0;
 	mock.flash_clear_calls = 0;
 	mock.flash_lock_calls = 0;
@@ -149,7 +130,7 @@ static void mock_reset_counters(void) {
 	mock.ee_read_calls = 0;
 	mock.written_count = 0;
 	mock.op_count = 0;
-	mock.min_ignore_during_wait = INT_MAX;
+	mock.last_unlock_ignore_ms = -1;
 }
 
 static void record_op(test_op_t op) {
@@ -211,118 +192,74 @@ static uint16_t sim_page_write(uint16_t virt, uint16_t data) {
 }
 
 // Hardware / RTOS stubs exercised by conf_general.c EEPROM paths
-void chMtxLock(mutex_t *mp) {
-	assert(mp != NULL);
-	int rc = pthread_mutex_lock(&mp->mtx);
+bool timeout_flash_lock(void) {
+	int rc = pthread_mutex_lock(&mock.flash_mtx);
 	assert(rc == 0);
-	assert(mp->locked == 0);
-	mp->locked = 1;
+	assert(!mock.flash_locked);
+	mock.flash_locked = true;
 
 	if (mock.track_concurrency) {
 		assert(mock.active_maintenance_callers == 0);
 		mock.active_maintenance_callers = 1;
 		mock.active_owner = pthread_self();
 	}
-	mock.mtx_lock_calls++;
-	record_op(OP_MTX_LOCK);
-}
+	mock.timeout_lock_calls++;
+	record_op(OP_FLASH_MTX_LOCK);
 
-void chMtxUnlock(mutex_t *mp) {
-	assert(mp != NULL);
-	assert_sole_owner();
-	assert(mp->locked == 1);
-	mock.mtx_unlock_calls++;
-	record_op(OP_MTX_UNLOCK);
-
-	if (mock.track_concurrency) {
-		mock.active_maintenance_callers = 0;
-	}
-	mp->locked = 0;
-	int rc = pthread_mutex_unlock(&mp->mtx);
-	assert(rc == 0);
-}
-
-void mc_interface_ignore_input_both(int time_ms) {
-	assert_sole_owner();
-	mock.ignore_remaining_ms = time_ms;
-	if (time_ms == 7000) {
-		mock.ignore_7000_calls++;
-		record_op(OP_IGNORE_7000);
-	} else if (time_ms == 100) {
-		mock.ignore_100_calls++;
-		record_op(OP_IGNORE_100);
-	} else {
-		assert(0 && "unexpected ignore_input_both duration");
-	}
-}
-
-void mc_interface_release_motor_override_both(void) {
-	assert_sole_owner();
-	mock.release_override_calls++;
-	record_op(OP_RELEASE_OVERRIDE);
-}
-
-bool mc_interface_wait_for_motor_release_both(float timeout) {
-	assert_sole_owner();
-	assert(timeout == 3.0f);
-	mock.wait_release_calls++;
-	record_op(OP_WAIT_RELEASE);
-
-	if (mock.use_wait_barrier) {
+	if (mock.use_lock_barrier) {
 		pthread_mutex_lock(&mock.sync_mtx);
-		if (mock.use_wait_barrier) {
-			mock.use_wait_barrier = false;
-			mock.wait_entered = true;
+		if (mock.use_lock_barrier) {
+			mock.use_lock_barrier = false;
+			mock.lock_entered = true;
 			pthread_cond_broadcast(&mock.sync_cond);
-			while (!mock.release_wait_barrier) {
+			while (!mock.release_lock_barrier) {
 				pthread_cond_wait(&mock.sync_cond, &mock.sync_mtx);
 			}
 		}
 		pthread_mutex_unlock(&mock.sync_mtx);
 	}
 
-	if (mock.simulated_wait_ms > 0) {
-		mock.ignore_remaining_ms -= mock.simulated_wait_ms;
-		if (mock.ignore_remaining_ms < mock.min_ignore_during_wait) {
-			mock.min_ignore_during_wait = mock.ignore_remaining_ms;
+	bool ok = mock.flash_lock_ok;
+	if (mock.flip_lock_ok_after_first && !ok) {
+		mock.flash_lock_ok = true;
+	}
+
+	if (!ok) {
+		mock.timeout_lock_fail_calls++;
+		record_op(OP_TIMEOUT_FLASH_LOCK_FAIL);
+		if (mock.track_concurrency) {
+			mock.active_maintenance_callers = 0;
 		}
+		mock.flash_locked = false;
+		record_op(OP_FLASH_MTX_UNLOCK);
+		rc = pthread_mutex_unlock(&mock.flash_mtx);
+		assert(rc == 0);
+		return false;
 	}
 
-	bool ok = mock.motor_release_ok;
-	if (mock.flip_release_ok_after_first && !ok) {
-		mock.motor_release_ok = true;
+	assert(!mock.flash_unlocked);
+	mock.flash_unlocked = true;
+	record_op(OP_TIMEOUT_FLASH_LOCK);
+	return true;
+}
+
+void timeout_flash_unlock(int ignore_ms) {
+	assert_sole_owner();
+	assert(mock.flash_locked);
+	assert(mock.flash_unlocked);
+	assert(ignore_ms == 100);
+	mock.last_unlock_ignore_ms = ignore_ms;
+	mock.flash_unlocked = false;
+	mock.timeout_unlock_calls++;
+	record_op(OP_TIMEOUT_FLASH_UNLOCK_100);
+
+	if (mock.track_concurrency) {
+		mock.active_maintenance_callers = 0;
 	}
-	return ok;
-}
-
-void utils_sys_lock_cnt(void) {
-	assert_sole_owner();
-	mock.sys_lock_depth++;
-	mock.sys_lock_calls++;
-	record_op(OP_SYS_LOCK);
-}
-
-void utils_sys_unlock_cnt(void) {
-	assert_sole_owner();
-	assert(mock.sys_lock_depth > 0);
-	mock.sys_lock_depth--;
-	mock.sys_unlock_calls++;
-	record_op(OP_SYS_UNLOCK);
-}
-
-void timeout_configure_IWDT_slowest(void) {
-	assert_sole_owner();
-	mock.iwdt_slow_mode = true;
-	mock.iwdt_slowest_calls++;
-	record_op(OP_IWDT_SLOWEST);
-}
-
-void timeout_configure_IWDT(void) {
-	assert_sole_owner();
-	assert(mock.iwdt_slow_mode);
-	mock.iwdt_slow_mode = false;
-	mock.iwdt_restore_calls++;
-	record_op(OP_IWDT_RESTORE);
+	mock.flash_locked = false;
+	record_op(OP_FLASH_MTX_UNLOCK);
+	int rc = pthread_mutex_unlock(&mock.flash_mtx);
+	assert(rc == 0);
 }
 
 void FLASH_Unlock(void) {
@@ -383,7 +320,7 @@ uint16_t EE_Init(void) {
 	assert((test_flash.ACR & FLASH_ACR_DCEN) == 0U);
 	assert((test_flash.ACR & FLASH_ACR_DCRST) == 0U);
 	mock.ee_init_calls++;
-	return FLASH_COMPLETE;
+	return mock.force_ee_init_status;
 }
 
 uint16_t EE_ReadVariable(uint16_t VirtAddress, uint16_t *Data) {
@@ -404,15 +341,14 @@ uint16_t EE_WriteVariable(uint16_t VirtAddress, uint16_t Data) {
 	assert_sole_owner();
 	assert(VirtAddress < TEST_VIRT_SLOTS);
 	assert(mock.flash_unlocked);
+	assert(mock.flash_locked);
 	assert((test_flash.ACR & FLASH_ACR_DCEN) == 0U);
 	assert((test_flash.ACR & FLASH_ACR_DCRST) == 0U);
-	assert(mock.iwdt_slow_mode);
-	assert(mock.sys_lock_depth == 1);
-	assert(mock.ignore_remaining_ms == 7000);
 
 	if (mock.write_sleep_us > 0) {
 		usleep((useconds_t)mock.write_sleep_us);
-		assert(mock.ignore_remaining_ms == 7000);
+		assert(mock.flash_locked);
+		assert(mock.flash_unlocked);
 	}
 
 	mock.ee_write_calls++;
@@ -470,16 +406,9 @@ bool test_host_store_bulk_u32(const uint32_t *raw_vals, int start_address, size_
 }
 
 static void assert_zero_maintenance_calls(void) {
-	assert(mock.mtx_lock_calls == 0);
-	assert(mock.mtx_unlock_calls == 0);
-	assert(mock.ignore_7000_calls == 0);
-	assert(mock.ignore_100_calls == 0);
-	assert(mock.release_override_calls == 0);
-	assert(mock.wait_release_calls == 0);
-	assert(mock.sys_lock_calls == 0);
-	assert(mock.sys_unlock_calls == 0);
-	assert(mock.iwdt_slowest_calls == 0);
-	assert(mock.iwdt_restore_calls == 0);
+	assert(mock.timeout_lock_calls == 0);
+	assert(mock.timeout_lock_fail_calls == 0);
+	assert(mock.timeout_unlock_calls == 0);
 	assert(mock.flash_unlock_calls == 0);
 	assert(mock.flash_clear_calls == 0);
 	assert(mock.flash_lock_calls == 0);
@@ -487,59 +416,37 @@ static void assert_zero_maintenance_calls(void) {
 	assert(mock.dcache_enable_calls == 0);
 	assert(mock.dcache_reset_calls == 0);
 	assert(mock.ee_write_calls == 0);
-	assert(mock.sys_lock_depth == 0);
+	assert(!mock.flash_locked);
 	assert(!mock.flash_unlocked);
-	assert(!mock.iwdt_slow_mode);
 }
 
 static size_t assert_cycle_at(size_t start, int expected_writes) {
-	assert(start + (size_t)(18 + expected_writes) <= mock.op_count);
-	assert(mock.ops[start + 0] == OP_MTX_LOCK);
-	assert(mock.ops[start + 1] == OP_IGNORE_7000);
-	assert(mock.ops[start + 2] == OP_RELEASE_OVERRIDE);
-	assert(mock.ops[start + 3] == OP_WAIT_RELEASE);
-	assert(mock.ops[start + 4] == OP_IGNORE_7000);
-	assert(mock.ops[start + 5] == OP_SYS_LOCK);
-	assert(mock.ops[start + 6] == OP_IWDT_SLOWEST);
-	assert(mock.ops[start + 7] == OP_FLASH_UNLOCK);
-	assert(mock.ops[start + 8] == OP_FLASH_CLEAR);
-	assert(mock.ops[start + 9] == OP_DCACHE_DISABLE);
-	assert(mock.ops[start + 10] == OP_DCACHE_RESET);
+	assert(start + (size_t)(7 + expected_writes) <= mock.op_count);
+	assert(mock.ops[start + 0] == OP_FLASH_MTX_LOCK);
+	assert(mock.ops[start + 1] == OP_TIMEOUT_FLASH_LOCK);
+	assert(mock.ops[start + 2] == OP_DCACHE_DISABLE);
+	assert(mock.ops[start + 3] == OP_DCACHE_RESET);
 	for (int i = 0; i < expected_writes; i++) {
-		assert(mock.ops[start + 11 + (size_t)i] == OP_EE_WRITE);
+		assert(mock.ops[start + 4 + (size_t)i] == OP_EE_WRITE);
 	}
-	assert(mock.ops[start + 11 + (size_t)expected_writes] == OP_DCACHE_RESET);
-	assert(mock.ops[start + 12 + (size_t)expected_writes] == OP_DCACHE_ENABLE);
-	assert(mock.ops[start + 13 + (size_t)expected_writes] == OP_FLASH_LOCK);
-	assert(mock.ops[start + 14 + (size_t)expected_writes] == OP_IWDT_RESTORE);
-	assert(mock.ops[start + 15 + (size_t)expected_writes] == OP_IGNORE_100);
-	assert(mock.ops[start + 16 + (size_t)expected_writes] == OP_SYS_UNLOCK);
-	assert(mock.ops[start + 17 + (size_t)expected_writes] == OP_MTX_UNLOCK);
-	return start + (size_t)(18 + expected_writes);
+	assert(mock.ops[start + 4 + (size_t)expected_writes] == OP_DCACHE_RESET);
+	assert(mock.ops[start + 5 + (size_t)expected_writes] == OP_DCACHE_ENABLE);
+	assert(mock.ops[start + 6 + (size_t)expected_writes] == OP_TIMEOUT_FLASH_UNLOCK_100);
+	assert(mock.ops[start + 7 + (size_t)expected_writes] == OP_FLASH_MTX_UNLOCK);
+	return start + (size_t)(8 + expected_writes);
 }
 
 static void assert_single_maintenance_cycle(int expected_writes) {
-	assert(mock.mtx_lock_calls == 1);
-	assert(mock.mtx_unlock_calls == 1);
-	assert(mock.ignore_7000_calls == 2);
-	assert(mock.release_override_calls == 1);
-	assert(mock.wait_release_calls == 1);
-	assert(mock.sys_lock_calls == 1);
-	assert(mock.iwdt_slowest_calls == 1);
-	assert(mock.flash_unlock_calls == 1);
-	assert(mock.flash_clear_calls == 1);
+	assert(mock.timeout_lock_calls == 1);
+	assert(mock.timeout_lock_fail_calls == 0);
+	assert(mock.timeout_unlock_calls == 1);
 	assert(mock.dcache_disable_calls == 1);
 	assert(mock.dcache_enable_calls == 1);
 	assert(mock.dcache_reset_calls == 2);
 	assert(mock.ee_write_calls == expected_writes);
-	assert(mock.flash_lock_calls == 1);
-	assert(mock.iwdt_restore_calls == 1);
-	assert(mock.ignore_100_calls == 1);
-	assert(mock.sys_unlock_calls == 1);
-	assert(mock.sys_lock_depth == 0);
+	assert(!mock.flash_locked);
 	assert(!mock.flash_unlocked);
-	assert(!mock.iwdt_slow_mode);
-	assert(mock.ignore_remaining_ms == 100);
+	assert(mock.last_unlock_ignore_ms == 100);
 	assert(test_flash.ACR == FLASH_ACR_DCEN);
 
 	size_t end = assert_cycle_at(0, expected_writes);
@@ -734,61 +641,43 @@ static void test_bulk_256_words_full_range(void) {
 	}
 }
 
-static void test_motor_release_failure_and_dual_motor_window(void) {
+static void test_timeout_flash_lock_failure(void) {
 	eeprom_var vals[4];
 	for (size_t i = 0; i < 4; i++) {
 		vals[i] = make_pattern(i);
 	}
 
-	// Dual-motor wait consumes 6000 ms (3.0 s per motor) and succeeds
 	mock_reset();
-	mock.simulated_wait_ms = 6000;
-	assert(conf_general_store_eeprom_vars_custom(vals, 0, 4));
-	assert_single_maintenance_cycle(8);
-	assert(mock.min_ignore_during_wait == 1000);
-
-	// Dual-motor wait consumes 6000 ms and fails on second motor
-	mock_reset();
-	mock.simulated_wait_ms = 6000;
-	mock.motor_release_ok = false;
+	mock.flash_lock_ok = false;
 
 	assert(!conf_general_store_eeprom_vars_custom(vals, 0, 4));
-	assert(mock.min_ignore_during_wait == 1000);
-	assert(mock.mtx_lock_calls == 1);
-	assert(mock.mtx_unlock_calls == 1);
-	assert(mock.ignore_7000_calls == 1);
-	assert(mock.release_override_calls == 1);
-	assert(mock.wait_release_calls == 1);
-	assert(mock.ignore_100_calls == 1);
-	assert(mock.ignore_remaining_ms == 100);
-	assert(mock.sys_lock_calls == 0);
-	assert(mock.iwdt_slowest_calls == 0);
-	assert(mock.flash_unlock_calls == 0);
+	assert(mock.timeout_lock_calls == 1);
+	assert(mock.timeout_lock_fail_calls == 1);
+	assert(mock.timeout_unlock_calls == 0);
+	assert(mock.dcache_disable_calls == 0);
+	assert(mock.dcache_enable_calls == 0);
 	assert(mock.ee_write_calls == 0);
-	assert(mock.flash_lock_calls == 0);
-	assert(mock.iwdt_restore_calls == 0);
-	assert(mock.sys_unlock_calls == 0);
-	assert(mock.op_count == 6U);
-	assert(mock.ops[0] == OP_MTX_LOCK);
-	assert(mock.ops[1] == OP_IGNORE_7000);
-	assert(mock.ops[2] == OP_RELEASE_OVERRIDE);
-	assert(mock.ops[3] == OP_WAIT_RELEASE);
-	assert(mock.ops[4] == OP_IGNORE_100);
-	assert(mock.ops[5] == OP_MTX_UNLOCK);
+	assert(!mock.flash_locked);
+	assert(!mock.flash_unlocked);
+	assert(test_flash.ACR == FLASH_ACR_DCEN);
+	assert(mock.op_count == 3U);
+	assert(mock.ops[0] == OP_FLASH_MTX_LOCK);
+	assert(mock.ops[1] == OP_TIMEOUT_FLASH_LOCK_FAIL);
+	assert(mock.ops[2] == OP_FLASH_MTX_UNLOCK);
 
-	// 1-element custom and hw wrappers must also return false and unlock cleanly
+	// 1-element custom and hw wrappers must also return false cleanly
 	mock_reset_counters();
 	assert(!conf_general_store_eeprom_var_custom(&vals[0], 0));
-	assert(mock.mtx_lock_calls == 1);
-	assert(mock.mtx_unlock_calls == 1);
-	assert(mock.wait_release_calls == 1);
+	assert(mock.timeout_lock_calls == 1);
+	assert(mock.timeout_lock_fail_calls == 1);
+	assert(mock.timeout_unlock_calls == 0);
 	assert(mock.ee_write_calls == 0);
 
 	mock_reset_counters();
 	assert(!conf_general_store_eeprom_var_hw(&vals[0], 0));
-	assert(mock.mtx_lock_calls == 1);
-	assert(mock.mtx_unlock_calls == 1);
-	assert(mock.wait_release_calls == 1);
+	assert(mock.timeout_lock_calls == 1);
+	assert(mock.timeout_lock_fail_calls == 1);
+	assert(mock.timeout_unlock_calls == 0);
 	assert(mock.ee_write_calls == 0);
 }
 
@@ -919,7 +808,8 @@ static void test_native_lib_capability_fallback(void) {
 	// Unmodified 7.00 VESC_IF (store_eeprom_vars == NULL) -> fallback to per-var store
 	mock_reset();
 	assert(test_c_if_native_capability_store(false, raw, 30, 8));
-	assert(mock.sys_lock_calls == 8);
+	assert(mock.timeout_lock_calls == 8);
+	assert(mock.timeout_unlock_calls == 8);
 	assert(mock.ee_write_calls == 16);
 	for (size_t i = 0; i < 8; i++) {
 		eeprom_var out;
@@ -975,22 +865,15 @@ static void *competitor_thread_fn(void *arg) {
 }
 
 static int cycle_write_count_at(size_t start) {
-	assert(start + 11U <= mock.op_count);
-	assert(mock.ops[start + 0] == OP_MTX_LOCK);
-	assert(mock.ops[start + 1] == OP_IGNORE_7000);
-	assert(mock.ops[start + 2] == OP_RELEASE_OVERRIDE);
-	assert(mock.ops[start + 3] == OP_WAIT_RELEASE);
-	assert(mock.ops[start + 4] == OP_IGNORE_7000);
-	assert(mock.ops[start + 5] == OP_SYS_LOCK);
-	assert(mock.ops[start + 6] == OP_IWDT_SLOWEST);
-	assert(mock.ops[start + 7] == OP_FLASH_UNLOCK);
-	assert(mock.ops[start + 8] == OP_FLASH_CLEAR);
-	assert(mock.ops[start + 9] == OP_DCACHE_DISABLE);
-	assert(mock.ops[start + 10] == OP_DCACHE_RESET);
+	assert(start + 4U <= mock.op_count);
+	assert(mock.ops[start + 0] == OP_FLASH_MTX_LOCK);
+	assert(mock.ops[start + 1] == OP_TIMEOUT_FLASH_LOCK);
+	assert(mock.ops[start + 2] == OP_DCACHE_DISABLE);
+	assert(mock.ops[start + 3] == OP_DCACHE_RESET);
 
 	int writes = 0;
-	while (start + 11U + (size_t)writes < mock.op_count &&
-			mock.ops[start + 11U + (size_t)writes] == OP_EE_WRITE) {
+	while (start + 4U + (size_t)writes < mock.op_count &&
+			mock.ops[start + 4U + (size_t)writes] == OP_EE_WRITE) {
 		writes++;
 	}
 	assert_cycle_at(start, writes);
@@ -1000,7 +883,7 @@ static int cycle_write_count_at(size_t start) {
 static void test_concurrent_maintenance_serialization(void) {
 	mock_reset();
 	mock.track_concurrency = true;
-	mock.use_wait_barrier = true;
+	mock.use_lock_barrier = true;
 	mock.write_sleep_us = 200;
 
 	eeprom_var bulk[8];
@@ -1016,26 +899,25 @@ static void test_concurrent_maintenance_serialization(void) {
 
 	assert(pthread_create(&thd_primary, NULL, primary_bulk_thread_fn, &arg_primary) == 0);
 
-	// Wait until primary is inside wait_for_motor_release_both() holding eeprom_mtx
+	// Wait until primary is inside timeout_flash_lock() holding flash_mtx
 	pthread_mutex_lock(&mock.sync_mtx);
-	while (!mock.wait_entered) {
+	while (!mock.lock_entered) {
 		pthread_cond_wait(&mock.sync_cond, &mock.sync_mtx);
 	}
 	pthread_mutex_unlock(&mock.sync_mtx);
 
-	// Launch all competing conf_general EEPROM store paths while primary holds eeprom_mtx
+	// Launch all competing conf_general EEPROM store paths while primary holds flash_mtx
 	assert(pthread_create(&thd_backup, NULL, competitor_thread_fn, &arg_backup) == 0);
 	assert(pthread_create(&thd_app, NULL, competitor_thread_fn, &arg_app) == 0);
 	assert(pthread_create(&thd_mc, NULL, competitor_thread_fn, &arg_mc) == 0);
 
-	// Give competitors time to block on eeprom_mtx; primary's inhibition must stay 7000 ms
+	// Give competitors time to block on flash_mtx
 	usleep(10000);
 	assert(mock.active_maintenance_callers == 1);
-	assert(mock.ignore_remaining_ms == 7000);
-	assert(mock.mtx_lock_calls == 1);
+	assert(mock.timeout_lock_calls == 1);
 
 	pthread_mutex_lock(&mock.sync_mtx);
-	mock.release_wait_barrier = true;
+	mock.release_lock_barrier = true;
 	pthread_cond_broadcast(&mock.sync_cond);
 	pthread_mutex_unlock(&mock.sync_mtx);
 
@@ -1050,8 +932,8 @@ static void test_concurrent_maintenance_serialization(void) {
 	assert(arg_mc.result);
 	assert(mock.active_maintenance_callers == 0);
 	// 1 bulk + 1 backup + 1 appconf + 1 nested backup from appconf + 1 mcconf = 5 cycles
-	assert(mock.mtx_lock_calls == 5);
-	assert(mock.mtx_unlock_calls == 5);
+	assert(mock.timeout_lock_calls == 5);
+	assert(mock.timeout_unlock_calls == 5);
 
 	// Verify 5 contiguous, non-interleaved cycles; first is primary's 16 halfwords.
 	size_t cursor = assert_cycle_at(0, 16);
@@ -1069,7 +951,7 @@ static void test_concurrent_maintenance_serialization(void) {
 		} else {
 			assert(0 && "unexpected maintenance cycle write count");
 		}
-		cursor += (size_t)(18 + writes);
+		cursor += (size_t)(8 + writes);
 	}
 	assert(cursor == mock.op_count);
 	assert(seen_backup == 2);
@@ -1082,29 +964,29 @@ static void test_concurrent_maintenance_serialization(void) {
 		assert(out.as_u32 == bulk[i].as_u32);
 	}
 
-	// Verify motor-release failure in primary still unlocks eeprom_mtx for waiting competitor
+	// Verify timeout_flash_lock() failure in primary still unlocks flash_mtx for waiting competitor
 	mock_reset();
 	mock.track_concurrency = true;
-	mock.use_wait_barrier = true;
-	mock.motor_release_ok = false;
-	mock.flip_release_ok_after_first = true;
+	mock.use_lock_barrier = true;
+	mock.flash_lock_ok = false;
+	mock.flip_lock_ok_after_first = true;
 
 	arg_primary.result = true;
 	arg_backup.result = false;
 	assert(pthread_create(&thd_primary, NULL, primary_bulk_thread_fn, &arg_primary) == 0);
 
 	pthread_mutex_lock(&mock.sync_mtx);
-	while (!mock.wait_entered) {
+	while (!mock.lock_entered) {
 		pthread_cond_wait(&mock.sync_cond, &mock.sync_mtx);
 	}
 	pthread_mutex_unlock(&mock.sync_mtx);
 
 	assert(pthread_create(&thd_backup, NULL, competitor_thread_fn, &arg_backup) == 0);
 	usleep(10000);
-	assert(mock.mtx_lock_calls == 1);
+	assert(mock.timeout_lock_calls == 1);
 
 	pthread_mutex_lock(&mock.sync_mtx);
-	mock.release_wait_barrier = true;
+	mock.release_lock_barrier = true;
 	pthread_cond_broadcast(&mock.sync_cond);
 	pthread_mutex_unlock(&mock.sync_mtx);
 
@@ -1113,8 +995,9 @@ static void test_concurrent_maintenance_serialization(void) {
 	assert(!arg_primary.result);
 	assert(arg_backup.result);
 	assert(mock.active_maintenance_callers == 0);
-	assert(mock.mtx_lock_calls == 2);
-	assert(mock.mtx_unlock_calls == 2);
+	assert(mock.timeout_lock_calls == 2);
+	assert(mock.timeout_lock_fail_calls == 1);
+	assert(mock.timeout_unlock_calls == 1);
 }
 
 static void test_dcache_and_backup_staging(void) {
@@ -1199,10 +1082,24 @@ static void test_dcache_and_backup_staging(void) {
 	assert(mock.dcache_enable_calls == 0);
 	assert(mock.dcache_reset_calls == 2);
 	assert(g_backup.can_id == 12U);
+
+	// 5. conf_general_init() when EE_Init() fails:
+	// must NOT read stale backup data from EEPROM; must fall back to defaults/RAM4.
+	mock_reset_counters();
+	mock.force_ee_init_status = NO_VALID_PAGE;
+	memset((void *)&g_backup, 0, sizeof(g_backup));
+	conf_general_init();
+	assert(mock.ee_init_calls == 1);
+	assert(mock.ee_read_calls == 0);
+	assert(g_backup.can_id == HW_DEFAULT_ID);
+	assert(g_backup.can_baud == APPCONF_CAN_BAUD_RATE);
+	mock.force_ee_init_status = FLASH_COMPLETE;
 }
 
 int main(void) {
+#if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ <= 4
 	assert(test_c_if_size() <= 2048U);
+#endif
 	assert(test_c_if_store_eeprom_vars_offset() < test_c_if_size());
 
 	test_bounds_validation();
@@ -1210,7 +1107,7 @@ int main(void) {
 	test_single_element_wrapper_and_hw();
 	test_bulk_80_words_single_cycle();
 	test_bulk_256_words_full_range();
-	test_motor_release_failure_and_dual_motor_window();
+	test_timeout_flash_lock_failure();
 	test_partial_write_failure_and_torn_overwrite();
 	test_page_boundary_transfer();
 	test_native_lib_capability_fallback();

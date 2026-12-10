@@ -4,8 +4,12 @@
 #define IS_VESC_LIB
 #include "vesc_c_if.h"
 
+// Pointers are 8 bytes on 64-bit host builds, so the 2048-byte .libif limit
+// only applies on 32-bit targets (it is always asserted in lispif_c_lib.c).
+#if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ <= 4
 _Static_assert(sizeof(vesc_c_if) <= 2048,
 		"vesc_c_if exceeds 2048-byte .libif region");
+#endif
 _Static_assert(offsetof(vesc_c_if, store_eeprom_vars) ==
 		offsetof(vesc_c_if, mc_get_input_voltage) + sizeof(((vesc_c_if *)0)->mc_get_input_voltage),
 		"store_eeprom_vars must be appended immediately after mc_get_input_voltage");
@@ -48,7 +52,7 @@ bool test_c_if_native_capability_store(bool populate_bulk, const uint32_t *raw_v
 
 	union {
 		vesc_c_if cif;
-		unsigned char pad[2048];
+		unsigned char pad[sizeof(vesc_c_if) > 2048 ? sizeof(vesc_c_if) : 2048];
 	} libif_tbl;
 
 	memset(libif_tbl.pad, 0, sizeof(libif_tbl.pad));
