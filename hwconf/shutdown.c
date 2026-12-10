@@ -71,6 +71,11 @@ void shutdown_set_sampling_disabled(bool disabled) {
 		return;
 	}
 
+	if (utils_sys_is_locked()) {
+		m_sampling_disabled = disabled;
+		return;
+	}
+
 	chMtxLock(&m_sample_mutex);
 	m_sampling_disabled = disabled;
 	chMtxUnlock(&m_sample_mutex);
@@ -84,7 +89,7 @@ bool shutdown_sample_button(void) {
 #ifdef HW_SAMPLE_SHUTDOWN_OVR
 	return HW_SAMPLE_SHUTDOWN_OVR();
 #else
-	if (!m_init_done) {
+	if (!m_init_done || m_sampling_disabled || utils_sys_is_locked()) {
 		return false;
 	}
 
@@ -123,10 +128,16 @@ bool do_shutdown(bool resample) {
 	bool disable_gates = true;
 	if (resample) {
 		chMtxLock(&m_sample_mutex);
-		if (!m_sampling_disabled) {
+		bool sample_available = !m_sampling_disabled;
+		if (sample_available) {
 			disable_gates = HW_SAMPLE_SHUTDOWN();
 		}
 		chMtxUnlock(&m_sample_mutex);
+		if (!sample_available) {
+			// An unavailable switch sample cannot confirm shutdown. The caller
+			// can retry after maintenance re-enables sampling.
+			return false;
+		}
 	}
 
 	if (disable_gates) {
