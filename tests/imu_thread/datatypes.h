@@ -1,0 +1,10 @@
+#ifndef DATATYPES_H_
+#define DATATYPES_H_
+
+typedef enum {
+	IMU_FILTER_LOW = 0,
+	IMU_FILTER_MEDIUM,
+	IMU_FILTER_HIGH
+} IMU_FILTER;
+
+#endif // DATATYPES_H_
