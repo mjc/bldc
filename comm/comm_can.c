@@ -81,6 +81,10 @@ static uint8_t rx_buffer[RX_BUFFER_NUM][RX_BUFFER_SIZE];
 static int rx_buffer_offset[RX_BUFFER_NUM];
 static volatile unsigned int rx_buffer_last_id;
 static volatile unsigned int rx_buffer_response_type = 1;
+#ifdef HW_HAS_DUAL_MOTORS
+static volatile unsigned int replaced_last_id;
+static volatile unsigned int replaced_response_type = 1;
+#endif
 static rx_state m_rx_state;
 #ifdef HW_CAN2_DEV
 static rx_state m_rx_state2;
@@ -1587,6 +1591,12 @@ static void send_packet_wrapper(unsigned char *data, unsigned int len) {
 	comm_can_send_buffer(rx_buffer_last_id, data, len, rx_buffer_response_type);
 }
 
+#ifdef HW_HAS_DUAL_MOTORS
+static void send_packet_wrapper_replaced(unsigned char *data, unsigned int len) {
+	comm_can_send_buffer(replaced_last_id, data, len, replaced_response_type);
+}
+#endif
+
 static void decode_msg(uint32_t eid, uint8_t *data8, int len, bool is_replaced) {
 	int32_t ind = 0;
 	uint8_t crc_low;
@@ -1707,14 +1717,26 @@ static void decode_msg(uint32_t eid, uint8_t *data8, int len, bool is_replaced) 
 			unsigned int last_id = data8[ind++];
 			commands_send = data8[ind++];
 
-			if (commands_send == 0 || commands_send == 3) {
-				rx_buffer_last_id = last_id;
-			}
+			void(*reply_fn)(unsigned char *data, unsigned int len) = send_packet_wrapper;
+#ifdef HW_HAS_DUAL_MOTORS
+			if (is_replaced) {
+				if (commands_send == 0 || commands_send == 3) {
+					replaced_last_id = last_id;
+				}
+				replaced_response_type = (commands_send == 3) ? 0U : 1U;
+				reply_fn = send_packet_wrapper_replaced;
+			} else
+#endif
+			{
+				if (commands_send == 0 || commands_send == 3) {
+					rx_buffer_last_id = last_id;
+				}
 
-			if (commands_send == 3) {
-				rx_buffer_response_type = 0;
-			} else {
-				rx_buffer_response_type = 1;
+				if (commands_send == 3) {
+					rx_buffer_response_type = 0;
+				} else {
+					rx_buffer_response_type = 1;
+				}
 			}
 
 			int rxbuf_len = (int)data8[ind++] << 8;
@@ -1762,7 +1784,7 @@ static void decode_msg(uint32_t eid, uint8_t *data8, int len, bool is_replaced) 
 				switch (commands_send) {
 				case 0:
 				case 3:
-					commands_process_packet(rx_buffer[buf_ind], rxbuf_len, send_packet_wrapper);
+					commands_process_packet(rx_buffer[buf_ind], rxbuf_len, reply_fn);
 					break;
 				case 1:
 					commands_send_packet_can_last(rx_buffer[buf_ind], rxbuf_len);
@@ -1781,14 +1803,26 @@ static void decode_msg(uint32_t eid, uint8_t *data8, int len, bool is_replaced) 
 			unsigned int last_id = data8[ind++];
 			commands_send = data8[ind++];
 
-			if (commands_send == 0 || commands_send == 3) {
-				rx_buffer_last_id = last_id;
-			}
+			void(*reply_fn)(unsigned char *data, unsigned int len) = send_packet_wrapper;
+#ifdef HW_HAS_DUAL_MOTORS
+			if (is_replaced) {
+				if (commands_send == 0 || commands_send == 3) {
+					replaced_last_id = last_id;
+				}
+				replaced_response_type = (commands_send == 3) ? 0U : 1U;
+				reply_fn = send_packet_wrapper_replaced;
+			} else
+#endif
+			{
+				if (commands_send == 0 || commands_send == 3) {
+					rx_buffer_last_id = last_id;
+				}
 
-			if (commands_send == 3) {
-				rx_buffer_response_type = 0;
-			} else {
-				rx_buffer_response_type = 1;
+				if (commands_send == 3) {
+					rx_buffer_response_type = 0;
+				} else {
+					rx_buffer_response_type = 1;
+				}
 			}
 
 			if (is_replaced) {
@@ -1804,7 +1838,7 @@ static void decode_msg(uint32_t eid, uint8_t *data8, int len, bool is_replaced) 
 			switch (commands_send) {
 			case 0:
 			case 3:
-				commands_process_packet(data8 + ind, len - ind, send_packet_wrapper);
+				commands_process_packet(data8 + ind, len - ind, reply_fn);
 				break;
 			case 1:
 				commands_send_packet_can_last(data8 + ind, len - ind);
@@ -2259,6 +2293,60 @@ static void decode_msg(uint32_t eid, uint8_t *data8, int len, bool is_replaced) 
 }
 
 #endif
+
+bool comm_can_is_process_thread(void) {
+#if CAN_ENABLE
+	return process_tp != NULL && chThdGetSelfX() == process_tp;
+#else
+	return false;
+#endif
+}
+
+bool comm_can_is_reply_func(void(*reply_func)(unsigned char *data, unsigned int len)) {
+#if CAN_ENABLE
+#ifdef HW_HAS_DUAL_MOTORS
+	return reply_func == send_packet_wrapper || reply_func == send_packet_wrapper_replaced;
+#else
+	return reply_func == send_packet_wrapper;
+#endif
+#else
+	(void)reply_func;
+	return false;
+#endif
+}
+
+void comm_can_get_reply_target(void(*reply_func)(unsigned char *data, unsigned int len),
+		uint8_t *controller_id, uint8_t *response_type) {
+#if CAN_ENABLE
+#ifdef HW_HAS_DUAL_MOTORS
+	if (reply_func == send_packet_wrapper_replaced) {
+		if (controller_id) {
+			*controller_id = replaced_last_id;
+		}
+		if (response_type) {
+			*response_type = replaced_response_type;
+		}
+		return;
+	}
+#else
+	(void)reply_func;
+#endif
+	if (controller_id) {
+		*controller_id = rx_buffer_last_id;
+	}
+	if (response_type) {
+		*response_type = rx_buffer_response_type;
+	}
+#else
+	(void)reply_func;
+	if (controller_id) {
+		*controller_id = 0;
+	}
+	if (response_type) {
+		*response_type = 0;
+	}
+#endif
+}
 
 /**
  * Set the CAN timing. The CAN is clocked at 42 MHz, and the baud rate can be
