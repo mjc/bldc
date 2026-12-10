@@ -8,8 +8,14 @@ CONF_CFLAGS = -O2 -g -Wall -Wextra -Werror -std=gnu99 -pthread -fsanitize=addres
 	-DHW_HEADER=\"hw_test.h\" -DHW_SOURCE=\"hw_test.c\" \
 	-Iconf_stubs -I$(TOP) -I$(TOP)/driver -I$(TOP)/motor -I$(TOP)/util \
 	-I$(TOP)/comm -I$(TOP)/encoder -I$(TOP)/applications -I$(TOP)/imu -I$(TOP)/lispBM
+ifeq ($(shell uname -s),Darwin)
+GC_LDFLAGS = -Wl,-dead_strip
+else
+GC_LDFLAGS = -Wl,--gc-sections
+endif
+
 LDFLAGS = -fsanitize=address,undefined
-CONF_LDFLAGS = -pthread -fsanitize=address,undefined -Wl,--gc-sections -lm
+CONF_LDFLAGS = -pthread -fsanitize=address,undefined $(GC_LDFLAGS) -lm
 
 CONF_SRCS = test_conf_general.c $(TOP)/conf_general.c $(TOP)/driver/eeprom.c
 CONF_OBJS = $(notdir $(CONF_SRCS:.c=.o))
@@ -40,6 +46,6 @@ run: $(TARGET) $(TARGET_CONF)
 	./$(TARGET_CONF)
 
 clean:
-	rm -f $(TARGET) $(TARGET_CONF) $(CONF_OBJS) *.d
+	rm -rf $(TARGET) $(TARGET_CONF) $(CONF_OBJS) *.d *.dSYM
 
 -include $(TARGET).d $(CONF_DEPS)
