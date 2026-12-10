@@ -96,5 +96,9 @@ void comm_can_send_status3(uint8_t id, bool replace);
 void comm_can_send_status4(uint8_t id, bool replace);
 void comm_can_send_status5(uint8_t id, bool replace);
 void comm_can_send_status6(uint8_t id, bool replace);
+bool comm_can_is_process_thread(void);
+bool comm_can_is_reply_func(void(*reply_func)(unsigned char *data, unsigned int len));
+void comm_can_get_reply_target(void(*reply_func)(unsigned char *data, unsigned int len),
+		uint8_t *controller_id, uint8_t *response_type);
 
 #endif /* COMM_CAN_H_ */
