@@ -70,6 +70,33 @@ static THD_FUNCTION(eval_thread, arg);
 __attribute__((section(".ram4"))) static THD_WORKING_AREA(eval_thread_wa, 2048);
 static volatile bool lisp_thd_running = false;
 static mutex_t lbm_mutex;
+static MUTEX_DECL(lispif_lifecycle_mtx);
+static CONDVAR_DECL(lispif_lifecycle_cv);
+static thread_t *lispif_lifecycle_owner = NULL;
+static uint32_t lispif_lifecycle_depth = 0;
+
+static void lispif_lifecycle_lock(void) {
+	thread_t *self = chThdGetSelfX();
+	chMtxLock(&lispif_lifecycle_mtx);
+	while (lispif_lifecycle_depth > 0 && lispif_lifecycle_owner != self) {
+		chCondWait(&lispif_lifecycle_cv);
+	}
+	lispif_lifecycle_owner = self;
+	lispif_lifecycle_depth++;
+	chMtxUnlock(&lispif_lifecycle_mtx);
+}
+
+static void lispif_lifecycle_unlock(void) {
+	chMtxLock(&lispif_lifecycle_mtx);
+	if (lispif_lifecycle_depth > 0) {
+		lispif_lifecycle_depth--;
+		if (lispif_lifecycle_depth == 0) {
+			lispif_lifecycle_owner = NULL;
+			chCondBroadcast(&lispif_lifecycle_cv);
+		}
+	}
+	chMtxUnlock(&lispif_lifecycle_mtx);
+}
 
 static lbm_cid repl_cid = -1;
 static lbm_cid main_cid = -1;
@@ -673,21 +700,25 @@ static void done_callback(eval_context_t *ctx) {
 }
 
 void lispif_stop(void) {
-	if (!lisp_thd_running) {
-		return;
-	}
-
+	lispif_lifecycle_lock();
 	lispif_stop_lib();
 
-	lispif_lock_lbm();
+	if (lisp_thd_running) {
+		lispif_lock_lbm();
 
-	lbm_kill_eval();
-	while (lisp_thd_running) {
 		lbm_kill_eval();
-		chThdSleepMilliseconds(1);
+		while (lisp_thd_running) {
+			lbm_kill_eval();
+			chThdSleepMilliseconds(1);
+		}
+
+		lispif_unlock_lbm();
+
+		// Drain any spawn or detached reap triggered just before eval_thread exited.
+		lispif_stop_lib();
 	}
 
-	lispif_unlock_lbm();
+	lispif_lifecycle_unlock();
 }
 
 bool lispif_restart(bool print, bool load_code) {
@@ -696,6 +727,7 @@ bool lispif_restart(bool print, bool load_code) {
 
 	bool res = false;
 
+	lispif_lifecycle_lock();
 	restart_cnt++;
 	prof_running = false;
 	string_tok_valid = false;
@@ -814,6 +846,8 @@ bool lispif_restart(bool print, bool load_code) {
 		lbm_free(repl_buffer);
 		repl_buffer = 0;
 	}
+
+	lispif_lifecycle_unlock();
 
 	return res;
 }

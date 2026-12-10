@@ -41,7 +41,9 @@ bool lispif_is_eval_task(void);
 lbm_uint lispif_const_heap_max_ind(void);
 void lispif_disable_all_events(void);
 bool lispif_symbol_to_io(lbm_uint sym, stm32_gpio_t **port, uint32_t *pin);
+void lispif_start_lib(void);
 void lispif_stop_lib(void);
+void lispif_reap_lib_threads(void);
 float lispif_get_ppm(void);
 void lispif_process_cmd(unsigned char *data, unsigned int len,
 		void(*reply_func)(unsigned char *data, unsigned int len));
