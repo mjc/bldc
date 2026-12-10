@@ -472,6 +472,9 @@ static void terminal_cmd_doublepulse(int argc, const char **argv)
 	chThdSleepMilliseconds(1);
 	TIM_CtrlPWMOutputs(TIM1, DISABLE);
 	mc_configuration* mcconf = mempools_alloc_mcconf();
+	if (!mcconf) {
+		return;
+	}
 	*mcconf = *mc_interface_get_configuration();
 
 	switch (mcconf->motor_type) {
@@ -492,6 +495,7 @@ static void terminal_cmd_doublepulse(int argc, const char **argv)
 		break;
 	}
 	commands_printf("Done");
+	mempools_free_mcconf(mcconf);
 	return;
 }
 

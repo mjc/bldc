@@ -3362,6 +3362,9 @@ static lbm_value ext_uart_start(lbm_value *args, lbm_uint argn) {
 	}
 
 	app_configuration *appconf = mempools_alloc_appconf();
+	if (!appconf) {
+		return ENC_SYM_MERROR;
+	}
 	conf_general_read_app_configuration(appconf);
 	if (appconf->app_to_use == APP_UART ||
 			appconf->app_to_use == APP_PPM_UART ||
@@ -3615,6 +3618,9 @@ static lbm_value ext_i2c_start(lbm_value *args, lbm_uint argn) {
 
 	if (is_using_uart_pins) {
 		app_configuration *appconf = mempools_alloc_appconf();
+		if (!appconf) {
+			return ENC_SYM_MERROR;
+		}
 		conf_general_read_app_configuration(appconf);
 
 		if (appconf->app_to_use == APP_UART ||
@@ -3825,6 +3831,7 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 
 	int changed_mc = 0;
 	int changed_app = 0;
+	bool allocated_confs = false;
 
 	mc_configuration *mcconf = (mc_configuration*)mc_interface_get_configuration();
 	app_configuration *appconf = (app_configuration*)app_get_configuration();
@@ -4021,9 +4028,14 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 	// Unsafe changes that require reconfiguration.
 	if (changed_mc == 0 && changed_app == 0) {
 		mcconf = mempools_alloc_mcconf();
-		*mcconf = *mc_interface_get_configuration();
-
 		appconf = mempools_alloc_appconf();
+		if (!mcconf || !appconf) {
+			mempools_free_mcconf(mcconf);
+			mempools_free_appconf(appconf);
+			return ENC_SYM_MERROR;
+		}
+		allocated_confs = true;
+		*mcconf = *mc_interface_get_configuration();
 		*appconf = *app_get_configuration();
 
 		if (compare_symbol(name, &syms_vesc.motor_type)) {
@@ -4304,7 +4316,7 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 		res = ENC_SYM_TRUE;
 	}
 
-	if (changed_mc == 2 || changed_app == 2) {
+	if (allocated_confs) {
 		mempools_free_mcconf(mcconf);
 		mempools_free_appconf(appconf);
 	}
@@ -4343,6 +4355,11 @@ static lbm_value ext_conf_get(lbm_value *args, lbm_uint argn) {
 	if (defaultcfg) {
 		mcconf = mempools_alloc_mcconf();
 		appconf = mempools_alloc_appconf();
+		if (!mcconf || !appconf) {
+			mempools_free_mcconf(mcconf);
+			mempools_free_appconf(appconf);
+			return ENC_SYM_MERROR;
+		}
 		confgenerator_set_defaults_mcconf(mcconf);
 		confgenerator_set_defaults_appconf(appconf);
 
@@ -4718,11 +4735,17 @@ static lbm_value ext_conf_store(lbm_value *args, lbm_uint argn) {
 	(void)args; (void)argn;
 
 	mc_configuration *mcconf = mempools_alloc_mcconf();
+	if (!mcconf) {
+		return ENC_SYM_MERROR;
+	}
 	*mcconf = *mc_interface_get_configuration();
 	bool res_mc = conf_general_store_mc_configuration(mcconf, mc_interface_get_motor_thread() == 2);
 	mempools_free_mcconf(mcconf);
 
 	app_configuration *appconf = mempools_alloc_appconf();
+	if (!appconf) {
+		return ENC_SYM_MERROR;
+	}
 	*appconf = *app_get_configuration();
 	bool res_app = conf_general_store_app_configuration(appconf);
 	mempools_free_appconf(appconf);
@@ -4963,6 +4986,9 @@ static lbm_value ext_conf_restore_mc(lbm_value *args, lbm_uint argn) {
 	(void)args; (void)argn;
 
 	mc_configuration *mcconf = mempools_alloc_mcconf();
+	if (!mcconf) {
+		return ENC_SYM_MERROR;
+	}
 	confgenerator_set_defaults_mcconf(mcconf);
 	volatile const mc_configuration *mcconf_now = mc_interface_get_configuration();
 
@@ -4987,6 +5013,9 @@ static lbm_value ext_conf_restore_app(lbm_value *args, lbm_uint argn) {
 	(void)args; (void)argn;
 
 	app_configuration *appconf = mempools_alloc_appconf();
+	if (!appconf) {
+		return ENC_SYM_MERROR;
+	}
 	confgenerator_set_defaults_appconf(appconf);
 
 	app_set_configuration(appconf);

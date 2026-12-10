@@ -225,6 +225,10 @@ bool encoder_init(volatile mc_configuration *conf) {
 	case SENSOR_PORT_MODE_TS5700N8501_MULTITURN: {
 		SENSOR_PORT_5V();
 		app_configuration *appconf = mempools_alloc_appconf();
+		if (!appconf) {
+			m_encoder_type_now = ENCODER_TYPE_NONE;
+			return false;
+		}
 		conf_general_read_app_configuration(appconf);
 		if (appconf->app_to_use == APP_ADC ||
 				appconf->app_to_use == APP_UART ||
