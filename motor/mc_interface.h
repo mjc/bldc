@@ -115,6 +115,13 @@ void mc_interface_ignore_input_both(int time_ms);
 void mc_interface_release_motor_override_both(void);
 bool mc_interface_wait_for_motor_release_both(float timeout);
 
+// Explicit motor-safety maintenance interlock (independent of transient ignore_input/lock)
+bool mc_interface_maintenance_inhibit_acquire(float release_timeout_s);
+void mc_interface_maintenance_inhibit_release(int post_ignore_ms);
+bool mc_interface_maintenance_is_inhibited(void);
+bool mc_interface_are_motors_released(void);
+bool mc_interface_maintenance_is_safe(void);
+
 // Statistics
 float mc_interface_stat_speed_avg(void);
 float mc_interface_stat_speed_max(void);

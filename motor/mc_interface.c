@@ -46,6 +46,7 @@
 #include "confgenerator.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -104,6 +105,8 @@ static volatile motor_if_state_t m_motor_1;
 #ifdef HW_HAS_DUAL_MOTORS
 static volatile motor_if_state_t m_motor_2;
 #endif
+static volatile uint32_t m_maintenance_inhibit_count = 0;
+static int m_maintenance_post_ignore_ms = 0;
 
 // Sampling variables
 #ifndef ADC_SAMPLE_MAX_LEN
@@ -169,6 +172,8 @@ static THD_WORKING_AREA(stat_thread_wa, 512);
 static THD_FUNCTION(stat_thread, arg);
 
 void mc_interface_init(bool reset_conf) {
+	__atomic_store_n(&m_maintenance_inhibit_count, 0U, __ATOMIC_RELEASE);
+	m_maintenance_post_ignore_ms = 0;
 	memset((void*)&m_motor_1, 0, sizeof(motor_if_state_t));
 #ifdef HW_HAS_DUAL_MOTORS
 	memset((void*)&m_motor_2, 0, sizeof(motor_if_state_t));
@@ -959,11 +964,15 @@ void mc_interface_release_motor_override(void) {
 	switch (motor_now()->m_conf.motor_type) {
 	case MOTOR_TYPE_BLDC:
 	case MOTOR_TYPE_DC:
-		mcpwm_release_motor();
+		if (mcpwm_init_done()) {
+			mcpwm_release_motor();
+		}
 		break;
 
 	case MOTOR_TYPE_FOC:
-		mcpwm_foc_release_motor();
+		if (mcpwm_foc_init_done()) {
+			mcpwm_foc_release_motor();
+		}
 		break;
 
 	default:
@@ -1789,6 +1798,77 @@ bool mc_interface_wait_for_motor_release_both(float timeout) {
 	return true;
 }
 
+bool mc_interface_maintenance_is_inhibited(void) {
+	return __atomic_load_n(&m_maintenance_inhibit_count, __ATOMIC_ACQUIRE) > 0U;
+}
+
+bool mc_interface_are_motors_released(void) {
+#ifdef HW_HAS_DUAL_MOTORS
+	int motor_last = mc_interface_get_motor_thread();
+	mc_interface_select_motor_thread(1);
+	bool m1_off = (mc_interface_get_state() == MC_STATE_OFF);
+	mc_interface_select_motor_thread(2);
+	bool m2_off = (mc_interface_get_state() == MC_STATE_OFF);
+	mc_interface_select_motor_thread(motor_last);
+	return m1_off && m2_off;
+#else
+	return mc_interface_get_state() == MC_STATE_OFF;
+#endif
+}
+
+bool mc_interface_maintenance_is_safe(void) {
+	return mc_interface_maintenance_is_inhibited() && mc_interface_are_motors_released();
+}
+
+bool mc_interface_maintenance_inhibit_acquire(float release_timeout_s) {
+	utils_sys_lock_cnt();
+	uint32_t count = m_maintenance_inhibit_count;
+	if (count == UINT32_MAX) {
+		utils_sys_unlock_cnt();
+		return false;
+	}
+	__atomic_store_n(&m_maintenance_inhibit_count, count + 1U, __ATOMIC_RELEASE);
+	utils_sys_unlock_cnt();
+
+	mc_interface_release_motor_override_both();
+
+	systime_t time_start = chVTGetSystemTimeX();
+	while (!mc_interface_are_motors_released()) {
+		if (!(UTILS_AGE_S(time_start) < release_timeout_s)) {
+			mc_interface_maintenance_inhibit_release(0);
+			return false;
+		}
+		mc_interface_release_motor_override_both();
+		chThdSleepMilliseconds(1);
+	}
+
+	return true;
+}
+
+void mc_interface_maintenance_inhibit_release(int post_ignore_ms) {
+	utils_sys_lock_cnt();
+	uint32_t count = m_maintenance_inhibit_count;
+	if (post_ignore_ms > m_maintenance_post_ignore_ms) {
+		m_maintenance_post_ignore_ms = post_ignore_ms;
+	}
+	if (count > 0U) {
+		count--;
+		__atomic_store_n(&m_maintenance_inhibit_count, count, __ATOMIC_RELEASE);
+	}
+	if (count == 0U) {
+		if (m_motor_1.m_ignore_iterations < m_maintenance_post_ignore_ms) {
+			m_motor_1.m_ignore_iterations = m_maintenance_post_ignore_ms;
+		}
+#ifdef HW_HAS_DUAL_MOTORS
+		if (m_motor_2.m_ignore_iterations < m_maintenance_post_ignore_ms) {
+			m_motor_2.m_ignore_iterations = m_maintenance_post_ignore_ms;
+		}
+#endif
+		m_maintenance_post_ignore_ms = 0;
+	}
+	utils_sys_unlock_cnt();
+}
+
 void mc_interface_set_current_off_delay(float delay_sec) {
 	if (mc_interface_try_input()) {
 		return;
@@ -1829,6 +1909,10 @@ void mc_interface_override_temp_motor(float temp) {
  *
  */
 int mc_interface_try_input(void) {
+	if (mc_interface_maintenance_is_inhibited()) {
+		return 1;
+	}
+
 	// TODO: Remove this later
 	if (mc_interface_get_state() == MC_STATE_DETECTING) {
 		mcpwm_stop_pwm();
