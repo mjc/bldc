@@ -1419,11 +1419,11 @@ static bool stop_lib_slot_locked(int slot_idx) {
 	loaded_libs[slot_idx].stop_fun = NULL;
 	chMtxUnlock(&lib_thd_mutex);
 
+	clear_slot_extensions(slot_idx);
+
 	if (stop_fn) {
 		stop_fn(stop_arg);
 	}
-
-	clear_slot_extensions(slot_idx);
 
 	chMtxLock(&lib_thd_mutex);
 	__atomic_store_n(&lib_slot_state[slot_idx], LIB_SLOT_FREE, __ATOMIC_RELEASE);
