@@ -244,8 +244,9 @@ static THD_FUNCTION(shutdown_thread, arg) {
 				shutdown_reset_timer();
 				// If at least 1km was done then we can store data 
 				if((mc_interface_get_odometer() - odometer_old) >= 1000) {
-					conf_general_store_backup_data();
-					odometer_old = mc_interface_get_odometer();
+					if (conf_general_store_backup_data()) {
+						odometer_old = mc_interface_get_odometer();
+					}
 				}
 			}
 		}
@@ -364,8 +365,9 @@ static THD_FUNCTION(shutdown_thread, arg) {
 				// Example, i stop for 4 miutes after 3,4km and the firmware
 				// stores parameters, if i stop for 20s or after 600m no.
 				if((mc_interface_get_odometer()-odometer_old) >= 1000) {
-					conf_general_store_backup_data();
-					odometer_old = mc_interface_get_odometer();
+					if (conf_general_store_backup_data()) {
+						odometer_old = mc_interface_get_odometer();
+					}
 				}
 			}
 		}
