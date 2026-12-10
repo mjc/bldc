@@ -75,6 +75,7 @@ static struct {
 
 	int fail_write_call_index; // 1-based; 0 = never fail
 	uint16_t fail_write_status;
+	uint16_t force_ee_init_status;
 
 	int mtx_lock_calls;
 	int mtx_unlock_calls;
@@ -121,6 +122,7 @@ static void mock_reset(void) {
 	test_flash.ACR = FLASH_ACR_DCEN;
 	mock.motor_release_ok = true;
 	mock.fail_write_status = FLASH_ERROR_PROGRAM;
+	mock.force_ee_init_status = FLASH_COMPLETE;
 	mock.sim_page_cap = TEST_SIM_PAGE_CAP;
 	mock.min_ignore_during_wait = INT_MAX;
 	pthread_mutex_init(&mock.sync_mtx, NULL);
@@ -383,7 +385,7 @@ uint16_t EE_Init(void) {
 	assert((test_flash.ACR & FLASH_ACR_DCEN) == 0U);
 	assert((test_flash.ACR & FLASH_ACR_DCRST) == 0U);
 	mock.ee_init_calls++;
-	return FLASH_COMPLETE;
+	return mock.force_ee_init_status;
 }
 
 uint16_t EE_ReadVariable(uint16_t VirtAddress, uint16_t *Data) {
@@ -1199,6 +1201,18 @@ static void test_dcache_and_backup_staging(void) {
 	assert(mock.dcache_enable_calls == 0);
 	assert(mock.dcache_reset_calls == 2);
 	assert(g_backup.can_id == 12U);
+
+	// 5. conf_general_init() when EE_Init() fails:
+	// must NOT read stale backup data from EEPROM; must fall back to defaults/RAM4.
+	mock_reset_counters();
+	mock.force_ee_init_status = NO_VALID_PAGE;
+	memset((void *)&g_backup, 0, sizeof(g_backup));
+	conf_general_init();
+	assert(mock.ee_init_calls == 1);
+	assert(mock.ee_read_calls == 0);
+	assert(g_backup.can_id == HW_DEFAULT_ID);
+	assert(g_backup.can_baud == APPCONF_CAN_BAUD_RATE);
+	mock.force_ee_init_status = FLASH_COMPLETE;
 }
 
 int main(void) {
