@@ -25,6 +25,8 @@
 #define __EEPROM_H
 
 /* Includes ------------------------------------------------------------------*/
+#include <stdbool.h>
+#include <stdint.h>
 #include "stm32f4xx_conf.h"
 #include "datatypes.h"
 
@@ -73,12 +75,32 @@
 #define NB_OF_VAR             ((uint16_t)((2 * sizeof(mc_configuration) + sizeof(app_configuration) + 1) / 2) + \
                               EEPROM_VARS_HW * 2 + EEPROM_VARS_CUSTOM * 2 + (sizeof(backup_data) + 1) / 2)
 
+/* Total 4-byte record slots per 16 KB page (excluding 4-byte page header) */
+#define EE_TOTAL_SLOTS          ((uint32_t)((PAGE_SIZE - 4U) / 4U))
+
+/* Flash read accessors (overridable in host unit tests) */
+#ifndef EE_FLASH_READ16
+#define EE_FLASH_READ16(addr)   (*(__IO uint16_t*)(uintptr_t)(addr))
+#endif
+#ifndef EE_FLASH_READ32
+#define EE_FLASH_READ32(addr)   (*(__IO uint32_t*)(uintptr_t)(addr))
+#endif
+
 /* Exported types ------------------------------------------------------------*/
 /* Exported macro ------------------------------------------------------------*/
 /* Exported functions ------------------------------------------------------- */
 uint16_t EE_Init(void);
+/* Return true when either EEPROM page is still marked RECEIVE_DATA. */
+bool EE_HasPendingTransfer(void);
+/* Recover an interrupted page transfer; call only with flash unlocked inside a safe maintenance window. */
+uint16_t EE_RecoverPending(void);
 uint16_t EE_ReadVariable(uint16_t VirtAddress, uint16_t* Data);
 uint16_t EE_WriteVariable(uint16_t VirtAddress, uint16_t Data);
+uint16_t EE_WriteVariableNoTransfer(uint16_t VirtAddress, uint16_t Data);
+uint16_t EE_Compact(void);
+uint32_t EE_GetTotalSlots(void);
+uint32_t EE_GetFreeSlots(void);
+bool EE_HasSpaceFor(uint32_t num_halfwords);
 
 #endif /* __EEPROM_H */
 
