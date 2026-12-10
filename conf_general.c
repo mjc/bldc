@@ -17,7 +17,9 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
     */
 
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize ("Os")
+#endif
 
 #include "conf_general.h"
 #include "ch.h"
@@ -43,6 +45,17 @@
 #include <string.h>
 #include <math.h>
 
+#ifdef NO_STM32
+#define CONF_TEXT2
+#define CONF_RAM4
+#if defined(__APPLE__)
+#define sincosf(x, s, c) __sincosf((x), (s), (c))
+#endif
+#else
+#define CONF_TEXT2 __attribute__((section(".text2")))
+#define CONF_RAM4 __attribute__((section(".ram4")))
+#endif
+
 //#define TEST_BAD_MC_CRC
 //#define TEST_BAD_APP_CRC
 
@@ -57,7 +70,7 @@
 // Global variables
 uint16_t VirtAddVarTab[NB_OF_VAR];
 bool conf_general_permanent_nrf_found = false;
-__attribute__((section(".ram4"))) volatile backup_data g_backup;
+CONF_RAM4 volatile backup_data g_backup;
 static MUTEX_DECL(m_eeprom_mtx);
 static backup_data m_backup_staging;
 static bool m_dcache_was_enabled = false;
@@ -98,7 +111,7 @@ static void eeprom_dcache_resume(void) {
 static bool read_eeprom_var(eeprom_var *v, int address, uint16_t base);
 static bool store_eeprom_var(eeprom_var *v, int address, uint16_t base);
 
-__attribute__((section(".text2"))) void conf_general_init(void) {
+CONF_TEXT2 void conf_general_init(void) {
 	// First, make sure that all relevant virtual addresses are assigned for page swapping.
 	memset(VirtAddVarTab, 0, sizeof(VirtAddVarTab));
 
@@ -135,22 +148,24 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 	eeprom_dcache_suspend();
-	EE_Init();
+	uint16_t ee_init_status = EE_Init();
 	eeprom_dcache_resume();
 	FLASH_Lock();
 
 	// Read backup data into static staging buffer to avoid overflowing main()'s 1024 B stack.
-	bool is_ok = true;
+	bool is_ok = (ee_init_status == FLASH_COMPLETE);
 	uint8_t *data_addr = (uint8_t*)&m_backup_staging;
 	uint16_t var;
 
-	for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
-		if (EE_ReadVariable(EEPROM_BASE_BACKUP + i, &var) == 0) {
-			data_addr[2 * i] = (var >> 8) & 0xFF;
-			data_addr[2 * i + 1] = var & 0xFF;
-		} else {
-			is_ok = false;
-			break;
+	if (is_ok) {
+		for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
+			if (EE_ReadVariable(EEPROM_BASE_BACKUP + i, &var) == 0) {
+				data_addr[2 * i] = (var >> 8) & 0xFF;
+				data_addr[2 * i + 1] = var & 0xFF;
+			} else {
+				is_ok = false;
+				break;
+			}
 		}
 	}
 
@@ -330,7 +345,7 @@ bool conf_general_eeprom_compact(void) {
 	return is_ok;
 }
 
-__attribute__((section(".text2"))) bool conf_general_store_backup_data(void) {
+CONF_TEXT2 bool conf_general_store_backup_data(void) {
 	chMtxLock(&m_eeprom_mtx);
 	// Stage via static storage under m_eeprom_mtx so callers with small stacks
 	// (such as shutdown_thread's 512 B stack) do not allocate backup_data on stack.
@@ -353,7 +368,7 @@ __attribute__((section(".text2"))) bool conf_general_store_backup_data(void) {
  * @return
  * true for success, false if variable was not found.
  */
-__attribute__((section(".text2"))) bool conf_general_read_eeprom_var_hw(eeprom_var *v, int address) {
+CONF_TEXT2 bool conf_general_read_eeprom_var_hw(eeprom_var *v, int address) {
 	if (address < 0 || address >= EEPROM_VARS_HW) {
 		return false;
 	}
@@ -372,7 +387,7 @@ __attribute__((section(".text2"))) bool conf_general_read_eeprom_var_hw(eeprom_v
  * @return
  * true for success, false if variable was not found.
  */
-__attribute__((section(".text2"))) bool conf_general_read_eeprom_var_custom(eeprom_var *v, int address) {
+CONF_TEXT2 bool conf_general_read_eeprom_var_custom(eeprom_var *v, int address) {
 	if (address < 0 || address >= EEPROM_VARS_CUSTOM) {
 		return false;
 	}
@@ -391,7 +406,7 @@ __attribute__((section(".text2"))) bool conf_general_read_eeprom_var_custom(eepr
  * @return
  * true for success, false if something went wrong.
  */
-__attribute__((section(".text2"))) bool conf_general_store_eeprom_var_hw(eeprom_var *v, int address) {
+CONF_TEXT2 bool conf_general_store_eeprom_var_hw(eeprom_var *v, int address) {
 	if (address < 0 || address >= EEPROM_VARS_HW) {
 		return false;
 	}
@@ -410,14 +425,14 @@ __attribute__((section(".text2"))) bool conf_general_store_eeprom_var_hw(eeprom_
  * @return
  * true for success, false if something went wrong.
  */
-__attribute__((section(".text2"))) bool conf_general_store_eeprom_var_custom(eeprom_var *v, int address) {
+CONF_TEXT2 bool conf_general_store_eeprom_var_custom(eeprom_var *v, int address) {
 	if (address < 0 || address >= EEPROM_VARS_CUSTOM) {
 		return false;
 	}
 	return store_eeprom_var(v, address, EEPROM_BASE_CUSTOM);
 }
 
-__attribute__((section(".text2"))) static bool read_eeprom_var(eeprom_var *v, int address, uint16_t base) {
+CONF_TEXT2 static bool read_eeprom_var(eeprom_var *v, int address, uint16_t base) {
 	bool is_ok = true;
 	uint16_t var0, var1;
 
@@ -432,7 +447,7 @@ __attribute__((section(".text2"))) static bool read_eeprom_var(eeprom_var *v, in
 	return is_ok;
 }
 
-__attribute__((section(".text2"))) static bool store_eeprom_var(eeprom_var *v, int address, uint16_t base) {
+CONF_TEXT2 static bool store_eeprom_var(eeprom_var *v, int address, uint16_t base) {
 	if (v == NULL) {
 		return false;
 	}
@@ -452,7 +467,7 @@ __attribute__((section(".text2"))) static bool store_eeprom_var(eeprom_var *v, i
  * @param conf
  * A pointer to a app_configuration struct to write the read configuration to.
  */
-__attribute__((section(".text2"))) void conf_general_read_app_configuration(app_configuration *conf) {
+CONF_TEXT2 void conf_general_read_app_configuration(app_configuration *conf) {
 	bool is_ok = true;
 	uint8_t *conf_addr = (uint8_t*)conf;
 	uint16_t var;
@@ -493,7 +508,7 @@ __attribute__((section(".text2"))) void conf_general_read_app_configuration(app_
  * @param conf
  * A pointer to the configuration that should be stored.
  */
-__attribute__((section(".text2"))) bool conf_general_store_app_configuration(app_configuration *conf) {
+CONF_TEXT2 bool conf_general_store_app_configuration(app_configuration *conf) {
 	// Some hardware does not have USB and/or UART broken out. On that hardware we always boot with
 	// VESC CAN mode to make it harder to lock yourself out of the device.
 #ifdef HW_BOOT_VESC_CAN
@@ -526,7 +541,7 @@ __attribute__((section(".text2"))) bool conf_general_store_app_configuration(app
  * @param conf
  * A pointer to a mc_configuration struct to write the read configuration to.
  */
-__attribute__((section(".text2"))) void conf_general_read_mc_configuration(mc_configuration *conf, bool is_motor_2) {
+CONF_TEXT2 void conf_general_read_mc_configuration(mc_configuration *conf, bool is_motor_2) {
 	bool is_ok = true;
 	uint8_t *conf_addr = (uint8_t*)conf;
 	uint16_t var;
@@ -565,7 +580,7 @@ __attribute__((section(".text2"))) void conf_general_read_mc_configuration(mc_co
  * @param conf
  * A pointer to the configuration that should be stored.
  */
-__attribute__((section(".text2"))) bool conf_general_store_mc_configuration(mc_configuration *conf, bool is_motor_2) {
+CONF_TEXT2 bool conf_general_store_mc_configuration(mc_configuration *conf, bool is_motor_2) {
 	unsigned int base = is_motor_2 ? EEPROM_BASE_MCCONF_2 : EEPROM_BASE_MCCONF;
 	conf->crc = mc_interface_calc_crc(conf, is_motor_2);
 
@@ -573,7 +588,7 @@ __attribute__((section(".text2"))) bool conf_general_store_mc_configuration(mc_c
 			(const uint8_t *)conf, sizeof(mc_configuration) / 2);
 }
 
-__attribute__((section(".text2"))) bool conf_general_detect_motor_param(float current, float min_rpm, float low_duty,
+CONF_TEXT2 bool conf_general_detect_motor_param(float current, float min_rpm, float low_duty,
 		float *int_limit, float *bemf_coupling_k, int8_t *hall_table, int *hall_res) {
 
 	int ok_steps = 0;
@@ -801,7 +816,7 @@ __attribute__((section(".text2"))) bool conf_general_detect_motor_param(float cu
  * @return
  * True for success, false otherwise.
  */
-__attribute__((section(".text2"))) bool conf_general_measure_flux_linkage(float current, float duty,
+CONF_TEXT2 bool conf_general_measure_flux_linkage(float current, float duty,
 		float min_erpm, float res, float *linkage) {
 
 	mc_configuration *mcconf = mempools_alloc_mcconf();
@@ -962,7 +977,7 @@ __attribute__((section(".text2"))) bool conf_general_measure_flux_linkage(float 
 }
 
 /* Calculate DTG register */
-__attribute__((section(".text2"))) uint8_t conf_general_calculate_deadtime(float deadtime_ns, float core_clock_freq) {
+CONF_TEXT2 uint8_t conf_general_calculate_deadtime(float deadtime_ns, float core_clock_freq) {
 	uint8_t DTG = 0;
 	float timebase = 1.0 / (core_clock_freq / 1000000.0) * 1000.0;
 
@@ -1026,7 +1041,7 @@ __attribute__((section(".text2"))) uint8_t conf_general_calculate_deadtime(float
  * @return
  * Fault code
  */
-__attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloop(float current, float duty,
+CONF_TEXT2 int conf_general_measure_flux_linkage_openloop(float current, float duty,
 		float erpm_per_sec, float res, float ind, float *linkage,
 		float *linkage_undriven, float *undriven_samples, bool *result,
 		float *enc_offset, float *enc_ratio, bool *enc_inverted) {
@@ -1398,7 +1413,7 @@ __attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloo
  * @return
  * The fault code
  */
-__attribute__((section(".text2"))) int conf_general_autodetect_apply_sensors_foc(float current,
+CONF_TEXT2 int conf_general_autodetect_apply_sensors_foc(float current,
 											  bool store_mcconf_on_success, bool send_mcconf_on_success, int *result) {
 	*result = -1;
 	int fault = FAULT_CODE_NONE;
@@ -1572,7 +1587,7 @@ __attribute__((section(".text2"))) int conf_general_autodetect_apply_sensors_foc
 	return fault;
 }
 
-__attribute__((section(".text2"))) void conf_general_calc_apply_foc_cc_kp_ki_gain(mc_configuration *mcconf, float tc) {
+CONF_TEXT2 void conf_general_calc_apply_foc_cc_kp_ki_gain(mc_configuration *mcconf, float tc) {
 	float r = mcconf->foc_motor_r;
 	float l = mcconf->foc_motor_l;
 	float lambda = mcconf->foc_motor_flux_linkage;
@@ -1588,7 +1603,7 @@ __attribute__((section(".text2"))) void conf_general_calc_apply_foc_cc_kp_ki_gai
 	mcconf->foc_observer_gain = gain * 1e6;
 }
 
-__attribute__((section(".text2"))) static int measure_r_l_imax(float current_min, float current_max,
+CONF_TEXT2 static int measure_r_l_imax(float current_min, float current_max,
 							float max_power_loss, float *r, float *l, float *ld_lq_diff, float *i_max) {
 	float current_start = current_max / 50;
 	if (current_start < (current_min * 1.1)) {
