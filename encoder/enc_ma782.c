@@ -68,17 +68,17 @@ static uint8_t ma782_read_reg(ma782_config_t *cfg, uint8_t reg_addr) {
 
 	state->tx_data = (MA782_READ_REG_CMD | MA782_READ_REG_ADDR(reg_addr)) << 8;
 
-	spiSelectI(cfg->spi_dev);
+	spiSelect(cfg->spi_dev);
 	__NOP();
 	spiPolledExchange(cfg->spi_dev, state->tx_data);
-	spiUnselectI(cfg->spi_dev);
+	spiUnselect(cfg->spi_dev);
 	__NOP();
 
 
-	spiSelectI(cfg->spi_dev);
+	spiSelect(cfg->spi_dev);
 	__NOP();
 	state->rx_data = spiPolledExchange(cfg->spi_dev, 0);
-	spiUnselectI(cfg->spi_dev);
+	spiUnselect(cfg->spi_dev);
 
 	return state->rx_data & BIT_MASK(0, 7);
 }
@@ -95,15 +95,15 @@ static bool ma782_write_reg(ma782_config_t *cfg, uint8_t reg_addr, uint8_t reg_v
 					   MA782_WRITE_REG_ADDR(reg_addr)) << 8)
 				     | reg_val;
 
-	spiSelectI(cfg->spi_dev);
+	spiSelect(cfg->spi_dev);
 	spiPolledExchange(cfg->spi_dev, state->tx_data);
-	spiUnselectI(cfg->spi_dev);
+	spiUnselect(cfg->spi_dev);
 
 	__NOP();
 
-	spiSelectI(cfg->spi_dev);
+	spiSelect(cfg->spi_dev);
 	state->rx_data = spiPolledExchange(cfg->spi_dev, 0);
-	spiUnselectI(cfg->spi_dev);
+	spiUnselect(cfg->spi_dev);
 
 	if ((state->rx_data & BIT_MASK(0, 7)) != reg_val) {
 		ma782_error(state, MA782_WRITE_REG_FAIL);
@@ -114,6 +114,20 @@ static bool ma782_write_reg(ma782_config_t *cfg, uint8_t reg_addr, uint8_t reg_v
 		ma782_error(state, MA782_WRITE_READOUT_FAIL);
 		return false;
 	}
+
+	return true;
+}
+
+static bool ma782_read_angle_finish(ma782_config_t *cfg) {
+	ma782_state_t *state = &cfg->state;
+
+	uint16_t angle = (uint16_t)state->rx_data;
+	angle &= ma782_resolution_mask(state);
+
+	float ret = (float)angle * (360.0f / 65535.0f);
+	state->last_enc_angle = ret;
+
+	state->substate = MA782_IDLE;
 
 	return true;
 }
@@ -137,23 +151,13 @@ static bool ma782_read_angle(ma782_config_t *cfg) {
 
 	state->substate = MA782_READ_ANGLE_REQ;
 
-	spiSelectI(cfg->spi_dev);
+	spiSelect(cfg->spi_dev);
 	__NOP();
-	spiStartExchangeI(cfg->spi_dev, 1, &state->tx_data, &state->rx_data);
+	spiExchange(cfg->spi_dev, 1, &state->tx_data, &state->rx_data);
+	spiUnselect(cfg->spi_dev);
 
-	return true;
-}
-
-static bool ma782_read_angle_finish(ma782_config_t *cfg) {
-	ma782_state_t *state = &cfg->state;
-
-	uint16_t angle = (uint16_t)state->rx_data;
-	angle &= ma782_resolution_mask(state);
-
-	float ret = (float)angle * (360.0f / 65535.0f);
-	state->last_enc_angle = ret;
-
-	state->substate = MA782_IDLE;
+	state->spi_cnt++;
+	ma782_read_angle_finish(cfg);
 
 	return true;
 }
@@ -172,14 +176,25 @@ static void ma782_init_config(ma782_config_t *cfg) {
 }
 
 void enc_ma782_routine(ma782_config_t *cfg) {
+	if (cfg->spi_dev == NULL) {
+		return;
+	}
+
 	ma782_state_t *state = &cfg->state;
 
 	// This routine runs at 10 kHz
 	const float alpha = ema_alpha_tau(1.0, 1.0 / 10000.0);
 
+	spiAcquireBus(cfg->spi_dev);
 	if (cfg->spi_dev->state == SPI_READY) {
-		if(state->start > 0) {
+		if (state->start > 0) {
+			if (cfg->spi_dev->config != &(cfg->hw_spi_cfg)) {
+				spiStart(cfg->spi_dev, &(cfg->hw_spi_cfg));
+			}
+			cfg->spi_dev->app_arg = (void*)cfg;
+			cfg->spi_dev->err_cb = ma782_error_cb;
 			ma782_read_angle(cfg);
+			cfg->spi_dev->app_arg = NULL;
 		}
 		ema_step(&state->spi_comm_error_rate, 0.0, alpha);
 	} else {
@@ -187,30 +202,7 @@ void enc_ma782_routine(ma782_config_t *cfg) {
 		ma782_error(state, MA782_SPI_NOT_READY);
 		ema_step(&state->spi_comm_error_rate, 1.0, alpha);
 	}
-}
-
-void compute_ma782_callback(SPIDriver *pspi) {
-	if (pspi != NULL && pspi->app_arg != NULL) {
-
-		ma782_config_t *cfg = (ma782_config_t*)pspi->app_arg;
-		ma782_state_t *state = &cfg->state;
-
-		spiUnselectI(cfg->spi_dev);
-
-		state->spi_cnt++;
-
-		switch (state->substate) {
-			case MA782_IDLE:
-				ma782_error(state, MA782_CALLBACK_IN_IDLE);
-				break;
-			case MA782_READ_ANGLE_REQ:
-				ma782_read_angle_finish(cfg);
-				break;
-			default:
-				ma782_error(state, MA782_UNKNOWN_STATE);
-				break;
-		}
-	}
+	spiReleaseBus(cfg->spi_dev);
 }
 
 static uint8_t ma782_read_fw(ma782_config_t *cfg) {
@@ -237,9 +229,6 @@ bool enc_ma782_init(ma782_config_t *cfg) {
 
 	ma782_init_config(cfg);
 
-	cfg->spi_dev->app_arg = (void*)cfg;
-	cfg->spi_dev->err_cb = ma782_error_cb;
-
 	palSetPadMode(cfg->sck_gpio, cfg->sck_pin,
 			PAL_MODE_ALTERNATE(cfg->spi_af) | PAL_STM32_OSPEED_HIGHEST);
 	palSetPadMode(cfg->miso_gpio, cfg->miso_pin,
@@ -254,13 +243,25 @@ bool enc_ma782_init(ma782_config_t *cfg) {
 	chThdSleepMilliseconds(1);
 	palSetPad(cfg->en_gpio, cfg->en_pin);
 	chThdSleepMilliseconds(1);
+	spiAcquireBus(cfg->spi_dev);
+	cfg->spi_dev->app_arg = NULL;
+	cfg->spi_dev->err_cb = ma782_error_cb;
 	spiStart(cfg->spi_dev, &(cfg->hw_spi_cfg));
+	spiReleaseBus(cfg->spi_dev);
 	chThdSleepMilliseconds(1);
 
+	spiAcquireBus(cfg->spi_dev);
+	if (cfg->spi_dev->config != &(cfg->hw_spi_cfg)) {
+		spiStart(cfg->spi_dev, &(cfg->hw_spi_cfg));
+	}
+	cfg->spi_dev->app_arg = (void*)cfg;
+	cfg->spi_dev->err_cb = ma782_error_cb;
 	bool ret = true;
 	if (!ma782_set_filter_window(cfg, MA782_FILTER_WINDOW)) {
 		ret = false;
 	}
+	cfg->spi_dev->app_arg = NULL;
+	spiReleaseBus(cfg->spi_dev);
 
 	if (ret == true) {
 		state->start = 1;
@@ -271,6 +272,10 @@ bool enc_ma782_init(ma782_config_t *cfg) {
 
 void enc_ma782_deinit(ma782_config_t *cfg) {
 	if (cfg->spi_dev != NULL) {
+		spiAcquireBus(cfg->spi_dev);
+		spiStop(cfg->spi_dev);
+		cfg->spi_dev->app_arg = NULL;
+		spiReleaseBus(cfg->spi_dev);
 
 		palClearPad(cfg->en_gpio, cfg->en_pin);
 
@@ -279,8 +284,6 @@ void enc_ma782_deinit(ma782_config_t *cfg) {
 		palSetPadMode(cfg->nss_gpio, cfg->nss_pin, PAL_MODE_INPUT_PULLUP);
 		palSetPadMode(cfg->mosi_gpio, cfg->mosi_pin, PAL_MODE_INPUT_PULLUP);
 		palSetPadMode(cfg->en_gpio, cfg->en_pin, PAL_MODE_INPUT_PULLDOWN);
-
-		spiStop(cfg->spi_dev);
 
 		cfg->state.last_enc_angle = 0.0f;
 		cfg->state.spi_error_cnt = 0;

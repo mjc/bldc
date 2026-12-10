@@ -175,12 +175,11 @@ TS5700N8501_config_t encoder_cfg_TS5700N8501 = {
 		{0}
 };
 
-void enc_as5x47u_spi_callback(SPIDriver *pspi);
 AS5x47U_config_t encoder_cfg_as5x47u = {
 #ifdef HW_SPI_DEV
 		&HW_SPI_DEV, // spi_dev
 		{//HARDWARE SPI CONFIG
-				enc_as5x47u_spi_callback, HW_SPI_PORT_NSS, HW_SPI_PIN_NSS, SPI_BaudRatePrescaler_8 |
+				NULL, HW_SPI_PORT_NSS, HW_SPI_PIN_NSS, SPI_BaudRatePrescaler_8 |
 				SPI_CR1_CPHA | SPI_DATASIZE_8BIT
 		},
 
@@ -201,14 +200,12 @@ AS5x47U_config_t encoder_cfg_as5x47u = {
 		{0}, // State
 };
 
-// Spi Handler for bissC
-void compute_bissc_callback(SPIDriver *pspi);
+// Spi configuration for bissC
 BISSC_config_t encoder_cfg_bissc = {
 #ifdef HW_SPI_DEV
 		&HW_SPI_DEV, // spi_dev
 		{//HARDWARE SPI CONFIG
-				//NULL, HW_HALL_ENC_GPIO3, HW_HALL_ENC_PIN3, 
-				&compute_bissc_callback, HW_SPI_PORT_NSS, HW_SPI_PIN_NSS, 
+				NULL, HW_SPI_PORT_NSS, HW_SPI_PIN_NSS, 
 				SPI_BaudRatePrescaler_32 | SPI_CR1_CPOL | SPI_CR1_CPHA
 		},
 
@@ -234,13 +231,12 @@ BISSC_config_t encoder_cfg_bissc = {
 #endif
 };
 
-// Spi Handler for MA782
-void compute_ma782_callback(SPIDriver *pspi);
+// Spi configuration for MA782
 ma782_config_t encoder_cfg_ma782 = {
 #ifdef HW_SPI_DEV
 		&HW_SPI_DEV, // spi_dev
 		{//HARDWARE SPI CONFIG
-				compute_ma782_callback, HW_SPI_PORT_NSS, HW_SPI_PIN_NSS,
+				NULL, HW_SPI_PORT_NSS, HW_SPI_PIN_NSS,
 				 SPI_BaudRatePrescaler_32 | SPI_DATASIZE_16BIT,
 		},
 		HW_SPI_GPIO_AF,
