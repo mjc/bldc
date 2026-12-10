@@ -71,6 +71,12 @@ __attribute__((section(".libif"))) static volatile union {
 	char pad[2048];
 } cif;
 
+_Static_assert(sizeof(vesc_c_if) <= sizeof(cif.pad),
+		"vesc_c_if exceeds 2048-byte .libif region");
+_Static_assert(offsetof(vesc_c_if, store_eeprom_vars) ==
+		offsetof(vesc_c_if, foc_set_fw_override) + sizeof(((vesc_c_if *)0)->foc_set_fw_override),
+		"store_eeprom_vars must be appended at the end of vesc_c_if");
+
 static thread_t* lib_running_threads[20];
 static size_t lib_running_threads_cnt = 0;
 
@@ -1077,6 +1083,9 @@ lbm_value ext_load_native_lib(lbm_value *args, lbm_uint argn) {
 
 		// 7.00
 		cif.cif.foc_set_fw_override = mcpwm_foc_set_fw_override;
+
+		// Bulk custom EEPROM extension
+		cif.cif.store_eeprom_vars = conf_general_store_eeprom_vars_custom;
 
 		lib_init_done = true;
 	}
