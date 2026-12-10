@@ -1,7 +1,7 @@
 TARGET = test
 CC = gcc
 TOP = ../..
-CFLAGS = -O2 -g -Wall -Wextra -Werror -std=gnu99 -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+CFLAGS = -O2 -g -Wall -Wextra -Werror -std=gnu99 -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast -DNO_STM32
 CFLAGS += -DHW_SOURCE=\"hw_stub.c\" -DHW_HEADER=\"hw_stub.h\" -DCAN_ENABLE=0
 CFLAGS += -I. -I$(TOP) -I$(TOP)/hwconf -I$(TOP)/util -I$(TOP)/motor -I$(TOP)/applications
 LDFLAGS = -lm
@@ -18,7 +18,7 @@ $(TARGET): $(SOURCES) $(HEADERS)
 	$(CC) $(CFLAGS) $(SOURCES) $(LDFLAGS) -o $@
 
 clean:
-	rm -f $(TARGET)
+	rm -rf $(TARGET) $(TARGET).dSYM
 
 run: $(TARGET)
 	./$(TARGET)
