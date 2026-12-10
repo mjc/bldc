@@ -34,6 +34,9 @@ static uint32_t g_sample_hw_calls = 0;
 static uint32_t g_disable_gate_calls = 0;
 static uint32_t g_flash_erase_calls = 0;
 static uint32_t g_flash_prog_calls = 0;
+static uint32_t g_flash_unlock_calls = 0;
+static bool g_flash_unlocked = false;
+static bool g_motor_release_ok = true;
 static uint16_t g_force_erase_result = FLASH_COMPLETE;
 static uint16_t g_force_prog_result = FLASH_COMPLETE;
 
@@ -209,9 +212,20 @@ void IWDG_Enable(void) {
 	mock_iwdg.KR = 0xCCCC;
 }
 
-void FLASH_Unlock(void) {}
-void FLASH_Lock(void) {}
-void FLASH_ClearFlag(uint32_t flags) { (void)flags; }
+void FLASH_Unlock(void) {
+	assert(g_primask == 1);
+	assert(utils_sys_is_locked());
+	g_flash_unlocked = true;
+	g_flash_unlock_calls++;
+}
+
+void FLASH_Lock(void) {
+	g_flash_unlocked = false;
+}
+
+void FLASH_ClearFlag(uint32_t flags) {
+	(void)flags;
+}
 
 void test_disable_gate(void) {
 	g_disable_gate_calls++;
@@ -221,6 +235,7 @@ uint16_t FLASH_EraseSector(uint32_t sector, uint8_t voltage_range) {
 	(void)sector;
 	(void)voltage_range;
 	g_flash_erase_calls++;
+	assert(g_flash_unlocked);
 	assert(g_primask == 1);
 	assert(utils_sys_is_locked());
 	assert(mock_iwdg.PR == IWDG_Prescaler_256);
@@ -234,6 +249,7 @@ uint16_t FLASH_ProgramByte(uint32_t address, uint8_t data) {
 	(void)address;
 	(void)data;
 	g_flash_prog_calls++;
+	assert(g_flash_unlocked);
 	assert(g_primask == 1);
 	assert(utils_sys_is_locked());
 	assert(mock_iwdg.PR == IWDG_Prescaler_256);
@@ -264,7 +280,9 @@ void mc_interface_set_brake_current(float current) { (void)current; }
 void mc_interface_ignore_input_both(int time_ms) { (void)time_ms; }
 bool mc_interface_wait_for_motor_release_both(float timeout) {
 	(void)timeout;
-	return true;
+	/* Verify flash is not unlocked before motor release completes. */
+	assert(!g_flash_unlocked);
+	return g_motor_release_ok;
 }
 uint64_t mc_interface_get_odometer(void) { return 0; }
 const app_configuration *app_get_configuration(void) { return &g_app_conf; }
@@ -392,6 +410,17 @@ int main(void) {
 	chSysUnlock();
 	assert(g_primask == 0);
 	assert(!utils_sys_is_locked());
+	assert(!g_flash_unlocked);
+
+	/* 4. Motor release timeout must not unlock flash or touch IWDG/mutex */
+	uint32_t unlocks_before = g_flash_unlock_calls;
+	g_motor_release_ok = false;
+	assert(flash_helper_erase_new_app(1024) == 100);
+	assert(flash_helper_erase_bootloader() == 100);
+	assert(flash_helper_write_nvm(data, sizeof(data), 0) == false);
+	assert(g_flash_unlock_calls == unlocks_before);
+	assert(!g_flash_unlocked);
+	g_motor_release_ok = true;
 
 	printf("All iwdt_shutdown_deadlock tests passed (%u mtx locks, %u contended waits, %u IWDG atomic checks).\n",
 	       g_mtx_lock_calls, g_mtx_contended_waits, g_iwdg_atomic_reconfig_checks);
