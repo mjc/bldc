@@ -7,6 +7,8 @@
 #include <assert.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -189,12 +191,105 @@ static void test_mahony_local_normalization(void) {
 typedef struct {
 	volatile bool stop;
 	uint32_t samples_written;
+	bool write_mag;
 } writer_ctx_t;
 
 typedef struct {
 	writer_ctx_t *writer;
 	uint64_t reads_done;
 } reader_ctx_t;
+
+static volatile uint32_t g_preempt_reads = 0;
+static volatile uint32_t g_preempt_fail_mask = 0;
+
+static uint32_t check_consistent_snapshot(bool check_mag, bool allow_zero_fallback) {
+	uint32_t fail = 0;
+
+	float q[4];
+	imu_get_quaternions(q);
+	for (int i = 0; i < 4; i++) {
+		if (!isfinite(q[i])) {
+			fail |= 1U << 0;
+		}
+	}
+	float qn = quat_norm(q);
+	if (!(fabsf(qn - 1.0f) < 1e-3f)) {
+		fail |= 1U << 1;
+	}
+
+	float rpy[3];
+	imu_get_rpy(rpy);
+	for (int i = 0; i < 3; i++) {
+		if (!isfinite(rpy[i])) {
+			fail |= 1U << 2;
+		}
+	}
+
+	float acc[3];
+	imu_get_accel(acc);
+	for (int i = 0; i < 3; i++) {
+		if (!isfinite(acc[i]) || !(fabsf(acc[i]) < 5.0f)) {
+			fail |= 1U << 3;
+		}
+	}
+	if (!(acc[0] == acc[1] && acc[1] == acc[2])) {
+		fail |= 1U << 4;
+	}
+
+	float gyro[3];
+	imu_get_gyro(gyro);
+	for (int i = 0; i < 3; i++) {
+		if (!isfinite(gyro[i]) || !(fabsf(gyro[i]) < 1500.0f)) {
+			fail |= 1U << 5;
+		}
+	}
+	if (!(gyro[0] == gyro[1] && gyro[1] == gyro[2])) {
+		fail |= 1U << 6;
+	}
+
+	if (check_mag) {
+		float mag[3];
+		imu_get_mag(mag);
+		for (int i = 0; i < 3; i++) {
+			if (!isfinite(mag[i])) {
+				fail |= 1U << 7;
+			}
+		}
+		bool valid_mag = (fabsf(mag[0]) == 1.0f && mag[0] == -mag[1] && mag[0] == mag[2]);
+		bool zero_mag = allow_zero_fallback &&
+			(mag[0] == 0.0f && mag[1] == 0.0f && mag[2] == 0.0f);
+		if (!valid_mag && !zero_mag) {
+			fail |= 1U << 8;
+		}
+	}
+
+	float acc_d[3];
+	imu_get_accel_derotated(acc_d);
+	for (int i = 0; i < 3; i++) {
+		if (!isfinite(acc_d[i]) || !(fabsf(acc_d[i]) < 10.0f)) {
+			fail |= 1U << 9;
+		}
+	}
+
+	float gyro_d[3];
+	imu_get_gyro_derotated(gyro_d);
+	for (int i = 0; i < 3; i++) {
+		if (!isfinite(gyro_d[i]) || !(fabsf(gyro_d[i]) < 3000.0f)) {
+			fail |= 1U << 10;
+		}
+	}
+
+	return fail;
+}
+
+static void preempt_sigusr1_handler(int sig) {
+	(void)sig;
+	uint32_t fail = check_consistent_snapshot(true, false);
+	if (fail != 0U) {
+		__atomic_fetch_or(&g_preempt_fail_mask, fail, __ATOMIC_RELAXED);
+	}
+	__atomic_fetch_add(&g_preempt_reads, 1U, __ATOMIC_RELAXED);
+}
 
 static void *writer_thread_fn(void *arg) {
 	writer_ctx_t *ctx = (writer_ctx_t *)arg;
@@ -212,11 +307,15 @@ static void *writer_thread_fn(void *arg) {
 		float gyro_val = 10000.0f + 1000.0f + sign * 50.0f;
 		float acc[3] = {acc_val, acc_val, acc_val};
 		float gyro[3] = {gyro_val, gyro_val, gyro_val};
-		float mag[3] = {0.0f, 0.0f, 0.0f};
+		float mag[3] = {
+			ctx->write_mag ? sign : 0.0f,
+			ctx->write_mag ? -sign : 0.0f,
+			ctx->write_mag ? sign : 0.0f,
+		};
 		cb(acc, gyro, mag, dt);
 		k++;
+		__atomic_store_n(&ctx->samples_written, k, __ATOMIC_RELEASE);
 	}
-	ctx->samples_written = k;
 	return NULL;
 }
 
@@ -225,54 +324,12 @@ static void *reader_thread_fn(void *arg) {
 	uint64_t reads = 0;
 
 	while (!__atomic_load_n(&ctx->writer->stop, __ATOMIC_ACQUIRE)) {
-		float q[4];
-		imu_get_quaternions(q);
-		for (int i = 0; i < 4; i++) {
-			assert(isfinite(q[i]));
+		uint32_t fail = check_consistent_snapshot(ctx->writer->write_mag, true);
+		if (fail != 0U) {
+			fprintf(stderr, "reader_thread_fn fail=0x%x write_mag=%d\n",
+					fail, (int)ctx->writer->write_mag);
+			assert(fail == 0U);
 		}
-		float qn = quat_norm(q);
-		assert(fabsf(qn - 1.0f) < 1e-3f);
-
-		float rpy[3];
-		imu_get_rpy(rpy);
-		for (int i = 0; i < 3; i++) {
-			assert(isfinite(rpy[i]));
-		}
-
-		float acc[3];
-		imu_get_accel(acc);
-		for (int i = 0; i < 3; i++) {
-			assert(isfinite(acc[i]));
-			// Must never observe pre-offset (~10000) or pre-biquad (+/-50) values.
-			assert(fabsf(acc[i]) < 5.0f);
-		}
-		// All three axes receive identical input and identical biquads, so any
-		// cross-sample tear between axes breaks exact equality.
-		assert(acc[0] == acc[1] && acc[1] == acc[2]);
-
-		float gyro[3];
-		imu_get_gyro(gyro);
-		for (int i = 0; i < 3; i++) {
-			assert(isfinite(gyro[i]));
-			// Must never observe pre-offset (~11000) values.
-			assert(fabsf(gyro[i]) < 1500.0f);
-		}
-		assert(gyro[0] == gyro[1] && gyro[1] == gyro[2]);
-
-		float acc_d[3];
-		imu_get_accel_derotated(acc_d);
-		for (int i = 0; i < 3; i++) {
-			assert(isfinite(acc_d[i]));
-			assert(fabsf(acc_d[i]) < 10.0f);
-		}
-
-		float gyro_d[3];
-		imu_get_gyro_derotated(gyro_d);
-		for (int i = 0; i < 3; i++) {
-			assert(isfinite(gyro_d[i]));
-			assert(fabsf(gyro_d[i]) < 3000.0f);
-		}
-
 		reads++;
 	}
 
@@ -280,7 +337,7 @@ static void *reader_thread_fn(void *arg) {
 	return NULL;
 }
 
-static void run_concurrent_mode(AHRS_MODE mode) {
+static void setup_concurrent_imu(AHRS_MODE mode, bool write_mag) {
 	test_stubs_reset();
 	imu_off();
 
@@ -305,7 +362,11 @@ static void run_concurrent_mode(AHRS_MODE mode) {
 	const float seed_g = 1.0f / sqrtf(3.0f);
 	float seed_acc[3] = {10000.0f + seed_g, 10000.0f + seed_g, 10000.0f + seed_g};
 	float seed_gyro[3] = {10000.0f, 10000.0f, 10000.0f};
-	float seed_mag[3] = {0.0f, 0.0f, 0.0f};
+	float seed_mag[3] = {
+		write_mag ? 1.0f : 0.0f,
+		write_mag ? -1.0f : 0.0f,
+		write_mag ? 1.0f : 0.0f,
+	};
 	cb(seed_acc, seed_gyro, seed_mag, 1.0f / 416.0f);
 	test_set_systime_ms(300);
 
@@ -314,12 +375,20 @@ static void run_concurrent_mode(AHRS_MODE mode) {
 		float sign = (i & 1) ? 1.0f : -1.0f;
 		float p_acc[3] = {10000.0f + sign * 50.0f, 10000.0f + sign * 50.0f, 10000.0f + sign * 50.0f};
 		float p_gyro[3] = {11000.0f + sign * 50.0f, 11000.0f + sign * 50.0f, 11000.0f + sign * 50.0f};
-		float p_mag[3] = {0.0f, 0.0f, 0.0f};
+		float p_mag[3] = {
+			write_mag ? sign : 0.0f,
+			write_mag ? -sign : 0.0f,
+			write_mag ? sign : 0.0f,
+		};
 		cb(p_acc, p_gyro, p_mag, 1.0f / 416.0f);
 	}
 	assert(imu_startup_done());
+}
 
-	writer_ctx_t writer = { .stop = false, .samples_written = 0 };
+static void run_concurrent_mode(AHRS_MODE mode) {
+	setup_concurrent_imu(mode, false);
+
+	writer_ctx_t writer = { .stop = false, .samples_written = 0, .write_mag = false };
 	reader_ctx_t readers[3];
 	pthread_t writer_tid;
 	pthread_t reader_tids[ARRAY_LEN(readers)];
@@ -353,11 +422,76 @@ static void test_concurrent_snapshot_no_tearing(void) {
 	run_concurrent_mode(AHRS_MODE_MADGWICK_FUSION);
 }
 
+// Simulate a high-priority ISR reader preempting the IMU writer thread directly
+// across 2-slot ping-pong writes. With a single-buffer seqlock, preempting an
+// active write spins forever; with ping-pong slots, the reader always finds a
+// complete slot or bounded fallback without livelock or tearing.
+static void test_reader_preempts_ping_pong_writer(void) {
+	setup_concurrent_imu(AHRS_MODE_MAHONY, true);
+
+	// Warm up reader paths before installing the signal handler.
+	assert(check_consistent_snapshot(true, false) == 0U);
+
+	__atomic_store_n(&g_preempt_reads, 0U, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_preempt_fail_mask, 0U, __ATOMIC_RELEASE);
+
+	struct sigaction sa, old_sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = preempt_sigusr1_handler;
+	sigemptyset(&sa.sa_mask);
+	assert(sigaction(SIGUSR1, &sa, &old_sa) == 0);
+
+	writer_ctx_t writer = { .stop = false, .samples_written = 0, .write_mag = true };
+	reader_ctx_t readers[2];
+	pthread_t writer_tid;
+	pthread_t reader_tids[ARRAY_LEN(readers)];
+
+	assert(pthread_create(&writer_tid, NULL, writer_thread_fn, &writer) == 0);
+	for (size_t i = 0; i < ARRAY_LEN(readers); i++) {
+		readers[i].writer = &writer;
+		readers[i].reads_done = 0;
+		assert(pthread_create(&reader_tids[i], NULL, reader_thread_fn, &readers[i]) == 0);
+	}
+
+	while (__atomic_load_n(&writer.samples_written, __ATOMIC_ACQUIRE) < 100U) {
+		sched_yield();
+	}
+
+	uint32_t last_written = 0;
+	for (int i = 0; i < 2000; i++) {
+		assert(pthread_kill(writer_tid, SIGUSR1) == 0);
+		// Let the writer advance at least one sample between preemptions so
+		// signals land across consecutive ping-pong slot flips.
+		uint32_t cur = __atomic_load_n(&writer.samples_written, __ATOMIC_ACQUIRE);
+		if (cur == last_written) {
+			struct timespec ts = { .tv_sec = 0, .tv_nsec = 2000L };
+			nanosleep(&ts, NULL);
+		}
+		last_written = cur;
+	}
+
+	__atomic_store_n(&writer.stop, true, __ATOMIC_RELEASE);
+	assert(pthread_join(writer_tid, NULL) == 0);
+	uint64_t total_reads = 0;
+	for (size_t i = 0; i < ARRAY_LEN(readers); i++) {
+		assert(pthread_join(reader_tids[i], NULL) == 0);
+		total_reads += readers[i].reads_done;
+	}
+
+	assert(sigaction(SIGUSR1, &old_sa, NULL) == 0);
+	assert(__atomic_load_n(&g_preempt_fail_mask, __ATOMIC_ACQUIRE) == 0U);
+	assert(__atomic_load_n(&g_preempt_reads, __ATOMIC_ACQUIRE) >= 200U);
+	assert(writer.samples_written > 1000U);
+	assert(total_reads > 1000U);
+	imu_off();
+}
+
 int main(void) {
 	test_fusion_ahrs_accmagp_init();
 	test_biquad_nyquist_guard_and_reinit_reset();
 	test_mahony_local_normalization();
 	test_concurrent_snapshot_no_tearing();
+	test_reader_preempts_ping_pong_writer();
 	printf("All imu_snapshot tests passed.\n");
 	return 0;
 }

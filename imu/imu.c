@@ -62,10 +62,13 @@ typedef struct {
 // Private variables
 static ATTITUDE_INFO m_att;
 static FusionAhrs m_fusionAhrs;
-static imu_snapshot_t m_snap = {
-	.q0 = 1.0f,
+static imu_snapshot_t m_snap_buf[2] = {
+	{ .q0 = 1.0f },
+	{ .q0 = 1.0f },
 };
-static uint32_t m_snap_seq = 0;
+static uint32_t m_snap_seq[2] = { 0, 0 };
+static uint32_t m_snap_idx = 0;
+static MUTEX_DECL(m_snap_write_mtx);
 static transport_t m_transport;
 #if defined(IMU_DRDY_GPIO) || defined(IMU_EXT_DRDY_GPIO)
 static drdy_t m_drdy;
@@ -156,36 +159,57 @@ static void imu_ext_transport_init(void) {
 
 // Publish a consistent attitude and sensor snapshot for lower-priority readers
 // without masking interrupts via chSysLock() (which would add FOC ISR jitter).
+// Uses a 2-slot ping-pong buffer so a high-priority reader preempting a writer
+// still finds the previously published active slot complete and wait-free.
 static void imu_publish_snapshot(const ATTITUDE_INFO *att,
 		const float accel[3], const float gyro[3], const float mag[3]) {
-	uint32_t seq = __atomic_load_n(&m_snap_seq, __ATOMIC_RELAXED);
-	__atomic_store_n(&m_snap_seq, seq + 1U, __ATOMIC_RELAXED);
+	chMtxLock(&m_snap_write_mtx);
+
+	uint32_t next = (__atomic_load_n(&m_snap_idx, __ATOMIC_RELAXED) & 1U) ^ 1U;
+	uint32_t seq = __atomic_load_n(&m_snap_seq[next], __ATOMIC_RELAXED);
+	__atomic_store_n(&m_snap_seq[next], seq + 1U, __ATOMIC_RELAXED);
 	__atomic_thread_fence(__ATOMIC_ACQ_REL);
 
-	m_snap.q0 = att->q0;
-	m_snap.q1 = att->q1;
-	m_snap.q2 = att->q2;
-	m_snap.q3 = att->q3;
-	memcpy(m_snap.accel, accel, sizeof(m_snap.accel));
-	memcpy(m_snap.gyro, gyro, sizeof(m_snap.gyro));
-	memcpy(m_snap.mag, mag, sizeof(m_snap.mag));
+	m_snap_buf[next].q0 = att->q0;
+	m_snap_buf[next].q1 = att->q1;
+	m_snap_buf[next].q2 = att->q2;
+	m_snap_buf[next].q3 = att->q3;
+	memcpy(m_snap_buf[next].accel, accel, sizeof(m_snap_buf[next].accel));
+	memcpy(m_snap_buf[next].gyro, gyro, sizeof(m_snap_buf[next].gyro));
+	memcpy(m_snap_buf[next].mag, mag, sizeof(m_snap_buf[next].mag));
 
-	__atomic_store_n(&m_snap_seq, seq + 2U, __ATOMIC_RELEASE);
+	__atomic_store_n(&m_snap_seq[next], seq + 2U, __ATOMIC_RELEASE);
+	__atomic_store_n(&m_snap_idx, next, __ATOMIC_RELEASE);
+
+	chMtxUnlock(&m_snap_write_mtx);
 }
 
 static void imu_read_snapshot(imu_snapshot_t *out) {
-	for (;;) {
-		uint32_t s1 = __atomic_load_n(&m_snap_seq, __ATOMIC_ACQUIRE);
-		if (s1 & 1U) {
-			continue;
-		}
-		*out = m_snap;
-		__atomic_thread_fence(__ATOMIC_ACQ_REL);
-		uint32_t s2 = __atomic_load_n(&m_snap_seq, __ATOMIC_RELAXED);
-		if (s1 == s2) {
-			break;
+	for (int attempt = 0; attempt < 4; attempt++) {
+		uint32_t idx = __atomic_load_n(&m_snap_idx, __ATOMIC_ACQUIRE) & 1U;
+		uint32_t s1 = __atomic_load_n(&m_snap_seq[idx], __ATOMIC_ACQUIRE);
+		if ((s1 & 1U) == 0U) {
+			*out = m_snap_buf[idx];
+			__atomic_thread_fence(__ATOMIC_ACQ_REL);
+			uint32_t s2 = __atomic_load_n(&m_snap_seq[idx], __ATOMIC_RELAXED);
+			if (s1 == s2 && (__atomic_load_n(&m_snap_idx, __ATOMIC_ACQUIRE) & 1U) == idx) {
+				return;
+			}
 		}
 	}
+
+	uint32_t fallback = (__atomic_load_n(&m_snap_idx, __ATOMIC_ACQUIRE) & 1U) ^ 1U;
+	uint32_t f1 = __atomic_load_n(&m_snap_seq[fallback], __ATOMIC_ACQUIRE);
+	if ((f1 & 1U) == 0U) {
+		*out = m_snap_buf[fallback];
+		__atomic_thread_fence(__ATOMIC_ACQ_REL);
+		if (__atomic_load_n(&m_snap_seq[fallback], __ATOMIC_RELAXED) == f1) {
+			return;
+		}
+	}
+
+	memset(out, 0, sizeof(*out));
+	out->q0 = 1.0f;
 }
 
 static void imu_read_attitude(ATTITUDE_INFO *att) {

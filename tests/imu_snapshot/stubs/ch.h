@@ -1,6 +1,7 @@
 #ifndef CH_H
 #define CH_H
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -13,6 +14,17 @@
 typedef uint32_t systime_t;
 typedef int tprio_t;
 typedef int binary_semaphore_t;
+typedef pthread_mutex_t mutex_t;
+
+#define MUTEX_DECL(name) mutex_t name = PTHREAD_MUTEX_INITIALIZER
+
+static inline void chMtxLock(mutex_t *mp) {
+	pthread_mutex_lock(mp);
+}
+
+static inline void chMtxUnlock(mutex_t *mp) {
+	pthread_mutex_unlock(mp);
+}
 
 systime_t chVTGetSystemTimeX(void);
 void chThdSleepMilliseconds(uint32_t ms);
