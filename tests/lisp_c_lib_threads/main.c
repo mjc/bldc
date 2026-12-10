@@ -2109,6 +2109,94 @@ static void test_unload_clears_extensions_before_releasing_slot(void) {
 	g_stub_array_arg = NULL;
 }
 
+typedef struct {
+	atomic_int stop_calls;
+	bool cleared_before_stop;
+	lbm_uint ext_index;
+} stop_ext_order_ctx_t;
+
+typedef struct {
+	stop_ext_order_ctx_t *obs;
+	void *payload;
+} stop_ext_order_arg_t;
+
+static stop_ext_order_ctx_t *g_stop_ext_obs = NULL;
+
+static void stop_ext_order_stop_fn(void *raw_arg) {
+	stop_ext_order_arg_t *a = (stop_ext_order_arg_t *)raw_arg;
+	assert(a != NULL);
+	lbm_uint idx = a->obs->ext_index;
+	a->obs->cleared_before_stop =
+		(extension_table[idx].fptr == lbm_extensions_default &&
+		 extension_table[idx].name == NULL);
+	atomic_fetch_add(&a->obs->stop_calls, 1);
+	lbm_free(a->payload);
+	lbm_free(a);
+}
+
+static bool init_stop_ext_order(void *raw_info) {
+	lib_info *info = (lib_info *)raw_info;
+	assert(lib_add_extension(g_active_img->ext_name, partial_mock_ext));
+	stop_ext_order_arg_t *a = lbm_malloc_reserve(sizeof(*a));
+	assert(a != NULL);
+	a->payload = lbm_malloc_reserve(32);
+	assert(a->payload != NULL);
+	a->obs = g_stop_ext_obs;
+	info->arg = a;
+	info->stop_fun = stop_ext_order_stop_fn;
+	return true;
+}
+
+static void test_unload_clears_extensions_before_stop_fun(void) {
+	test_reset_extensions();
+	fake_ext_lib_image_t img = { .ext_name = "ext-stop-order" };
+	lbm_array_header_t hdr = {
+		.size = sizeof(img),
+		.data = (lbm_uint *)&img,
+	};
+	stop_ext_order_ctx_t obs = {
+		.stop_calls = 0,
+		.cleared_before_stop = false,
+		.ext_index = 0,
+	};
+
+	g_stub_array_arg = &hdr;
+	g_active_img = &img;
+	g_stop_ext_obs = &obs;
+	g_lib_init_hook = init_stop_ext_order;
+
+	lbm_value arg_val = g_stub_array_val;
+	assert(ext_load_native_lib(&arg_val, 1) == lbm_enc_sym(SYM_TRUE));
+	assert(extension_table[0].fptr == partial_mock_ext);
+	assert(extension_table[0].name == img.ext_name);
+
+	assert(ext_unload_native_lib(&arg_val, 1) == lbm_enc_sym(SYM_TRUE));
+	assert(atomic_load(&obs.stop_calls) == 1);
+	assert(obs.cleared_before_stop &&
+		"Extensions in unloading slot must be cleared before stop_fun runs");
+	assert(extension_table[0].fptr(NULL, 0) == ENC_SYM_EERROR);
+	assert(g_active_allocs == 0);
+
+	/* Also verify the lispif_stop_lib() teardown path clears extensions before stop_fun. */
+	obs.stop_calls = 0;
+	obs.cleared_before_stop = false;
+	obs.ext_index = 1;
+	assert(ext_load_native_lib(&arg_val, 1) == lbm_enc_sym(SYM_TRUE));
+	assert(extension_table[1].fptr == partial_mock_ext);
+	lispif_stop_lib();
+	assert(atomic_load(&obs.stop_calls) == 1);
+	assert(obs.cleared_before_stop &&
+		"lispif_stop_lib must clear extensions before stop_fun runs");
+	assert(extension_table[1].fptr(NULL, 0) == ENC_SYM_EERROR);
+	assert(g_active_allocs == 0);
+	lispif_start_lib();
+
+	g_lib_init_hook = NULL;
+	g_stop_ext_obs = NULL;
+	g_active_img = NULL;
+	g_stub_array_arg = NULL;
+}
+
 static void *start_lib_pthread(void *raw) {
 	atomic_int *done = (atomic_int *)raw;
 	lispif_start_lib();
@@ -2208,6 +2296,7 @@ int main(void) {
 	test_stop_lib_drains_spawn_before_stop_callback();
 	test_failed_init_runs_cleanup_and_clears_extensions();
 	test_unload_clears_extensions_before_releasing_slot();
+	test_unload_clears_extensions_before_stop_fun();
 	test_start_lib_waits_for_active_stop_lib();
 
 	printf("All lisp_c_lib_threads checks passed (chThdWait calls: %d, active allocs: %d)\n",
