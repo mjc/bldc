@@ -21,6 +21,7 @@
 
 #include "lsm6ds3.h"
 #include "commands.h"
+#include "timer.h"
 
 /*
  * Anti-alias low-pass cutoffs at different IMU_FILTER values:
@@ -105,10 +106,35 @@ static uint8_t odr_index(uint16_t rate_hz, uint16_t max_hz) {
 	return i;
 }
 
+static bool reset_device(imu_device_t *dev) {
+	// Power down accel and gyro before reset so outputs and filters start clean,
+	// then issue SW_RESET (clears stale INT1_CTRL, FIFO, and control registers).
+	bool ok = write_reg(dev, LSM6DS3_ACC_GYRO_CTRL1_XL, LSM6DS3_ACC_GYRO_ODR_XL_POWER_DOWN) &&
+			write_reg(dev, LSM6DS3_ACC_GYRO_CTRL2_G, LSM6DS3_ACC_GYRO_ODR_G_POWER_DOWN) &&
+			write_reg(dev, LSM6DS3_ACC_GYRO_CTRL3_C, LSM6DS3_ACC_GYRO_SW_RESET_RESET_DEVICE);
+	if (!ok) {
+		return false;
+	}
+
+	// SW_RESET self-clears within 50 us on LSM6DS3TR-C (AN5130 §5.7).
+	timer_sleep(50e-6f);
+	for (int i = 0; i < 10; i++) {
+		uint8_t ctrl3 = 0;
+		if (!read_reg(dev, LSM6DS3_ACC_GYRO_CTRL3_C, &ctrl3)) {
+			return false;
+		}
+		if (!(ctrl3 & LSM6DS3_ACC_GYRO_SW_RESET_RESET_DEVICE)) {
+			return write_reg(dev, LSM6DS3_ACC_GYRO_INT1_CTRL, 0);
+		}
+		timer_sleep(50e-6f);
+	}
+	return false;
+}
+
 static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	(void)use_mag;
 
-	uint8_t rxb[1];
+	uint8_t rxb[1] = {0};
 
 	dev->dev_addr = LSM6DS3_ACC_GYRO_ADDR_A;
 	bool ok = read_reg(dev, LSM6DS3_ACC_GYRO_WHO_AM_I_REG, rxb);
@@ -127,6 +153,8 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 		is_trc = true;
 		dev->variant = "TR-C";
 	}
+
+	ok = ok && reset_device(dev);
 
 	// The non-TR-C gyro tops out at 1660 Hz; the TR-C gyro reaches the accel's 6660 Hz.
 	uint16_t gyro_max = is_trc ? 6660 : 1660;
@@ -149,18 +177,18 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	}
 
 	// Accelerometer resolution and data rate
-	uint8_t regv = LSM6DS3_ACC_GYRO_FS_XL_16g | accel_odr;
+	uint8_t ctrl1_xl = LSM6DS3_ACC_GYRO_FS_XL_16g | accel_odr;
 
 	// Accelerometer filtering
 	#define LSM6DS3TRC_BW0_XL 0x1
 	#define LSM6DS3TRC_LPF1_BW_SEL 0x2
 	if (is_trc) {
 		// Always use accelerometer analog low-pass at 400Hz
-		regv |= LSM6DS3TRC_BW0_XL;
+		ctrl1_xl |= LSM6DS3TRC_BW0_XL;
 		// In DRDY mode the accel runs at the sample rate, so anti-alias with the digital LPF1:
 		// ODR/2 (LOW) or ODR/4 (MEDIUM). HIGH switches to LPF2 in CTRL8_XL below.
 		if (dev->use_drdy && filter == IMU_FILTER_MEDIUM) {
-			regv |= LSM6DS3TRC_LPF1_BW_SEL;
+			ctrl1_xl |= LSM6DS3TRC_LPF1_BW_SEL;
 		}
 	} else {
 		// Standard LSM6DS3: absolute analog anti-alias (BW_XL) targeting rate/2 (LOW), rate/4
@@ -171,83 +199,82 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 		uint16_t scaled_rate = filter == IMU_FILTER_HIGH ? dev->sample_rate_hz / 2 :
 				filter == IMU_FILTER_MEDIUM ? dev->sample_rate_hz : dev->sample_rate_hz * 2;
 		if (scaled_rate <= 208) {
-			regv |= LSM6DS3_ACC_GYRO_BW_XL_50Hz;
+			ctrl1_xl |= LSM6DS3_ACC_GYRO_BW_XL_50Hz;
 		} else if (scaled_rate <= 416) {
-			regv |= LSM6DS3_ACC_GYRO_BW_XL_100Hz;
+			ctrl1_xl |= LSM6DS3_ACC_GYRO_BW_XL_100Hz;
 		} else if (scaled_rate <= 833) {
-			regv |= LSM6DS3_ACC_GYRO_BW_XL_200Hz;
+			ctrl1_xl |= LSM6DS3_ACC_GYRO_BW_XL_200Hz;
 		}
 		// else: BW_XL_400Hz (register value 0x00, the widest)
 	}
 
-	ok = ok && write_reg(dev, LSM6DS3_ACC_GYRO_CTRL1_XL, regv);
+	// Configure block update, register auto-increment, and DRDY / SPI interface
+	// settings before enabling sensor ODRs (AN5130 §4.3.1).
+	uint8_t ctrl3_c = LSM6DS3_ACC_GYRO_BDU_BLOCK_UPDATE | LSM6DS3_ACC_GYRO_IF_INC_ENABLED;
+	ok = ok && write_reg(dev, LSM6DS3_ACC_GYRO_CTRL3_C, ctrl3_c);
 
-	// Extra accelerometer filtering for TRC variant
+	// Miscellaneous filtering, DRDY masking, and SPI-only configuration in CTRL4_C
+	// TRC Variant CTRL4 register is very different from other variants
+	uint8_t ctrl4_c = is_trc ? LSM6DS3_ACC_GYRO_LPF1_SEL_G_ENABLED
+			: LSM6DS3_ACC_GYRO_BW_SCAL_ODR_ENABLED;
+	if (dev->use_drdy) {
+		ctrl4_c |= LSM6DS3_ACC_GYRO_DRDY_MSK_ENABLED;
+	}
+	if (transport_is_spi(dev->transport)) {
+		ctrl4_c |= LSM6DS3_ACC_GYRO_I2C_DISABLE_SPI_ONLY;
+	}
+	ok = ok && write_reg(dev, LSM6DS3_ACC_GYRO_CTRL4_C, ctrl4_c);
+
+	// Use 75 us pulsed DRDY on TR-C so INT1 always produces a rising edge on EXTI.
+	// Original LSM6DS3 (0x69) maps 0x0B to ORIENT_CFG_G with bits [7:6] reserved 0,
+	// so leave 0x0B untouched on non-TR-C variants.
+	if (is_trc && dev->use_drdy) {
+		ok = ok && write_reg(dev, LSM6DS3TRC_ACC_GYRO_DRDY_PULSE_CFG_G,
+				LSM6DS3TRC_ACC_GYRO_DRDY_PULSED_ENABLED);
+	}
+
 	if (is_trc) {
+		// Extra accelerometer filtering for TRC variant
 		#define LSM6DS3TRC_LPF2_XL_EN 0x80
 		#define LSM6DS3TRC_HPCF_XL_ODR9 0x40
 		#define LSM6DS3TRC_HPCF_XL_ODR50 0x00
 		#define LSM6DS3TRC_HPCF_XL_ODR100 0x20
-		regv = 0;
+		uint8_t ctrl8_xl = 0;
 		if (dev->use_drdy) {
 			// Accel at the sample rate: LOW/MEDIUM use LPF1 (ODR/2, ODR/4 set above); HIGH
 			// uses LPF2 at ODR/9 for a tighter cutoff.
 			if (filter == IMU_FILTER_HIGH) {
-				regv |= LSM6DS3TRC_LPF2_XL_EN | LSM6DS3TRC_HPCF_XL_ODR9;
+				ctrl8_xl |= LSM6DS3TRC_LPF2_XL_EN | LSM6DS3TRC_HPCF_XL_ODR9;
 			}
 		} else {
 			// Poll (accel at 6660 Hz): LPF2 anti-aliases the sub-sampled stream.
 			if (filter == IMU_FILTER_MEDIUM) {
-				regv |= LSM6DS3TRC_LPF2_XL_EN | LSM6DS3TRC_HPCF_XL_ODR50;
+				ctrl8_xl |= LSM6DS3TRC_LPF2_XL_EN | LSM6DS3TRC_HPCF_XL_ODR50;
 			} else if (filter == IMU_FILTER_HIGH) {
-				regv |= LSM6DS3TRC_LPF2_XL_EN | LSM6DS3TRC_HPCF_XL_ODR100;
+				ctrl8_xl |= LSM6DS3TRC_LPF2_XL_EN | LSM6DS3TRC_HPCF_XL_ODR100;
 			}
 		}
+		ok = ok && write_reg(dev, LSM6DS3_ACC_GYRO_CTRL8_XL, ctrl8_xl);
 
-		ok = ok && write_reg(dev, LSM6DS3_ACC_GYRO_CTRL8_XL, regv);
-	}
-
-	// Gyro resolution and data rate
-	regv = LSM6DS3_ACC_GYRO_FS_G_2000dps | gyro_odr;
-	ok = ok && write_reg(dev, LSM6DS3_ACC_GYRO_CTRL2_G, regv);
-
-	// Extra gyro filtering for TRC variant
-	if (is_trc) {
+		// Extra gyro filtering for TRC variant
 		#define LSM6DS3TRC_FTYPE_L 0x00
 		#define LSM6DS3TRC_FTYPE_M 0x01
 		#define LSM6DS3TRC_FTYPE_H 0x02
-		regv = 0;
+		uint8_t ctrl6_g = 0;
 		if (filter == IMU_FILTER_LOW) {
-			regv |= LSM6DS3TRC_FTYPE_L;
+			ctrl6_g |= LSM6DS3TRC_FTYPE_L;
 		} else if (filter == IMU_FILTER_MEDIUM) {
-			regv |= LSM6DS3TRC_FTYPE_M;
+			ctrl6_g |= LSM6DS3TRC_FTYPE_M;
 		} else if (filter == IMU_FILTER_HIGH) {
-			regv |= LSM6DS3TRC_FTYPE_H;
+			ctrl6_g |= LSM6DS3TRC_FTYPE_H;
 		}
-
-		ok = ok && write_reg(dev, LSM6DS3_ACC_GYRO_CTRL6_G, regv);
+		ok = ok && write_reg(dev, LSM6DS3_ACC_GYRO_CTRL6_G, ctrl6_g);
 	}
 
-	// Miscellaneous filtering configuration in CTRL4_C
-	// TRC Variant CTRL4 register is very different from other variants
-	regv = 0;
-	if (is_trc) {
-		// Enable gyroscope digital low-pass filter LPF1
-		regv = LSM6DS3_ACC_GYRO_LPF1_SEL_G_ENABLED;
-	} else {
-		// Standard LSM6DS3: use the manually-set BW_XL anti-alias (CTRL1_XL above) instead of the
-		// ODR-tied automatic bandwidth, which is disabled at the 6.66 kHz poll ODR (table 48).
-		regv = LSM6DS3_ACC_GYRO_BW_SCAL_ODR_ENABLED;
-	}
-	#define LSM6DS3_ACC_GYRO_DRDY_MASK 0x08 // CTRL4_C: hold DRDY off until the filters settle
-	if (dev->use_drdy) {
-		regv |= LSM6DS3_ACC_GYRO_DRDY_MASK;
-	}
-	ok = ok && write_reg(dev, LSM6DS3_ACC_GYRO_CTRL4_C, regv);
-
-	// Configure block update and register auto-increment
-	regv = LSM6DS3_ACC_GYRO_BDU_BLOCK_UPDATE | LSM6DS3_ACC_GYRO_IF_INC_ENABLED;
-	ok = ok && write_reg(dev, LSM6DS3_ACC_GYRO_CTRL3_C, regv);
+	// Enable accelerometer and gyroscope last (writing non-zero ODR exits power-down).
+	ok = ok && write_reg(dev, LSM6DS3_ACC_GYRO_CTRL1_XL, ctrl1_xl);
+	uint8_t ctrl2_g = LSM6DS3_ACC_GYRO_FS_G_2000dps | gyro_odr;
+	ok = ok && write_reg(dev, LSM6DS3_ACC_GYRO_CTRL2_G, ctrl2_g);
 
 	if (!ok) {
 		commands_printf("LSM6DS3 config failed");

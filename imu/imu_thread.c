@@ -33,6 +33,11 @@
 // the loop.
 #define DRDY_TIMEOUT_PERIODS 2
 
+// On startup, DRDY_MASK holds the first edge off through gyro turn-on and filter
+// settling (70+ ms, up to ~151 ms on LSM6DS3TR-C). Add this margin to the first
+// drdy_wait timeout so startup does not record spurious DRDY timeouts.
+#define DRDY_STARTUP_TIMEOUT_MS 200
+
 // Reads on a dead bus can still "succeed" while returning constant data. A
 // live MEMS chip always has noise, so treat this many consecutive
 // bit-identical samples as a dead bus. The limit has enough headroom over the
@@ -197,11 +202,17 @@ static THD_FUNCTION(thread_func, arg) {
 	uint32_t last_ts = timer_time_now();
 	systime_t deadline = chVTGetSystemTimeX();
 	bool first_sample = true;
+	bool first_drdy = true;
 
 	while (!chThdShouldTerminateX()) {
 		bool drdy = false;
 		if (m_drdy_active) {
-			drdy = drdy_wait(m_drdy, DRDY_TIMEOUT_PERIODS * period);
+			systime_t timeout = DRDY_TIMEOUT_PERIODS * period;
+			if (first_drdy) {
+				timeout += MS2ST(DRDY_STARTUP_TIMEOUT_MS);
+				first_drdy = false;
+			}
+			drdy = drdy_wait(m_drdy, timeout);
 			if (chThdShouldTerminateX()) {
 				break;
 			}
