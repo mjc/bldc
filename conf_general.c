@@ -68,6 +68,40 @@ __attribute__((section(".ram4"))) volatile backup_data g_backup;
 // EEPROM maintenance window (covers up to 3.0 s per motor on dual-motor hardware)
 #define EEPROM_IGNORE_INPUT_MS	7000
 static MUTEX_DECL(eeprom_mtx);
+static backup_data m_backup_staging;
+static bool m_dcache_was_enabled = false;
+
+static void eeprom_dcache_reset(void) {
+	FLASH_DataCacheReset();
+	// ST StdPeriph FLASH_DataCacheReset() sets FLASH_ACR_DCRST without
+	// clearing it; clear DCRST while DCEN is 0 before re-enabling D-cache.
+	FLASH->ACR &= ~FLASH_ACR_DCRST;
+}
+
+static void eeprom_dcache_suspend(void) {
+	m_dcache_was_enabled = (FLASH->ACR & FLASH_ACR_DCEN) != 0U;
+	if (m_dcache_was_enabled) {
+		FLASH_DataCacheCmd(DISABLE);
+		eeprom_dcache_reset();
+	}
+}
+
+static void eeprom_dcache_resume(void) {
+	if (m_dcache_was_enabled) {
+		eeprom_dcache_reset();
+		FLASH_DataCacheCmd(ENABLE);
+		m_dcache_was_enabled = false;
+	} else {
+		bool dcen = (FLASH->ACR & FLASH_ACR_DCEN) != 0U;
+		if (dcen) {
+			FLASH_DataCacheCmd(DISABLE);
+		}
+		eeprom_dcache_reset();
+		if (dcen) {
+			FLASH_DataCacheCmd(ENABLE);
+		}
+	}
+}
 
 // Private functions
 static bool eeprom_maintenance_begin(void);
@@ -75,7 +109,7 @@ static void eeprom_maintenance_end(void);
 static bool read_eeprom_var(eeprom_var *v, int address, uint16_t base);
 static bool store_eeprom_vars(const eeprom_var *values, int start_address, size_t count, uint16_t base);
 
-__attribute__((section(".text2"))) void conf_general_init(void) {
+CONF_TEXT2 void conf_general_init(void) {
 	// First, make sure that all relevant virtual addresses are assigned for page swapping.
 	memset(VirtAddVarTab, 0, sizeof(VirtAddVarTab));
 
@@ -111,13 +145,14 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+	eeprom_dcache_suspend();
 	EE_Init();
+	eeprom_dcache_resume();
 	FLASH_Lock();
 
-	// Read backup data
+	// Read backup data into static staging buffer to avoid overflowing main()'s 1024 B stack.
 	bool is_ok = true;
-	backup_data backup_tmp;
-	uint8_t *data_addr = (uint8_t*)&backup_tmp;
+	uint8_t *data_addr = (uint8_t*)&m_backup_staging;
 	uint16_t var;
 
 	for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
@@ -137,38 +172,38 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
 		// and recover the valid values one by one.
 
 		if (g_backup.odometer_init_flag == BACKUP_VAR_INIT_CODE) {
-			backup_tmp.odometer = g_backup.odometer;
+			m_backup_staging.odometer = g_backup.odometer;
 		}
 
 		if (g_backup.runtime_init_flag == BACKUP_VAR_INIT_CODE) {
-			backup_tmp.runtime = g_backup.runtime;
+			m_backup_staging.runtime = g_backup.runtime;
 		}
 
 		if (g_backup.hw_config_init_flag == BACKUP_VAR_INIT_CODE) {
-			memcpy((void*)backup_tmp.hw_config, (uint8_t*)g_backup.hw_config, sizeof(g_backup.hw_config));
+			memcpy((void*)m_backup_staging.hw_config, (uint8_t*)g_backup.hw_config, sizeof(g_backup.hw_config));
 		}
 
 		if (g_backup.enc_corr_init_flag == BACKUP_VAR_INIT_CODE) {
-			memcpy((void*)backup_tmp.enc_corr, (uint8_t*)g_backup.enc_corr, sizeof(g_backup.enc_corr));
-			backup_tmp.enc_corr_en = g_backup.enc_corr_en;
+			memcpy((void*)m_backup_staging.enc_corr, (uint8_t*)g_backup.enc_corr, sizeof(g_backup.enc_corr));
+			m_backup_staging.enc_corr_en = g_backup.enc_corr_en;
 		}
 
 		if (g_backup.can_init_flag == BACKUP_VAR_INIT_CODE) {
-			backup_tmp.can_baud = g_backup.can_baud;
-			backup_tmp.can_id = g_backup.can_id;
+			m_backup_staging.can_baud = g_backup.can_baud;
+			m_backup_staging.can_id = g_backup.can_id;
 		} else {
-			backup_tmp.can_baud = APPCONF_CAN_BAUD_RATE;
-			backup_tmp.can_id = HW_DEFAULT_ID;
+			m_backup_staging.can_baud = APPCONF_CAN_BAUD_RATE;
+			m_backup_staging.can_id = HW_DEFAULT_ID;
 		}
 	}
 
-	backup_tmp.odometer_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.runtime_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.hw_config_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.enc_corr_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.can_init_flag = BACKUP_VAR_INIT_CODE;
+	m_backup_staging.odometer_init_flag = BACKUP_VAR_INIT_CODE;
+	m_backup_staging.runtime_init_flag = BACKUP_VAR_INIT_CODE;
+	m_backup_staging.hw_config_init_flag = BACKUP_VAR_INIT_CODE;
+	m_backup_staging.enc_corr_init_flag = BACKUP_VAR_INIT_CODE;
+	m_backup_staging.can_init_flag = BACKUP_VAR_INIT_CODE;
 
-	g_backup = backup_tmp;
+	g_backup = m_backup_staging;
 	conf_general_store_backup_data();
 }
 
@@ -184,8 +219,11 @@ CONF_TEXT2 bool conf_general_store_backup_data(void) {
 		return false;
 	}
 
+	// Stage via static storage under eeprom_mtx so callers with small stacks
+	// (such as shutdown_thread's 512 B stack) do not allocate 528 B backup_data on stack.
+	m_backup_staging = g_backup;
 	bool is_ok = true;
-	uint8_t *data_addr = (uint8_t*)&g_backup;
+	const uint8_t *data_addr = (const uint8_t*)&m_backup_staging;
 	uint16_t var;
 
 	for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
@@ -360,11 +398,13 @@ static bool eeprom_maintenance_begin(void) {
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+	eeprom_dcache_suspend();
 
 	return true;
 }
 
 static void eeprom_maintenance_end(void) {
+	eeprom_dcache_resume();
 	FLASH_Lock();
 	timeout_configure_IWDT();
 	mc_interface_ignore_input_both(100);

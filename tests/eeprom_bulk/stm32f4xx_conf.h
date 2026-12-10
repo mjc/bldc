@@ -40,8 +40,25 @@ typedef struct {
 extern PWR_TypeDef test_pwr;
 #define PWR						(&test_pwr)
 
+typedef enum {
+	DISABLE = 0,
+	ENABLE = !DISABLE
+} FunctionalState;
+
+#define FLASH_ACR_DCEN			0x00000400U
+#define FLASH_ACR_DCRST			0x00001000U
+
+typedef struct {
+	volatile uint32_t ACR;
+} FLASH_TypeDef;
+
+extern FLASH_TypeDef test_flash;
+#define FLASH					(&test_flash)
+
 void FLASH_Unlock(void);
 void FLASH_Lock(void);
 void FLASH_ClearFlag(uint32_t FLASH_FLAG);
+void FLASH_DataCacheCmd(FunctionalState NewState);
+void FLASH_DataCacheReset(void);
 
 #endif /* STM32F4XX_CONF_H_ */
