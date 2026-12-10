@@ -434,12 +434,33 @@ static void test_dcache_disabled_during_flash_ops_and_restored(void) {
 	CHECK((mock_flash_regs.ACR & FLASH_ACR_DCRST) == 0U, "DCRST must be cleared when D-cache started off");
 }
 
+static void test_conf_general_init_checks_ee_init_status(void) {
+	sim_reset_all();
+	g_backup.can_id = 77U;
+	CHECK(conf_general_store_backup_data(), "backup store failed");
+
+	/* Force an interrupted transfer that fails to complete inside EE_Init(). */
+	write_raw_header(PAGE1, RECEIVE_DATA);
+	memset((void *)&g_backup, 0, sizeof(g_backup));
+	g_fail_after_programs = 0;
+
+	conf_general_init();
+
+	/* Because EE_Init() failed, conf_general_init() must not trust PAGE0's
+	 * stale backup data (can_id = 77) and must fall back to defaults. */
+	CHECK(g_backup.can_id == HW_DEFAULT_ID,
+			"expected fallback can_id=%u after EE_Init failure, got %u",
+			HW_DEFAULT_ID, g_backup.can_id);
+	g_fail_after_programs = -1;
+}
+
 int main(void) {
 	test_pending_transfer_does_not_skip_noop();
 	test_pending_transfer_recomputes_reservation_and_compacts();
 	test_pending_transfer_matching_receiver_avoids_extra_writes();
 	test_unchanged_preflight_skips_maintenance();
 	test_dcache_disabled_during_flash_ops_and_restored();
+	test_conf_general_init_checks_ee_init_status();
 
 	if (g_failures > 0) {
 		fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
