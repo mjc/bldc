@@ -17,7 +17,9 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
     */
 
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize ("Os")
+#endif
 
 #include "conf_general.h"
 #include "ch.h"
@@ -45,8 +47,13 @@
 
 #ifdef NO_STM32
 #define CONF_TEXT2
+#define CONF_RAM4
+#if defined(__APPLE__)
+#define sincosf(x, s, c) __sincosf((x), (s), (c))
+#endif
 #else
 #define CONF_TEXT2 __attribute__((section(".text2")))
+#define CONF_RAM4 __attribute__((section(".ram4")))
 #endif
 
 //#define TEST_BAD_MC_CRC
@@ -63,7 +70,7 @@
 // Global variables
 uint16_t VirtAddVarTab[NB_OF_VAR];
 bool conf_general_permanent_nrf_found = false;
-__attribute__((section(".ram4"))) volatile backup_data g_backup;
+CONF_RAM4 volatile backup_data g_backup;
 
 // EEPROM maintenance window (covers up to 3.0 s per motor on dual-motor hardware)
 #define EEPROM_IGNORE_INPUT_MS	7000
@@ -146,22 +153,24 @@ CONF_TEXT2 void conf_general_init(void) {
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 	eeprom_dcache_suspend();
-	EE_Init();
+	uint16_t ee_init_status = EE_Init();
 	eeprom_dcache_resume();
 	FLASH_Lock();
 
 	// Read backup data into static staging buffer to avoid overflowing main()'s 1024 B stack.
-	bool is_ok = true;
+	bool is_ok = (ee_init_status == FLASH_COMPLETE);
 	uint8_t *data_addr = (uint8_t*)&m_backup_staging;
 	uint16_t var;
 
-	for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
-		if (EE_ReadVariable(EEPROM_BASE_BACKUP + i, &var) == 0) {
-			data_addr[2 * i] = (var >> 8) & 0xFF;
-			data_addr[2 * i + 1] = var & 0xFF;
-		} else {
-			is_ok = false;
-			break;
+	if (is_ok) {
+		for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
+			if (EE_ReadVariable(EEPROM_BASE_BACKUP + i, &var) == 0) {
+				data_addr[2 * i] = (var >> 8) & 0xFF;
+				data_addr[2 * i + 1] = var & 0xFF;
+			} else {
+				is_ok = false;
+				break;
+			}
 		}
 	}
 
@@ -452,7 +461,7 @@ static bool store_eeprom_vars(const eeprom_var *values, int start_address, size_
  * @param conf
  * A pointer to a app_configuration struct to write the read configuration to.
  */
-__attribute__((section(".text2"))) void conf_general_read_app_configuration(app_configuration *conf) {
+CONF_TEXT2 void conf_general_read_app_configuration(app_configuration *conf) {
 	bool is_ok = true;
 	uint8_t *conf_addr = (uint8_t*)conf;
 	uint16_t var;
@@ -541,7 +550,7 @@ CONF_TEXT2 bool conf_general_store_app_configuration(app_configuration *conf) {
  * @param conf
  * A pointer to a mc_configuration struct to write the read configuration to.
  */
-__attribute__((section(".text2"))) void conf_general_read_mc_configuration(mc_configuration *conf, bool is_motor_2) {
+CONF_TEXT2 void conf_general_read_mc_configuration(mc_configuration *conf, bool is_motor_2) {
 	bool is_ok = true;
 	uint8_t *conf_addr = (uint8_t*)conf;
 	uint16_t var;
@@ -606,7 +615,7 @@ CONF_TEXT2 bool conf_general_store_mc_configuration(mc_configuration *conf, bool
 	return is_ok;
 }
 
-__attribute__((section(".text2"))) bool conf_general_detect_motor_param(float current, float min_rpm, float low_duty,
+CONF_TEXT2 bool conf_general_detect_motor_param(float current, float min_rpm, float low_duty,
 		float *int_limit, float *bemf_coupling_k, int8_t *hall_table, int *hall_res) {
 
 	int ok_steps = 0;
@@ -834,7 +843,7 @@ __attribute__((section(".text2"))) bool conf_general_detect_motor_param(float cu
  * @return
  * True for success, false otherwise.
  */
-__attribute__((section(".text2"))) bool conf_general_measure_flux_linkage(float current, float duty,
+CONF_TEXT2 bool conf_general_measure_flux_linkage(float current, float duty,
 		float min_erpm, float res, float *linkage) {
 
 	mc_configuration *mcconf = mempools_alloc_mcconf();
@@ -995,7 +1004,7 @@ __attribute__((section(".text2"))) bool conf_general_measure_flux_linkage(float 
 }
 
 /* Calculate DTG register */
-__attribute__((section(".text2"))) uint8_t conf_general_calculate_deadtime(float deadtime_ns, float core_clock_freq) {
+CONF_TEXT2 uint8_t conf_general_calculate_deadtime(float deadtime_ns, float core_clock_freq) {
 	uint8_t DTG = 0;
 	float timebase = 1.0 / (core_clock_freq / 1000000.0) * 1000.0;
 
@@ -1059,7 +1068,7 @@ __attribute__((section(".text2"))) uint8_t conf_general_calculate_deadtime(float
  * @return
  * Fault code
  */
-__attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloop(float current, float duty,
+CONF_TEXT2 int conf_general_measure_flux_linkage_openloop(float current, float duty,
 		float erpm_per_sec, float res, float ind, float *linkage,
 		float *linkage_undriven, float *undriven_samples, bool *result,
 		float *enc_offset, float *enc_ratio, bool *enc_inverted) {
@@ -1431,7 +1440,7 @@ __attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloo
  * @return
  * The fault code
  */
-__attribute__((section(".text2"))) int conf_general_autodetect_apply_sensors_foc(float current,
+CONF_TEXT2 int conf_general_autodetect_apply_sensors_foc(float current,
 											  bool store_mcconf_on_success, bool send_mcconf_on_success, int *result) {
 	*result = -1;
 	int fault = FAULT_CODE_NONE;
@@ -1605,7 +1614,7 @@ __attribute__((section(".text2"))) int conf_general_autodetect_apply_sensors_foc
 	return fault;
 }
 
-__attribute__((section(".text2"))) void conf_general_calc_apply_foc_cc_kp_ki_gain(mc_configuration *mcconf, float tc) {
+CONF_TEXT2 void conf_general_calc_apply_foc_cc_kp_ki_gain(mc_configuration *mcconf, float tc) {
 	float r = mcconf->foc_motor_r;
 	float l = mcconf->foc_motor_l;
 	float lambda = mcconf->foc_motor_flux_linkage;
@@ -1621,7 +1630,7 @@ __attribute__((section(".text2"))) void conf_general_calc_apply_foc_cc_kp_ki_gai
 	mcconf->foc_observer_gain = gain * 1e6;
 }
 
-__attribute__((section(".text2"))) static int measure_r_l_imax(float current_min, float current_max,
+CONF_TEXT2 static int measure_r_l_imax(float current_min, float current_max,
 							float max_power_loss, float *r, float *l, float *ld_lq_diff, float *i_max) {
 	float current_start = current_max / 50;
 	if (current_start < (current_min * 1.1)) {
