@@ -35,6 +35,8 @@ static uint32_t g_maintenance_entries = 0;
 static uint32_t g_flash_unlock_calls = 0;
 static uint32_t g_nor_violations = 0;
 static uint32_t g_oob_errors = 0;
+static uint32_t g_dcache_active_flash_ops = 0;
+static uint32_t g_dcache_reset_calls = 0;
 
 static int g_failures = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -138,10 +140,16 @@ void FLASH_DataCacheCmd(FunctionalState NewState) {
 	}
 }
 
-void FLASH_DataCacheReset(void) {}
+void FLASH_DataCacheReset(void) {
+	mock_flash_regs.ACR |= FLASH_ACR_DCRST;
+	g_dcache_reset_calls++;
+}
 
 FLASH_Status FLASH_EraseSector(uint32_t FLASH_Sector, uint8_t VoltageRange) {
 	(void)VoltageRange;
+	if ((mock_flash_regs.ACR & FLASH_ACR_DCEN) != 0U) {
+		g_dcache_active_flash_ops++;
+	}
 	if (!g_flash_unlocked) {
 		g_nor_violations++;
 		return FLASH_ERROR_WRP;
@@ -156,6 +164,9 @@ FLASH_Status FLASH_EraseSector(uint32_t FLASH_Sector, uint8_t VoltageRange) {
 }
 
 FLASH_Status FLASH_ProgramHalfWord(uint32_t Address, uint16_t Data) {
+	if ((mock_flash_regs.ACR & FLASH_ACR_DCEN) != 0U) {
+		g_dcache_active_flash_ops++;
+	}
 	if (!g_flash_unlocked) {
 		g_nor_violations++;
 		return FLASH_ERROR_WRP;
@@ -255,11 +266,17 @@ static void sim_reset_all(void) {
 	g_flash_unlock_calls = 0;
 	g_nor_violations = 0;
 	g_oob_errors = 0;
+	g_dcache_active_flash_ops = 0;
+	g_dcache_reset_calls = 0;
 	mock_flash_regs.ACR = FLASH_ACR_DCEN;
 	conf_general_init();
+	CHECK(g_dcache_active_flash_ops == 0U, "conf_general_init ran flash ops with D-cache active");
+	CHECK((mock_flash_regs.ACR & FLASH_ACR_DCEN) != 0U, "conf_general_init must restore D-cache");
+	CHECK((mock_flash_regs.ACR & FLASH_ACR_DCRST) == 0U, "conf_general_init must clear DCRST");
 	g_program_calls = 0;
 	g_erase_calls = 0;
 	g_maintenance_entries = 0;
+	g_dcache_reset_calls = 0;
 	g_flash_unlock_calls = 0;
 }
 
@@ -382,11 +399,47 @@ static void test_unchanged_preflight_skips_maintenance(void) {
 	CHECK(g_program_calls == progs_before, "unchanged store programmed flash");
 }
 
+static void test_dcache_disabled_during_flash_ops_and_restored(void) {
+	sim_reset_all();
+	mock_flash_regs.ACR = FLASH_ACR_DCEN;
+	eeprom_var var = { .as_u32 = 0xCAFEBABEU };
+	uint32_t resets_before = g_dcache_reset_calls;
+	CHECK(conf_general_store_eeprom_var_custom(&var, 2), "dcache enabled var store failed");
+	CHECK(g_dcache_active_flash_ops == 0U, "flash halfword program ran with D-cache enabled");
+	CHECK(g_dcache_reset_calls > resets_before, "expected D-cache reset after var store");
+	CHECK((mock_flash_regs.ACR & FLASH_ACR_DCEN) != 0U, "D-cache must be re-enabled after store");
+	CHECK((mock_flash_regs.ACR & FLASH_ACR_DCRST) == 0U, "DCRST must be cleared after store");
+
+	g_backup.can_id = 42U;
+	resets_before = g_dcache_reset_calls;
+	CHECK(conf_general_store_backup_data(), "dcache enabled backup store failed");
+	CHECK(g_dcache_active_flash_ops == 0U, "backup flash program ran with D-cache enabled");
+	CHECK(g_dcache_reset_calls > resets_before, "expected D-cache reset after backup store");
+	CHECK((mock_flash_regs.ACR & FLASH_ACR_DCEN) != 0U, "D-cache must remain enabled after backup store");
+	CHECK((mock_flash_regs.ACR & FLASH_ACR_DCRST) == 0U, "DCRST must be cleared after backup store");
+
+	resets_before = g_dcache_reset_calls;
+	CHECK(conf_general_eeprom_compact(), "dcache enabled compact failed");
+	CHECK(g_dcache_active_flash_ops == 0U, "compact ran flash ops with D-cache enabled");
+	CHECK(g_dcache_reset_calls > resets_before, "expected D-cache reset after compact");
+	CHECK((mock_flash_regs.ACR & FLASH_ACR_DCEN) != 0U, "D-cache must remain enabled after compact");
+	CHECK((mock_flash_regs.ACR & FLASH_ACR_DCRST) == 0U, "DCRST must be cleared after compact");
+
+	/* When D-cache starts disabled, maintenance must not spuriously enable it. */
+	mock_flash_regs.ACR = 0U;
+	var.as_u32 = 0x11223344U;
+	CHECK(conf_general_store_eeprom_var_custom(&var, 3), "dcache disabled var store failed");
+	CHECK(g_dcache_active_flash_ops == 0U, "unexpected active D-cache");
+	CHECK((mock_flash_regs.ACR & FLASH_ACR_DCEN) == 0U, "D-cache should remain disabled when initially off");
+	CHECK((mock_flash_regs.ACR & FLASH_ACR_DCRST) == 0U, "DCRST must be cleared when D-cache started off");
+}
+
 int main(void) {
 	test_pending_transfer_does_not_skip_noop();
 	test_pending_transfer_recomputes_reservation_and_compacts();
 	test_pending_transfer_matching_receiver_avoids_extra_writes();
 	test_unchanged_preflight_skips_maintenance();
+	test_dcache_disabled_during_flash_ops_and_restored();
 
 	if (g_failures > 0) {
 		fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);

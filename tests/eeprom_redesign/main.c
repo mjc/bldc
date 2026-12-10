@@ -126,6 +126,7 @@ void FLASH_DataCacheCmd(FunctionalState NewState) {
 }
 
 void FLASH_DataCacheReset(void) {
+	mock_flash_regs.ACR |= FLASH_ACR_DCRST;
 	g_data_cache_reset_calls++;
 }
 
@@ -467,6 +468,8 @@ static void test_torn_erase_recovery_and_data_cache(void) {
 			"sector erase must invalidate the flash data cache");
 	CHECK((mock_flash_regs.ACR & FLASH_ACR_DCEN) != 0U,
 			"data cache must be enabled after successful recovery");
+	CHECK((mock_flash_regs.ACR & FLASH_ACR_DCRST) == 0U,
+			"DCRST must be cleared after sector erase reset");
 	for (uint16_t i = 0; i < 8U; i++) {
 		uint16_t value = 0U;
 		CHECK(EE_ReadVariable((uint16_t)(1000U + i), &value) == 0U && value == (uint16_t)(0x6200U + i),
@@ -517,6 +520,69 @@ static void test_preflight_skip_unchanged_refloat_pattern(void) {
 			g_program_calls - progs_before);
 }
 
+static void test_double_valid_and_unrecoverable_header_recovery(void) {
+	/* Both empty pages marked VALID_PAGE must not silently pick one in EE_FindValidPage()
+	 * and must recover via EE_Init() -> EE_Format(). */
+	sim_reset(8);
+	uint16_t both_valid = VALID_PAGE;
+	memcpy(&g_flash[0], &both_valid, sizeof(both_valid));
+	memcpy(&g_flash[PAGE_SIZE], &both_valid, sizeof(both_valid));
+	uint16_t dummy = 0U;
+	CHECK(EE_ReadVariable(1000U, &dummy) == NO_VALID_PAGE,
+			"EE_ReadVariable must reject split-brain double VALID_PAGE");
+	CHECK(EE_WriteVariableNoTransfer(1000U, 0x1234U) == NO_VALID_PAGE,
+			"EE_WriteVariableNoTransfer must reject double VALID_PAGE");
+	CHECK(EE_Init() == FLASH_COMPLETE, "EE_Init failed to recover double VALID_PAGE");
+	CHECK(EE_FLASH_READ16(PAGE0_BASE_ADDRESS) == VALID_PAGE &&
+			EE_FLASH_READ16(PAGE1_BASE_ADDRESS) == ERASED,
+			"double VALID_PAGE recovery did not reformat cleanly");
+	CHECK(EE_WriteVariable(1000U, 0x1234U) == FLASH_COMPLETE, "write after double VALID_PAGE format failed");
+	CHECK(EE_ReadVariable(1000U, &dummy) == 0U && dummy == 0x1234U, "readback after double VALID_PAGE recovery failed");
+
+	/* Both pages marked RECEIVE_DATA is also unrecoverable and must trigger EE_Format(). */
+	sim_reset(8);
+	uint16_t both_rx = RECEIVE_DATA;
+	memcpy(&g_flash[0], &both_rx, sizeof(both_rx));
+	memcpy(&g_flash[PAGE_SIZE], &both_rx, sizeof(both_rx));
+	CHECK(EE_Init() == FLASH_COMPLETE, "EE_Init failed to recover double RECEIVE_DATA");
+	CHECK(EE_FLASH_READ16(PAGE0_BASE_ADDRESS) == VALID_PAGE &&
+			EE_FLASH_READ16(PAGE1_BASE_ADDRESS) == ERASED,
+			"double RECEIVE_DATA recovery did not reformat cleanly");
+
+	/* Simulate legacy EE_PageTransfer power loss right after marking NewPage
+	 * VALID_PAGE and before erasing OldPage: both headers are VALID_PAGE, but
+	 * PAGE1 holds compacted live data and PAGE0 holds older overwrites.
+	 * EE_Init() must keep PAGE1's live values instead of formatting both! */
+	sim_reset(4);
+	CHECK(EE_Init() == FLASH_COMPLETE, "legacy split setup format failed");
+	/* Fill PAGE0 with multiple writes to va 1000..1003, latest value 0x9000+i */
+	for (uint16_t round = 0U; round < 3U; round++) {
+		for (uint16_t i = 0U; i < 4U; i++) {
+			CHECK(EE_WriteVariableNoTransfer((uint16_t)(1000U + i),
+					(uint16_t)(0x7000U + round * 0x1000U + i)) == FLASH_COMPLETE,
+					"legacy seed write failed");
+		}
+	}
+	/* Compacted copy in PAGE1 (1 slot per var = 4 slots vs 12 slots on PAGE0) */
+	for (uint16_t i = 0U; i < 4U; i++) {
+		uint32_t slot_off = PAGE_SIZE + 4U + (uint32_t)i * 4U;
+		uint16_t val = (uint16_t)(0x9000U + i);
+		uint16_t va = (uint16_t)(1000U + i);
+		memcpy(&g_flash[slot_off], &val, sizeof(val));
+		memcpy(&g_flash[slot_off + 2U], &va, sizeof(va));
+	}
+	memcpy(&g_flash[PAGE_SIZE], &both_valid, sizeof(both_valid));
+	CHECK(EE_Init() == FLASH_COMPLETE, "EE_Init failed to recover legacy dual VALID_PAGE");
+	CHECK(EE_FLASH_READ16(PAGE0_BASE_ADDRESS) == ERASED &&
+			EE_FLASH_READ16(PAGE1_BASE_ADDRESS) == VALID_PAGE,
+			"dual VALID_PAGE recovery must keep compact PAGE1 and erase PAGE0");
+	for (uint16_t i = 0U; i < 4U; i++) {
+		uint16_t out = 0U;
+		CHECK(EE_ReadVariable((uint16_t)(1000U + i), &out) == 0U && out == (uint16_t)(0x9000U + i),
+				"dual VALID_PAGE recovery lost variable %u", i);
+	}
+}
+
 int main(void) {
 	test_format_and_preflight_capacity();
 	test_skip_unchanged_and_no_hidden_transfer();
@@ -525,6 +591,7 @@ int main(void) {
 	test_power_loss_recovery_idempotent();
 	test_torn_erase_recovery_and_data_cache();
 	test_preflight_skip_unchanged_refloat_pattern();
+	test_double_valid_and_unrecoverable_header_recovery();
 
 	if (g_failures > 0) {
 		fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);

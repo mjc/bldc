@@ -43,6 +43,7 @@ extern uint16_t VirtAddVarTab[NB_OF_VAR];
 /* Private function prototypes -----------------------------------------------*/
 /* Private functions ---------------------------------------------------------*/
 static FLASH_Status EE_Format(void);
+static uint16_t EE_RecoverDualValidPages(void);
 static uint16_t EE_FindValidPage(uint8_t Operation);
 static uint32_t EE_PageBaseAddress(uint16_t Page);
 static uint16_t EE_ReadVariableFromPage(uint16_t Page, uint16_t VirtAddress, uint16_t *Data);
@@ -225,7 +226,11 @@ uint16_t EE_Init(void)
 		}
 		else
 		{
-			return NO_VALID_PAGE;
+			FlashStatus = EE_Format();
+			if (FlashStatus != FLASH_COMPLETE)
+			{
+				return FlashStatus;
+			}
 		}
 		break;
 
@@ -253,14 +258,22 @@ uint16_t EE_Init(void)
 		}
 		else
 		{
-			return NO_VALID_PAGE;
+			FlashStatus = EE_Format();
+			if (FlashStatus != FLASH_COMPLETE)
+			{
+				return FlashStatus;
+			}
 		}
 		break;
 
 	case VALID_PAGE:
 		if (PageStatus1 == VALID_PAGE)
 		{
-			return NO_VALID_PAGE;
+			FlashStatus = EE_RecoverDualValidPages();
+			if (FlashStatus != FLASH_COMPLETE)
+			{
+				return FlashStatus;
+			}
 		}
 		else if (PageStatus1 == ERASED) /* Page0 valid, Page1 erased */
 		{
@@ -280,12 +293,21 @@ uint16_t EE_Init(void)
 		}
 		else
 		{
-			return NO_VALID_PAGE;
+			FlashStatus = EE_Format();
+			if (FlashStatus != FLASH_COMPLETE)
+			{
+				return FlashStatus;
+			}
 		}
 		break;
 
 	default:
-		return NO_VALID_PAGE;
+		FlashStatus = EE_Format();
+		if (FlashStatus != FLASH_COMPLETE)
+		{
+			return FlashStatus;
+		}
+		break;
 	}
 
 	return FLASH_COMPLETE;
@@ -436,6 +458,62 @@ uint16_t EE_WriteVariable(uint16_t VirtAddress, uint16_t Data)
 	return Status;
 }
 
+static void EE_CountPageMetrics(uint16_t PageIdx, uint32_t *live_vars, uint32_t *used_slots)
+{
+	uint32_t base = EE_PageBaseAddress(PageIdx);
+	uint32_t limit = base + PAGE_SIZE;
+	uint32_t used = 0U;
+	for (uint32_t addr = base + 4U; addr < limit; addr += 4U)
+	{
+		if (EE_FLASH_READ32(addr) != 0xFFFFFFFFU)
+		{
+			used++;
+		}
+	}
+
+	uint32_t live = 0U;
+	uint16_t val = 0U;
+	for (uint32_t i = 0U; i < NB_OF_VAR; i++)
+	{
+		uint16_t va = VirtAddVarTab[i];
+		if (va != 0U && va != 0xFFFFU && EE_ReadVariableFromPage(PageIdx, va, &val) == 0U)
+		{
+			live++;
+		}
+	}
+
+	*live_vars = live;
+	*used_slots = used;
+}
+
+static uint16_t EE_RecoverDualValidPages(void)
+{
+	uint32_t live0 = 0U, used0 = 0U;
+	uint32_t live1 = 0U, used1 = 0U;
+	EE_CountPageMetrics(PAGE0, &live0, &used0);
+	EE_CountPageMetrics(PAGE1, &live1, &used1);
+
+	if (used0 == 0U && used1 == 0U)
+	{
+		return EE_Format();
+	}
+
+	/* Keep the page with more live variables; if both hold complete sets
+	 * (e.g. legacy transfer marked NewPage VALID before erasing OldPage),
+	 * keep the more compact page and erase the older redundant sector. */
+	uint32_t discard_id = PAGE1_ID;
+	if (live1 > live0 || (live1 == live0 && used1 < used0))
+	{
+		discard_id = PAGE0_ID;
+	}
+	if (live0 == 0U && live1 == 0U)
+	{
+		discard_id = (used1 > used0) ? PAGE0_ID : PAGE1_ID;
+	}
+
+	return EE_EraseSectorIfNotEmpty(discard_id, VOLTAGE_RANGE);
+}
+
 /**
  * @brief  Erases PAGE and PAGE1 and writes VALID_PAGE header to PAGE
  * @param  None
@@ -489,6 +567,12 @@ static uint16_t EE_FindValidPage(uint8_t Operation)
 
 	/* Get Page1 actual status */
 	PageStatus1 = EE_FLASH_READ16(PAGE1_BASE_ADDRESS);
+
+	/* Both pages marked VALID_PAGE (legacy power loss) is ambiguous until EE_Init recovers. */
+	if (PageStatus0 == VALID_PAGE && PageStatus1 == VALID_PAGE)
+	{
+		return NO_VALID_PAGE;
+	}
 
 	/* Write or read operation */
 	switch (Operation)
@@ -702,6 +786,7 @@ static uint16_t EE_EraseSectorIfNotEmpty(uint32_t FLASH_Sector, uint8_t VoltageR
 			FunctionalState data_cache_enabled = (FLASH->ACR & FLASH_ACR_DCEN) ? ENABLE : DISABLE;
 			FLASH_DataCacheCmd(DISABLE);
 			FLASH_DataCacheReset();
+			FLASH->ACR &= ~FLASH_ACR_DCRST;
 			if (data_cache_enabled == ENABLE) {
 				FLASH_DataCacheCmd(ENABLE);
 			}

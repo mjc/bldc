@@ -10,7 +10,8 @@ typedef enum {
 	ENABLE = 1
 } FunctionalState;
 
-#define FLASH_ACR_DCEN ((uint32_t)0x00000100U)
+#define FLASH_ACR_DCEN  ((uint32_t)0x00000100U)
+#define FLASH_ACR_DCRST ((uint32_t)0x00001000U)
 typedef struct {
 	volatile uint32_t ACR;
 } mock_flash_regs_t;
