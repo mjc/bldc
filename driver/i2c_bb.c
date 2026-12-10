@@ -85,20 +85,20 @@ void i2c_bb_restore_bus(i2c_bb_state *s) {
 bool i2c_bb_tx_rx(i2c_bb_state *s, uint16_t addr, uint8_t *txbuf, size_t txbytes, uint8_t *rxbuf, size_t rxbytes) {
 	chMtxLock(&s->mutex);
 
+	s->has_error = false;
+
 	if (txbytes > 0 && txbuf) {
 		i2c_bb_write_byte(s, true, false, addr << 1);
 
 		if (s->has_error) {
-			chMtxUnlock(&s->mutex);
-			return false;
+			goto done;
 		}
 
 		for (unsigned int i = 0;i < txbytes;i++) {
 			i2c_bb_write_byte(s, false, false, txbuf[i]);
 
 			if (s->has_error) {
-				chMtxUnlock(&s->mutex);
-				return false;
+				goto done;
 			}
 		}
 	}
@@ -107,24 +107,26 @@ bool i2c_bb_tx_rx(i2c_bb_state *s, uint16_t addr, uint8_t *txbuf, size_t txbytes
 		i2c_bb_write_byte(s, true, false, addr << 1 | 1);
 
 		if (s->has_error) {
-			chMtxUnlock(&s->mutex);
-			return false;
+			goto done;
 		}
 
 		for (unsigned int i = 0;i < rxbytes;i++) {
 			rxbuf[i] = i2c_bb_read_byte(s, i == (rxbytes - 1), false);
 			if (s->has_error) {
-				chMtxUnlock(&s->mutex);
-				return false;
+				goto done;
 			}
 		}
 	}
 
+done:
 	i2c_stop_cond(s);
+
+	bool ok = !s->has_error;
+	s->has_error = false;
 
 	chMtxUnlock(&s->mutex);
 
-	return !s->has_error;
+	return ok;
 }
 
 bool i2c_bb_write_byte(i2c_bb_state *s, bool send_start, bool send_stop, unsigned char byte) {
@@ -200,6 +202,7 @@ static void i2c_stop_cond(i2c_bb_state *s) {
 	SCL_HIGH();
 
 	if (!clock_stretch_timeout(s)) {
+		SDA_HIGH();
 		return;
 	}
 
