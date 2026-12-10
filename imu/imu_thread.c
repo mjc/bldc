@@ -41,7 +41,7 @@
 
 static THD_FUNCTION(thread_func, arg);
 
-static stkalign_t m_wa[THD_WORKING_AREA_SIZE(1024) / sizeof(stkalign_t)];
+static stkalign_t m_wa[THD_WORKING_AREA_SIZE(2048) / sizeof(stkalign_t)];
 static thread_t *m_thd = NULL;
 static imu_device_t *m_dev;
 static drdy_t *m_drdy;
