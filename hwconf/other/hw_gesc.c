@@ -360,7 +360,16 @@ static void terminal_cmd_doublepulse(int argc, const char** argv)
 	if (argc == 6) {
 		sscanf(argv[5], "%d", &deadtime);
 	}
-	timeout_configure_IWDT_slowest();
+	mc_configuration* mcconf = mempools_alloc_mcconf();
+	if (!mcconf) {
+		commands_printf("Could not allocate motor configuration");
+		return;
+	}
+	if (!timeout_wdt_diagnostic_enter()) {
+		mempools_free_mcconf(mcconf);
+		commands_printf("Watchdog maintenance unavailable");
+		return;
+	}
 
 	utick = (int)(SYSTEM_CORE_CLOCK / 1000000);
 	mcpwm_deinit();
@@ -459,7 +468,6 @@ static void terminal_cmd_doublepulse(int argc, const char** argv)
 
 	chThdSleepMilliseconds(1);
 	TIM_CtrlPWMOutputs(TIM1, DISABLE);
-	mc_configuration* mcconf = mempools_alloc_mcconf();
 	*mcconf = *mc_interface_get_configuration();
 
 	switch (mcconf->motor_type) {
@@ -475,6 +483,7 @@ static void terminal_cmd_doublepulse(int argc, const char** argv)
 	default:
 		break;
 	}
+	timeout_wdt_diagnostic_exit();
 	commands_printf("Done");
 	mempools_free_mcconf(mcconf);
 	return;

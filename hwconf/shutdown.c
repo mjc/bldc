@@ -123,10 +123,16 @@ bool do_shutdown(bool resample) {
 	bool disable_gates = true;
 	if (resample) {
 		chMtxLock(&m_sample_mutex);
-		if (!m_sampling_disabled) {
+		bool sample_available = !m_sampling_disabled;
+		if (sample_available) {
 			disable_gates = HW_SAMPLE_SHUTDOWN();
 		}
 		chMtxUnlock(&m_sample_mutex);
+		if (!sample_available) {
+			// An unavailable switch sample cannot confirm shutdown. The caller
+			// can retry after maintenance re-enables sampling.
+			return false;
+		}
 	}
 
 	if (disable_gates) {

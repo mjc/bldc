@@ -167,24 +167,46 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
  * a page swap might longer than the capacitors have voltage left, which could make cause the motor and
  * app config to get lost.
  */
-__attribute__((section(".text2"))) bool conf_general_store_backup_data(void) {
+static bool conf_general_enter_flash_maintenance(void) {
+	if (!timeout_wdt_maintenance_acquire()) {
+		return false;
+	}
+
 	mc_interface_ignore_input_both(5000);
 	mc_interface_release_motor_override_both();
 
 	if (!mc_interface_wait_for_motor_release_both(3.0)) {
+		mc_interface_ignore_input_both(100);
+		timeout_wdt_maintenance_release();
 		return false;
 	}
 
-	utils_sys_lock_cnt();
-	timeout_configure_IWDT_slowest();
-
-	bool is_ok = true;
-	uint8_t *data_addr = (uint8_t*)&g_backup;
-	uint16_t var;
+	if (!timeout_wdt_maintenance_enter()) {
+		mc_interface_ignore_input_both(100);
+		timeout_wdt_maintenance_release();
+		return false;
+	}
 
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+	return true;
+}
+
+static void conf_general_exit_flash_maintenance(void) {
+	FLASH_Lock();
+	mc_interface_ignore_input_both(100);
+	timeout_wdt_maintenance_exit();
+}
+
+__attribute__((section(".text2"))) bool conf_general_store_backup_data(void) {
+	if (!conf_general_enter_flash_maintenance()) {
+		return false;
+	}
+
+	bool is_ok = true;
+	uint8_t *data_addr = (uint8_t*)&g_backup;
+	uint16_t var;
 
 	for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
 		var = (data_addr[2 * i] << 8) & 0xFF00;
@@ -196,10 +218,7 @@ __attribute__((section(".text2"))) bool conf_general_store_backup_data(void) {
 		}
 	}
 
-	FLASH_Lock();
-	timeout_configure_IWDT();
-	mc_interface_ignore_input_both(100);
-	utils_sys_unlock_cnt();
+	conf_general_exit_flash_maintenance();
 
 	return is_ok;
 }
@@ -302,19 +321,9 @@ __attribute__((section(".text2"))) static bool store_eeprom_var(eeprom_var *v, i
 	var0 = v->as_u32 >> 16;
 	var1 = v->as_u32 & 0xFFFF;
 
-	mc_interface_ignore_input_both(5000);
-	mc_interface_release_motor_override_both();
-
-	if (!mc_interface_wait_for_motor_release_both(3.0)) {
-		return 100;
+	if (!conf_general_enter_flash_maintenance()) {
+		return false;
 	}
-
-	utils_sys_lock_cnt();
-	timeout_configure_IWDT_slowest();
-
-	FLASH_Unlock();
-	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 
 	if (EE_WriteVariable(base + address * 2, var0) != FLASH_COMPLETE) {
 		is_ok = false;
@@ -326,10 +335,7 @@ __attribute__((section(".text2"))) static bool store_eeprom_var(eeprom_var *v, i
 		}
 	}
 
-	FLASH_Lock();
-	timeout_configure_IWDT();
-	mc_interface_ignore_input_both(100);
-	utils_sys_unlock_cnt();
+	conf_general_exit_flash_maintenance();
 
 	return is_ok;
 }
@@ -382,15 +388,9 @@ __attribute__((section(".text2"))) void conf_general_read_app_configuration(app_
  * A pointer to the configuration that should be stored.
  */
 __attribute__((section(".text2"))) bool conf_general_store_app_configuration(app_configuration *conf) {
-	mc_interface_ignore_input_both(5000);
-	mc_interface_release_motor_override_both();
-
-	if (!mc_interface_wait_for_motor_release_both(3.0)) {
+	if (!conf_general_enter_flash_maintenance()) {
 		return false;
 	}
-
-	utils_sys_lock_cnt();
-	timeout_configure_IWDT_slowest();
 
 	bool is_ok = true;
 	uint8_t *conf_addr = (uint8_t*)conf;
@@ -404,10 +404,6 @@ __attribute__((section(".text2"))) bool conf_general_store_app_configuration(app
 #endif
 
 	conf->crc = app_calc_crc(conf);
-
-	FLASH_Unlock();
-	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 
 	for (unsigned int i = 0;i < (sizeof(app_configuration) / 2);i++) {
 		var = (conf_addr[2 * i] << 8) & 0xFF00;
@@ -423,10 +419,7 @@ __attribute__((section(".text2"))) bool conf_general_store_app_configuration(app
 	conf->can_mode = can_mode_before;
 #endif
 
-	FLASH_Lock();
-	timeout_configure_IWDT();
-	mc_interface_ignore_input_both(100);
-	utils_sys_unlock_cnt();
+	conf_general_exit_flash_maintenance();
 
 	g_backup.can_id = conf->controller_id;
 	g_backup.can_baud = conf->can_baud_rate;
@@ -481,25 +474,15 @@ __attribute__((section(".text2"))) void conf_general_read_mc_configuration(mc_co
  * A pointer to the configuration that should be stored.
  */
 __attribute__((section(".text2"))) bool conf_general_store_mc_configuration(mc_configuration *conf, bool is_motor_2) {
-	mc_interface_ignore_input_both(5000);
-	mc_interface_release_motor_override_both();
-
-	if (!mc_interface_wait_for_motor_release_both(3.0)) {
+	if (!conf_general_enter_flash_maintenance()) {
 		return false;
 	}
-
-	utils_sys_lock_cnt();
-	timeout_configure_IWDT_slowest();
 
 	bool is_ok = true;
 	uint8_t *conf_addr = (uint8_t*)conf;
 	unsigned int base = is_motor_2 ? EEPROM_BASE_MCCONF_2 : EEPROM_BASE_MCCONF;
 
 	conf->crc = mc_interface_calc_crc(conf, is_motor_2);
-
-	FLASH_Unlock();
-	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 
 	for (unsigned int i = 0;i < (sizeof(mc_configuration) / 2);i++) {
 		uint16_t var = (conf_addr[2 * i] << 8) & 0xFF00;
@@ -511,10 +494,7 @@ __attribute__((section(".text2"))) bool conf_general_store_mc_configuration(mc_c
 		}
 	}
 
-	FLASH_Lock();
-	timeout_configure_IWDT();
-	mc_interface_ignore_input_both(100);
-	utils_sys_unlock_cnt();
+	conf_general_exit_flash_maintenance();
 
 	return is_ok;
 }
