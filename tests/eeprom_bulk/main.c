@@ -18,6 +18,7 @@ bool test_c_if_native_capability_store(bool populate_bulk, const uint32_t *raw_v
 // Must match virtual address layout in conf_general.c
 #define TEST_EEPROM_BASE_HW			3000U
 #define TEST_EEPROM_BASE_CUSTOM		4000U
+#define TEST_EEPROM_BASE_BACKUP		6000U
 #define TEST_VIRT_SLOTS				8192U
 #define TEST_OP_LOG_CAP				8192U
 #define TEST_SIM_PAGE_CAP			600U
@@ -35,6 +36,9 @@ typedef enum {
 	OP_IWDT_RESTORE,
 	OP_FLASH_UNLOCK,
 	OP_FLASH_CLEAR,
+	OP_DCACHE_DISABLE,
+	OP_DCACHE_ENABLE,
+	OP_DCACHE_RESET,
 	OP_FLASH_LOCK,
 	OP_EE_WRITE
 } test_op_t;
@@ -45,6 +49,7 @@ typedef struct {
 } sim_ee_record_t;
 
 PWR_TypeDef test_pwr = {0};
+FLASH_TypeDef test_flash = {0};
 volatile uint16_t ADC_Value[HW_ADC_CHANNELS] = {0};
 
 static struct {
@@ -84,6 +89,10 @@ static struct {
 	int flash_unlock_calls;
 	int flash_clear_calls;
 	int flash_lock_calls;
+	int dcache_disable_calls;
+	int dcache_enable_calls;
+	int dcache_reset_calls;
+	int ee_init_calls;
 	int ee_write_calls;
 	int ee_read_calls;
 
@@ -109,6 +118,7 @@ static struct {
 
 static void mock_reset(void) {
 	memset(&mock, 0, sizeof(mock));
+	test_flash.ACR = FLASH_ACR_DCEN;
 	mock.motor_release_ok = true;
 	mock.fail_write_status = FLASH_ERROR_PROGRAM;
 	mock.sim_page_cap = TEST_SIM_PAGE_CAP;
@@ -131,6 +141,10 @@ static void mock_reset_counters(void) {
 	mock.flash_unlock_calls = 0;
 	mock.flash_clear_calls = 0;
 	mock.flash_lock_calls = 0;
+	mock.dcache_disable_calls = 0;
+	mock.dcache_enable_calls = 0;
+	mock.dcache_reset_calls = 0;
+	mock.ee_init_calls = 0;
 	mock.ee_write_calls = 0;
 	mock.ee_read_calls = 0;
 	mock.written_count = 0;
@@ -337,7 +351,38 @@ void FLASH_Lock(void) {
 	record_op(OP_FLASH_LOCK);
 }
 
+void FLASH_DataCacheCmd(FunctionalState NewState) {
+	assert_sole_owner();
+	assert(mock.flash_unlocked);
+	if (NewState == DISABLE) {
+		test_flash.ACR &= ~FLASH_ACR_DCEN;
+		mock.dcache_disable_calls++;
+		record_op(OP_DCACHE_DISABLE);
+	} else {
+		assert(NewState == ENABLE);
+		assert((test_flash.ACR & FLASH_ACR_DCRST) == 0U);
+		test_flash.ACR |= FLASH_ACR_DCEN;
+		mock.dcache_enable_calls++;
+		record_op(OP_DCACHE_ENABLE);
+	}
+}
+
+void FLASH_DataCacheReset(void) {
+	assert_sole_owner();
+	assert(mock.flash_unlocked);
+	// Mirror ST StdPeriph behavior: sets DCRST without clearing it,
+	// and require DCEN to be disabled during cache reset.
+	assert((test_flash.ACR & FLASH_ACR_DCEN) == 0U);
+	test_flash.ACR |= FLASH_ACR_DCRST;
+	mock.dcache_reset_calls++;
+	record_op(OP_DCACHE_RESET);
+}
+
 uint16_t EE_Init(void) {
+	assert(mock.flash_unlocked);
+	assert((test_flash.ACR & FLASH_ACR_DCEN) == 0U);
+	assert((test_flash.ACR & FLASH_ACR_DCRST) == 0U);
+	mock.ee_init_calls++;
 	return FLASH_COMPLETE;
 }
 
@@ -359,6 +404,8 @@ uint16_t EE_WriteVariable(uint16_t VirtAddress, uint16_t Data) {
 	assert_sole_owner();
 	assert(VirtAddress < TEST_VIRT_SLOTS);
 	assert(mock.flash_unlocked);
+	assert((test_flash.ACR & FLASH_ACR_DCEN) == 0U);
+	assert((test_flash.ACR & FLASH_ACR_DCRST) == 0U);
 	assert(mock.iwdt_slow_mode);
 	assert(mock.sys_lock_depth == 1);
 	assert(mock.ignore_remaining_ms == 7000);
@@ -436,6 +483,9 @@ static void assert_zero_maintenance_calls(void) {
 	assert(mock.flash_unlock_calls == 0);
 	assert(mock.flash_clear_calls == 0);
 	assert(mock.flash_lock_calls == 0);
+	assert(mock.dcache_disable_calls == 0);
+	assert(mock.dcache_enable_calls == 0);
+	assert(mock.dcache_reset_calls == 0);
 	assert(mock.ee_write_calls == 0);
 	assert(mock.sys_lock_depth == 0);
 	assert(!mock.flash_unlocked);
@@ -443,7 +493,7 @@ static void assert_zero_maintenance_calls(void) {
 }
 
 static size_t assert_cycle_at(size_t start, int expected_writes) {
-	assert(start + (size_t)(14 + expected_writes) <= mock.op_count);
+	assert(start + (size_t)(18 + expected_writes) <= mock.op_count);
 	assert(mock.ops[start + 0] == OP_MTX_LOCK);
 	assert(mock.ops[start + 1] == OP_IGNORE_7000);
 	assert(mock.ops[start + 2] == OP_RELEASE_OVERRIDE);
@@ -453,15 +503,19 @@ static size_t assert_cycle_at(size_t start, int expected_writes) {
 	assert(mock.ops[start + 6] == OP_IWDT_SLOWEST);
 	assert(mock.ops[start + 7] == OP_FLASH_UNLOCK);
 	assert(mock.ops[start + 8] == OP_FLASH_CLEAR);
+	assert(mock.ops[start + 9] == OP_DCACHE_DISABLE);
+	assert(mock.ops[start + 10] == OP_DCACHE_RESET);
 	for (int i = 0; i < expected_writes; i++) {
-		assert(mock.ops[start + 9 + (size_t)i] == OP_EE_WRITE);
+		assert(mock.ops[start + 11 + (size_t)i] == OP_EE_WRITE);
 	}
-	assert(mock.ops[start + 9 + (size_t)expected_writes] == OP_FLASH_LOCK);
-	assert(mock.ops[start + 10 + (size_t)expected_writes] == OP_IWDT_RESTORE);
-	assert(mock.ops[start + 11 + (size_t)expected_writes] == OP_IGNORE_100);
-	assert(mock.ops[start + 12 + (size_t)expected_writes] == OP_SYS_UNLOCK);
-	assert(mock.ops[start + 13 + (size_t)expected_writes] == OP_MTX_UNLOCK);
-	return start + (size_t)(14 + expected_writes);
+	assert(mock.ops[start + 11 + (size_t)expected_writes] == OP_DCACHE_RESET);
+	assert(mock.ops[start + 12 + (size_t)expected_writes] == OP_DCACHE_ENABLE);
+	assert(mock.ops[start + 13 + (size_t)expected_writes] == OP_FLASH_LOCK);
+	assert(mock.ops[start + 14 + (size_t)expected_writes] == OP_IWDT_RESTORE);
+	assert(mock.ops[start + 15 + (size_t)expected_writes] == OP_IGNORE_100);
+	assert(mock.ops[start + 16 + (size_t)expected_writes] == OP_SYS_UNLOCK);
+	assert(mock.ops[start + 17 + (size_t)expected_writes] == OP_MTX_UNLOCK);
+	return start + (size_t)(18 + expected_writes);
 }
 
 static void assert_single_maintenance_cycle(int expected_writes) {
@@ -474,6 +528,9 @@ static void assert_single_maintenance_cycle(int expected_writes) {
 	assert(mock.iwdt_slowest_calls == 1);
 	assert(mock.flash_unlock_calls == 1);
 	assert(mock.flash_clear_calls == 1);
+	assert(mock.dcache_disable_calls == 1);
+	assert(mock.dcache_enable_calls == 1);
+	assert(mock.dcache_reset_calls == 2);
 	assert(mock.ee_write_calls == expected_writes);
 	assert(mock.flash_lock_calls == 1);
 	assert(mock.iwdt_restore_calls == 1);
@@ -483,6 +540,7 @@ static void assert_single_maintenance_cycle(int expected_writes) {
 	assert(!mock.flash_unlocked);
 	assert(!mock.iwdt_slow_mode);
 	assert(mock.ignore_remaining_ms == 100);
+	assert(test_flash.ACR == FLASH_ACR_DCEN);
 
 	size_t end = assert_cycle_at(0, expected_writes);
 	assert(end == mock.op_count);
@@ -917,7 +975,7 @@ static void *competitor_thread_fn(void *arg) {
 }
 
 static int cycle_write_count_at(size_t start) {
-	assert(start + 9U <= mock.op_count);
+	assert(start + 11U <= mock.op_count);
 	assert(mock.ops[start + 0] == OP_MTX_LOCK);
 	assert(mock.ops[start + 1] == OP_IGNORE_7000);
 	assert(mock.ops[start + 2] == OP_RELEASE_OVERRIDE);
@@ -927,10 +985,12 @@ static int cycle_write_count_at(size_t start) {
 	assert(mock.ops[start + 6] == OP_IWDT_SLOWEST);
 	assert(mock.ops[start + 7] == OP_FLASH_UNLOCK);
 	assert(mock.ops[start + 8] == OP_FLASH_CLEAR);
+	assert(mock.ops[start + 9] == OP_DCACHE_DISABLE);
+	assert(mock.ops[start + 10] == OP_DCACHE_RESET);
 
 	int writes = 0;
-	while (start + 9U + (size_t)writes < mock.op_count &&
-			mock.ops[start + 9U + (size_t)writes] == OP_EE_WRITE) {
+	while (start + 11U + (size_t)writes < mock.op_count &&
+			mock.ops[start + 11U + (size_t)writes] == OP_EE_WRITE) {
 		writes++;
 	}
 	assert_cycle_at(start, writes);
@@ -1009,7 +1069,7 @@ static void test_concurrent_maintenance_serialization(void) {
 		} else {
 			assert(0 && "unexpected maintenance cycle write count");
 		}
-		cursor += (size_t)(14 + writes);
+		cursor += (size_t)(18 + writes);
 	}
 	assert(cursor == mock.op_count);
 	assert(seen_backup == 2);
@@ -1057,6 +1117,90 @@ static void test_concurrent_maintenance_serialization(void) {
 	assert(mock.mtx_unlock_calls == 2);
 }
 
+static void test_dcache_and_backup_staging(void) {
+	// 1. D-cache originally disabled: must stay disabled (not spuriously enabled)
+	// and FLASH_ACR_DCRST must remain cleared after resume.
+	mock_reset();
+	test_flash.ACR = 0U;
+	eeprom_var v = make_pattern(77U);
+	assert(conf_general_store_eeprom_var_custom(&v, 5));
+	assert(mock.dcache_disable_calls == 0);
+	assert(mock.dcache_enable_calls == 0);
+	assert(mock.dcache_reset_calls == 1);
+	assert(test_flash.ACR == 0U);
+	assert(mock.ee_write_calls == 2);
+
+	// 2. conf_general_store_backup_data() with D-cache enabled: verifies DCEN suspend/
+	// DCRST clear/DCEN restore and big-endian backup_data staging serialization.
+	mock_reset();
+	memset((void *)&g_backup, 0, sizeof(g_backup));
+	g_backup.odometer_init_flag = BACKUP_VAR_INIT_CODE;
+	g_backup.odometer = 0x1122334455667788ULL;
+	g_backup.runtime_init_flag = BACKUP_VAR_INIT_CODE;
+	g_backup.runtime = 0x99AABBCCDDEEFF00ULL;
+	g_backup.hw_config_init_flag = BACKUP_VAR_INIT_CODE;
+	g_backup.hw_config[0] = 0xABU;
+	g_backup.hw_config[127] = 0xCDU;
+	g_backup.enc_corr_init_flag = BACKUP_VAR_INIT_CODE;
+	g_backup.enc_corr_en = 1;
+	g_backup.enc_corr[0] = -12;
+	g_backup.enc_corr[359] = 34;
+	g_backup.can_init_flag = BACKUP_VAR_INIT_CODE;
+	g_backup.can_baud = CAN_BAUD_500K;
+	g_backup.can_id = 77;
+
+	assert(conf_general_store_backup_data());
+	assert_single_maintenance_cycle((int)(sizeof(backup_data) / 2U));
+
+	backup_data readback;
+	uint8_t *rb_bytes = (uint8_t *)&readback;
+	for (size_t i = 0; i < sizeof(backup_data) / 2U; i++) {
+		uint16_t hw = 0;
+		assert(EE_ReadVariable((uint16_t)(TEST_EEPROM_BASE_BACKUP + i), &hw) == 0U);
+		rb_bytes[2U * i] = (uint8_t)((hw >> 8) & 0xFFU);
+		rb_bytes[2U * i + 1U] = (uint8_t)(hw & 0xFFU);
+	}
+	assert(readback.odometer == g_backup.odometer);
+	assert(readback.runtime == g_backup.runtime);
+	assert(readback.hw_config[0] == 0xABU && readback.hw_config[127] == 0xCDU);
+	assert(readback.enc_corr_en == 1 && readback.enc_corr[0] == -12 && readback.enc_corr[359] == 34);
+	assert(readback.can_baud == CAN_BAUD_500K && readback.can_id == 77);
+
+	// 3. conf_general_init() with D-cache enabled on cold EEPROM:
+	// EE_Init() runs with DCEN == 0 and DCRST == 0, then DCEN is restored.
+	mock_reset();
+	memset((void *)&g_backup, 0, sizeof(g_backup));
+	conf_general_init();
+	assert(mock.ee_init_calls == 1);
+	assert(test_flash.ACR == FLASH_ACR_DCEN);
+	assert(mock.dcache_disable_calls == 2); // 1 in EE_Init wrapper + 1 in store_backup_data
+	assert(mock.dcache_enable_calls == 2);
+	assert(mock.dcache_reset_calls == 4);
+	assert(g_backup.odometer_init_flag == BACKUP_VAR_INIT_CODE);
+	assert(g_backup.runtime_init_flag == BACKUP_VAR_INIT_CODE);
+	assert(g_backup.hw_config_init_flag == BACKUP_VAR_INIT_CODE);
+	assert(g_backup.enc_corr_init_flag == BACKUP_VAR_INIT_CODE);
+	assert(g_backup.can_init_flag == BACKUP_VAR_INIT_CODE);
+	assert(g_backup.can_baud == APPCONF_CAN_BAUD_RATE);
+	assert(g_backup.can_id == HW_DEFAULT_ID);
+
+	// 4. conf_general_init() with D-cache disabled on populated EEPROM:
+	// recovers stored backup_data and leaves DCEN disabled.
+	mock_reset_counters();
+	test_flash.ACR = 0U;
+	g_backup.can_id = 12U;
+	assert(conf_general_store_backup_data());
+	mock_reset_counters();
+	memset((void *)&g_backup, 0, sizeof(g_backup));
+	conf_general_init();
+	assert(mock.ee_init_calls == 1);
+	assert(test_flash.ACR == 0U);
+	assert(mock.dcache_disable_calls == 0);
+	assert(mock.dcache_enable_calls == 0);
+	assert(mock.dcache_reset_calls == 2);
+	assert(g_backup.can_id == 12U);
+}
+
 int main(void) {
 	assert(test_c_if_size() <= 2048U);
 	assert(test_c_if_store_eeprom_vars_offset() < test_c_if_size());
@@ -1071,6 +1215,7 @@ int main(void) {
 	test_page_boundary_transfer();
 	test_native_lib_capability_fallback();
 	test_concurrent_maintenance_serialization();
+	test_dcache_and_backup_staging();
 
 	printf("All eeprom_bulk tests passed (vesc_c_if size=%zu B, store_eeprom_vars offset=%zu).\n",
 			test_c_if_size(), test_c_if_store_eeprom_vars_offset());
