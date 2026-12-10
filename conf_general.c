@@ -58,6 +58,41 @@
 uint16_t VirtAddVarTab[NB_OF_VAR];
 bool conf_general_permanent_nrf_found = false;
 __attribute__((section(".ram4"))) volatile backup_data g_backup;
+static MUTEX_DECL(m_eeprom_mtx);
+static backup_data m_backup_staging;
+static bool m_dcache_was_enabled = false;
+
+static void eeprom_dcache_reset(void) {
+	FLASH_DataCacheReset();
+	// ST StdPeriph FLASH_DataCacheReset() sets FLASH_ACR_DCRST without
+	// clearing it; clear DCRST while DCEN is 0 before re-enabling D-cache.
+	FLASH->ACR &= ~FLASH_ACR_DCRST;
+}
+
+static void eeprom_dcache_suspend(void) {
+	m_dcache_was_enabled = (FLASH->ACR & FLASH_ACR_DCEN) != 0U;
+	if (m_dcache_was_enabled) {
+		FLASH_DataCacheCmd(DISABLE);
+		eeprom_dcache_reset();
+	}
+}
+
+static void eeprom_dcache_resume(void) {
+	if (m_dcache_was_enabled) {
+		eeprom_dcache_reset();
+		FLASH_DataCacheCmd(ENABLE);
+		m_dcache_was_enabled = false;
+	} else {
+		bool dcen = (FLASH->ACR & FLASH_ACR_DCEN) != 0U;
+		if (dcen) {
+			FLASH_DataCacheCmd(DISABLE);
+		}
+		eeprom_dcache_reset();
+		if (dcen) {
+			FLASH_DataCacheCmd(ENABLE);
+		}
+	}
+}
 
 // Private functions
 static bool read_eeprom_var(eeprom_var *v, int address, uint16_t base);
@@ -99,13 +134,14 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+	eeprom_dcache_suspend();
 	EE_Init();
+	eeprom_dcache_resume();
 	FLASH_Lock();
 
-	// Read backup data
+	// Read backup data into static staging buffer to avoid overflowing main()'s 1024 B stack.
 	bool is_ok = true;
-	backup_data backup_tmp;
-	uint8_t *data_addr = (uint8_t*)&backup_tmp;
+	uint8_t *data_addr = (uint8_t*)&m_backup_staging;
 	uint16_t var;
 
 	for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
@@ -125,38 +161,38 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
 		// and recover the valid values one by one.
 
 		if (g_backup.odometer_init_flag == BACKUP_VAR_INIT_CODE) {
-			backup_tmp.odometer = g_backup.odometer;
+			m_backup_staging.odometer = g_backup.odometer;
 		}
 
 		if (g_backup.runtime_init_flag == BACKUP_VAR_INIT_CODE) {
-			backup_tmp.runtime = g_backup.runtime;
+			m_backup_staging.runtime = g_backup.runtime;
 		}
 
 		if (g_backup.hw_config_init_flag == BACKUP_VAR_INIT_CODE) {
-			memcpy((void*)backup_tmp.hw_config, (uint8_t*)g_backup.hw_config, sizeof(g_backup.hw_config));
+			memcpy((void*)m_backup_staging.hw_config, (uint8_t*)g_backup.hw_config, sizeof(g_backup.hw_config));
 		}
 
 		if (g_backup.enc_corr_init_flag == BACKUP_VAR_INIT_CODE) {
-			memcpy((void*)backup_tmp.enc_corr, (uint8_t*)g_backup.enc_corr, sizeof(g_backup.enc_corr));
-			backup_tmp.enc_corr_en = g_backup.enc_corr_en;
+			memcpy((void*)m_backup_staging.enc_corr, (uint8_t*)g_backup.enc_corr, sizeof(g_backup.enc_corr));
+			m_backup_staging.enc_corr_en = g_backup.enc_corr_en;
 		}
 
 		if (g_backup.can_init_flag == BACKUP_VAR_INIT_CODE) {
-			backup_tmp.can_baud = g_backup.can_baud;
-			backup_tmp.can_id = g_backup.can_id;
+			m_backup_staging.can_baud = g_backup.can_baud;
+			m_backup_staging.can_id = g_backup.can_id;
 		} else {
-			backup_tmp.can_baud = APPCONF_CAN_BAUD_RATE;
-			backup_tmp.can_id = HW_DEFAULT_ID;
+			m_backup_staging.can_baud = APPCONF_CAN_BAUD_RATE;
+			m_backup_staging.can_id = HW_DEFAULT_ID;
 		}
 	}
 
-	backup_tmp.odometer_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.runtime_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.hw_config_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.enc_corr_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.can_init_flag = BACKUP_VAR_INIT_CODE;
+	m_backup_staging.odometer_init_flag = BACKUP_VAR_INIT_CODE;
+	m_backup_staging.runtime_init_flag = BACKUP_VAR_INIT_CODE;
+	m_backup_staging.hw_config_init_flag = BACKUP_VAR_INIT_CODE;
+	m_backup_staging.enc_corr_init_flag = BACKUP_VAR_INIT_CODE;
+	m_backup_staging.can_init_flag = BACKUP_VAR_INIT_CODE;
 
-	g_backup = backup_tmp;
+	g_backup = m_backup_staging;
 	conf_general_store_backup_data();
 }
 
@@ -167,8 +203,6 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
  * a page swap might longer than the capacitors have voltage left, which could make cause the motor and
  * app config to get lost.
  */
-static MUTEX_DECL(m_eeprom_mtx);
-
 static uint32_t count_changed_halfwords(uint16_t base, const uint8_t *bytes, unsigned int num_halfwords) {
 	uint32_t changed = 0;
 	for (unsigned int i = 0; i < num_halfwords; i++) {
@@ -214,6 +248,7 @@ static bool store_halfwords_transaction_locked(uint16_t base, const uint8_t *byt
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+	eeprom_dcache_suspend();
 
 	// Recover any pending page transfer before computing the final diff and
 	// capacity reservation so committed RECEIVE_DATA records are included.
@@ -240,6 +275,7 @@ static bool store_halfwords_transaction_locked(uint16_t base, const uint8_t *byt
 		}
 	}
 
+	eeprom_dcache_resume();
 	FLASH_Lock();
 	timeout_configure_IWDT();
 	mc_interface_ignore_input_both(100);
@@ -280,9 +316,11 @@ bool conf_general_eeprom_compact(void) {
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+	eeprom_dcache_suspend();
 
 	bool is_ok = (EE_Compact() == FLASH_COMPLETE);
 
+	eeprom_dcache_resume();
 	FLASH_Lock();
 	timeout_configure_IWDT();
 	mc_interface_ignore_input_both(100);
@@ -294,9 +332,11 @@ bool conf_general_eeprom_compact(void) {
 
 __attribute__((section(".text2"))) bool conf_general_store_backup_data(void) {
 	chMtxLock(&m_eeprom_mtx);
-	backup_data backup_copy = g_backup;
+	// Stage via static storage under m_eeprom_mtx so callers with small stacks
+	// (such as shutdown_thread's 512 B stack) do not allocate backup_data on stack.
+	m_backup_staging = g_backup;
 	bool is_ok = store_halfwords_transaction_locked(EEPROM_BASE_BACKUP,
-			(const uint8_t *)&backup_copy, sizeof(backup_copy) / 2);
+			(const uint8_t *)&m_backup_staging, sizeof(m_backup_staging) / 2);
 	chMtxUnlock(&m_eeprom_mtx);
 	return is_ok;
 }
