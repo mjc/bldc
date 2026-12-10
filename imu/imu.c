@@ -47,11 +47,28 @@
 // AN6016 table 19). The BMI160 needs 3.8 ms, which its configure() already waits for.
 // The gyro turn-on (70+ ms) is left to the high-gain AHRS init window.
 #define IMU_SETTLE_MS 30
+#define BIQUAD_MAX_NORM_FC 0.45f
+
+typedef struct {
+	float q0;
+	float q1;
+	float q2;
+	float q3;
+	float accel[3];
+	float gyro[3];
+	float mag[3];
+} imu_snapshot_t;
 
 // Private variables
 static ATTITUDE_INFO m_att;
 static FusionAhrs m_fusionAhrs;
-static float m_accel[3], m_gyro[3], m_mag[3];
+static imu_snapshot_t m_snap_buf[2] = {
+	{ .q0 = 1.0f },
+	{ .q0 = 1.0f },
+};
+static uint32_t m_snap_seq[2] = { 0, 0 };
+static uint32_t m_snap_idx = 0;
+static MUTEX_DECL(m_snap_write_mtx);
 static transport_t m_transport;
 #if defined(IMU_DRDY_GPIO) || defined(IMU_EXT_DRDY_GPIO)
 static drdy_t m_drdy;
@@ -140,26 +157,97 @@ static void imu_ext_transport_init(void) {
 }
 #endif
 
+// Publish a consistent attitude and sensor snapshot for lower-priority readers
+// without masking interrupts via chSysLock() (which would add FOC ISR jitter).
+// Uses a 2-slot ping-pong buffer so a high-priority reader preempting a writer
+// still finds the previously published active slot complete and wait-free.
+static void imu_publish_snapshot(const ATTITUDE_INFO *att,
+		const float accel[3], const float gyro[3], const float mag[3]) {
+	chMtxLock(&m_snap_write_mtx);
+
+	uint32_t next = (__atomic_load_n(&m_snap_idx, __ATOMIC_RELAXED) & 1U) ^ 1U;
+	uint32_t seq = __atomic_load_n(&m_snap_seq[next], __ATOMIC_RELAXED);
+	__atomic_store_n(&m_snap_seq[next], seq + 1U, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_ACQ_REL);
+
+	m_snap_buf[next].q0 = att->q0;
+	m_snap_buf[next].q1 = att->q1;
+	m_snap_buf[next].q2 = att->q2;
+	m_snap_buf[next].q3 = att->q3;
+	memcpy(m_snap_buf[next].accel, accel, sizeof(m_snap_buf[next].accel));
+	memcpy(m_snap_buf[next].gyro, gyro, sizeof(m_snap_buf[next].gyro));
+	memcpy(m_snap_buf[next].mag, mag, sizeof(m_snap_buf[next].mag));
+
+	__atomic_store_n(&m_snap_seq[next], seq + 2U, __ATOMIC_RELEASE);
+	__atomic_store_n(&m_snap_idx, next, __ATOMIC_RELEASE);
+
+	chMtxUnlock(&m_snap_write_mtx);
+}
+
+static void imu_read_snapshot(imu_snapshot_t *out) {
+	for (int attempt = 0; attempt < 4; attempt++) {
+		uint32_t idx = __atomic_load_n(&m_snap_idx, __ATOMIC_ACQUIRE) & 1U;
+		uint32_t s1 = __atomic_load_n(&m_snap_seq[idx], __ATOMIC_ACQUIRE);
+		if ((s1 & 1U) == 0U) {
+			*out = m_snap_buf[idx];
+			__atomic_thread_fence(__ATOMIC_ACQ_REL);
+			uint32_t s2 = __atomic_load_n(&m_snap_seq[idx], __ATOMIC_RELAXED);
+			if (s1 == s2 && (__atomic_load_n(&m_snap_idx, __ATOMIC_ACQUIRE) & 1U) == idx) {
+				return;
+			}
+		}
+	}
+
+	uint32_t fallback = (__atomic_load_n(&m_snap_idx, __ATOMIC_ACQUIRE) & 1U) ^ 1U;
+	uint32_t f1 = __atomic_load_n(&m_snap_seq[fallback], __ATOMIC_ACQUIRE);
+	if ((f1 & 1U) == 0U) {
+		*out = m_snap_buf[fallback];
+		__atomic_thread_fence(__ATOMIC_ACQ_REL);
+		if (__atomic_load_n(&m_snap_seq[fallback], __ATOMIC_RELAXED) == f1) {
+			return;
+		}
+	}
+
+	memset(out, 0, sizeof(*out));
+	out->q0 = 1.0f;
+}
+
+static void imu_read_attitude(ATTITUDE_INFO *att) {
+	imu_snapshot_t snap;
+	imu_read_snapshot(&snap);
+	att->q0 = snap.q0;
+	att->q1 = snap.q1;
+	att->q2 = snap.q2;
+	att->q3 = snap.q3;
+}
+
+static void configure_biquad_lowpass(Biquad *biquad, float cutoff_hz, float rate_hz) {
+	float fc = cutoff_hz / rate_hz;
+	if (fc > BIQUAD_MAX_NORM_FC) {
+		fc = BIQUAD_MAX_NORM_FC;
+	}
+	biquad_config(biquad, BQ_LOWPASS, fc);
+}
+
 // (Re)configure the software low-pass biquads, normalizing the cutoffs to the
 // actual sample rate. A non-positive rate (no active device) leaves them untouched.
 static void configure_biquads(float rate_hz) {
-	if (rate_hz <= 0) {
+	if (rate_hz <= 0.0f) {
 		return;
 	}
-	if (m_settings.accel_lowpass_filter_x > 0) {
-		biquad_config(&acc_x_biquad, BQ_LOWPASS, m_settings.accel_lowpass_filter_x / rate_hz);
+	if (m_settings.accel_lowpass_filter_x > 0.0f) {
+		configure_biquad_lowpass(&acc_x_biquad, m_settings.accel_lowpass_filter_x, rate_hz);
 	}
-	if (m_settings.accel_lowpass_filter_y > 0) {
-		biquad_config(&acc_y_biquad, BQ_LOWPASS, m_settings.accel_lowpass_filter_y / rate_hz);
+	if (m_settings.accel_lowpass_filter_y > 0.0f) {
+		configure_biquad_lowpass(&acc_y_biquad, m_settings.accel_lowpass_filter_y, rate_hz);
 	}
-	if (m_settings.accel_lowpass_filter_z > 0) {
-		biquad_config(&acc_z_biquad, BQ_LOWPASS, m_settings.accel_lowpass_filter_z / rate_hz);
+	if (m_settings.accel_lowpass_filter_z > 0.0f) {
+		configure_biquad_lowpass(&acc_z_biquad, m_settings.accel_lowpass_filter_z, rate_hz);
 	}
-	if (m_settings.gyro_lowpass_filter > 0) {
-		float fc = m_settings.gyro_lowpass_filter / rate_hz;
-		biquad_config(&gyro_x_biquad, BQ_LOWPASS, fc);
-		biquad_config(&gyro_y_biquad, BQ_LOWPASS, fc);
-		biquad_config(&gyro_z_biquad, BQ_LOWPASS, fc);
+	if (m_settings.gyro_lowpass_filter > 0.0f) {
+		configure_biquad_lowpass(&gyro_x_biquad, m_settings.gyro_lowpass_filter, rate_hz);
+		configure_biquad_lowpass(&gyro_y_biquad, m_settings.gyro_lowpass_filter, rate_hz);
+		configure_biquad_lowpass(&gyro_z_biquad, m_settings.gyro_lowpass_filter, rate_hz);
 	}
 }
 
@@ -273,12 +361,20 @@ void imu_init(imu_config *set) {
 }
 
 void imu_reset_orientation(void) {
-	imu_ready = false;
+	__atomic_store_n(&imu_ready, false, __ATOMIC_RELEASE);
 	m_att_seeded = false;
 	init_time = chVTGetSystemTimeX();
 	ahrs_init_attitude_info(&m_att);
 	FusionAhrsInitialise(&m_fusionAhrs, 10.0, 1.0);
 	ahrs_update_all_parameters(&m_att, 1.0, 10.0, 0.0, 2.0);
+	biquad_reset(&acc_x_biquad);
+	biquad_reset(&acc_y_biquad);
+	biquad_reset(&acc_z_biquad);
+	biquad_reset(&gyro_x_biquad);
+	biquad_reset(&gyro_y_biquad);
+	biquad_reset(&gyro_z_biquad);
+	const float zero[3] = {0.0f, 0.0f, 0.0f};
+	imu_publish_snapshot(&m_att, zero, zero, zero);
 }
 
 i2c_bb_state *imu_get_i2c(void) {
@@ -291,41 +387,52 @@ void imu_stop(void) {
 }
 
 bool imu_startup_done(void) {
-	return imu_ready;
+	return __atomic_load_n(&imu_ready, __ATOMIC_ACQUIRE);
 }
 
 float imu_get_roll(void) {
-	return ahrs_get_roll(&m_att);
+	ATTITUDE_INFO att;
+	imu_read_attitude(&att);
+	return ahrs_get_roll(&att);
 }
 
 float imu_get_pitch(void) {
-	return ahrs_get_pitch(&m_att);
+	ATTITUDE_INFO att;
+	imu_read_attitude(&att);
+	return ahrs_get_pitch(&att);
 }
 
 float imu_get_yaw(void) {
-	return ahrs_get_yaw(&m_att);
+	ATTITUDE_INFO att;
+	imu_read_attitude(&att);
+	return ahrs_get_yaw(&att);
 }
 
 void imu_get_rpy(float *rpy) {
-	ahrs_get_roll_pitch_yaw(rpy, &m_att);
+	ATTITUDE_INFO att;
+	imu_read_attitude(&att);
+	ahrs_get_roll_pitch_yaw(rpy, &att);
 }
 
 void imu_get_accel(float *accel) {
-	memcpy(accel, m_accel, sizeof(m_accel));
+	imu_snapshot_t snap;
+	imu_read_snapshot(&snap);
+	memcpy(accel, snap.accel, sizeof(snap.accel));
 }
 
 void imu_get_gyro(float *gyro) {
-	memcpy(gyro, m_gyro, sizeof(m_gyro));
+	imu_snapshot_t snap;
+	imu_read_snapshot(&snap);
+	memcpy(gyro, snap.gyro, sizeof(snap.gyro));
 }
 
 void imu_get_mag(float *mag) {
-	memcpy(mag, m_mag, sizeof(m_mag));
+	imu_snapshot_t snap;
+	imu_read_snapshot(&snap);
+	memcpy(mag, snap.mag, sizeof(snap.mag));
 }
 
-void imu_derotate(const float *input, float *output) {
-	float rpy[3];
-	imu_get_rpy(rpy);
-
+static void imu_derotate_with_rpy(const float *input, const float *rpy, float *output) {
 	const float ax = input[0];
 	const float ay = input[1];
 	const float az = input[2];
@@ -349,19 +456,47 @@ void imu_derotate(const float *input, float *output) {
 	output[2] = c_az;
 }
 
+void imu_derotate(const float *input, float *output) {
+	float rpy[3];
+	imu_get_rpy(rpy);
+	imu_derotate_with_rpy(input, rpy, output);
+}
+
 void imu_get_accel_derotated(float *accel) {
-	imu_derotate(m_accel, accel);
+	imu_snapshot_t snap;
+	imu_read_snapshot(&snap);
+	ATTITUDE_INFO att = {
+		.q0 = snap.q0,
+		.q1 = snap.q1,
+		.q2 = snap.q2,
+		.q3 = snap.q3,
+	};
+	float rpy[3];
+	ahrs_get_roll_pitch_yaw(rpy, &att);
+	imu_derotate_with_rpy(snap.accel, rpy, accel);
 }
 
 void imu_get_gyro_derotated(float *gyro) {
-	imu_derotate(m_gyro, gyro);
+	imu_snapshot_t snap;
+	imu_read_snapshot(&snap);
+	ATTITUDE_INFO att = {
+		.q0 = snap.q0,
+		.q1 = snap.q1,
+		.q2 = snap.q2,
+		.q3 = snap.q3,
+	};
+	float rpy[3];
+	ahrs_get_roll_pitch_yaw(rpy, &att);
+	imu_derotate_with_rpy(snap.gyro, rpy, gyro);
 }
 
 void imu_get_quaternions(float *q) {
-	q[0] = m_att.q0;
-	q[1] = m_att.q1;
-	q[2] = m_att.q2;
-	q[3] = m_att.q3;
+	imu_snapshot_t snap;
+	imu_read_snapshot(&snap);
+	q[0] = snap.q0;
+	q[1] = snap.q1;
+	q[2] = snap.q2;
+	q[3] = snap.q3;
 }
 
 void imu_get_calibration(float yaw, float *imu_cal) {
@@ -395,9 +530,11 @@ void imu_get_calibration(float yaw, float *imu_cal) {
 	// Sample gyro for offsets
 	float original_gyro_offsets[3] = {0, 0, 0};
 	for (int i = 0; i < 1000; i++) {
-		original_gyro_offsets[0] += m_gyro[0];
-		original_gyro_offsets[1] += m_gyro[1];
-		original_gyro_offsets[2] += m_gyro[2];
+		float gyro[3];
+		imu_get_gyro(gyro);
+		original_gyro_offsets[0] += gyro[0];
+		original_gyro_offsets[1] += gyro[1];
+		original_gyro_offsets[2] += gyro[2];
 		chThdSleepMilliseconds(1);
 	}
 	original_gyro_offsets[0] /= 1000;
@@ -501,14 +638,15 @@ void imu_set_yaw(float yaw_deg) {
 }
 
 void imu_set_read_callback(void (*func)(float *acc, float *gyro, float *mag, float dt)) {
-	m_read_callback = func;
+	__atomic_store_n(&m_read_callback, func, __ATOMIC_RELEASE);
 }
 
 static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	// Once seeded, the high-gain init window only needs to smooth out seed noise
 	// and sensor turn-on; 1000 ms is the fallback if no plausible accel arrives.
 	systime_t window_ms = m_att_seeded ? 200 : 1000;
-	if (!imu_ready && ST2MS(chVTGetSystemTimeX() - init_time) > window_ms) {
+	bool ready = __atomic_load_n(&imu_ready, __ATOMIC_RELAXED);
+	if (!ready && ST2MS(chVTGetSystemTimeX() - init_time) > window_ms) {
 		ahrs_update_all_parameters(
 				&m_att,
 				m_settings.accel_confidence_decay,
@@ -519,7 +657,8 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 		FusionAhrsSetGain(&m_fusionAhrs, m_settings.madgwick_beta);
 		FusionAhrsSetAccConfDecay(&m_fusionAhrs, m_settings.accel_confidence_decay);
 
-		imu_ready = true;
+		__atomic_store_n(&imu_ready, true, __ATOMIC_RELEASE);
+		ready = true;
 	}
 
 #ifdef IMU_CUSTOM_FUNC
@@ -580,7 +719,7 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	mag[1] = m0_old;
 #endif
 
-	// Rotate axes (ZYX)
+	// Rotate axes (ZYX) into local buffers so readers never observe intermediate stages.
 
 	float s1 = sinf(DEG2RAD_f(m_settings.rot_yaw));
 	float c1 = cosf(DEG2RAD_f(m_settings.rot_yaw));
@@ -593,32 +732,35 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	float m21 = c2 * s1;	float m22 = c1 * c3 + s1 * s2 * s3;	float m23 = c3 * s1 * s2 - c1 * s3;
 	float m31 = -s2; 		float m32 = c2 * s3;				float m33 = c2 * c3;
 
-	m_accel[0] = accel[0] * m11 + accel[1] * m12 + accel[2] * m13;
-	m_accel[1] = accel[0] * m21 + accel[1] * m22 + accel[2] * m23;
-	m_accel[2] = accel[0] * m31 + accel[1] * m32 + accel[2] * m33;
+	float accel_f[3];
+	accel_f[0] = accel[0] * m11 + accel[1] * m12 + accel[2] * m13;
+	accel_f[1] = accel[0] * m21 + accel[1] * m22 + accel[2] * m23;
+	accel_f[2] = accel[0] * m31 + accel[1] * m32 + accel[2] * m33;
 
-	m_gyro[0] = gyro[0] * m11 + gyro[1] * m12 + gyro[2] * m13;
-	m_gyro[1] = gyro[0] * m21 + gyro[1] * m22 + gyro[2] * m23;
-	m_gyro[2] = gyro[0] * m31 + gyro[1] * m32 + gyro[2] * m33;
+	float gyro_f[3];
+	gyro_f[0] = gyro[0] * m11 + gyro[1] * m12 + gyro[2] * m13;
+	gyro_f[1] = gyro[0] * m21 + gyro[1] * m22 + gyro[2] * m23;
+	gyro_f[2] = gyro[0] * m31 + gyro[1] * m32 + gyro[2] * m33;
 
-	m_mag[0] = mag[0] * m11 + mag[1] * m12 + mag[2] * m13;
-	m_mag[1] = mag[0] * m21 + mag[1] * m22 + mag[2] * m23;
-	m_mag[2] = mag[0] * m31 + mag[1] * m32 + mag[2] * m33;
+	float mag_f[3];
+	mag_f[0] = mag[0] * m11 + mag[1] * m12 + mag[2] * m13;
+	mag_f[1] = mag[0] * m21 + mag[1] * m22 + mag[2] * m23;
+	mag_f[2] = mag[0] * m31 + mag[1] * m32 + mag[2] * m33;
 
 	// Accelerometer and Gyro offset compensation and estimation
 	for (int i = 0; i < 3; i++) {
-		m_accel[i] -= m_settings.accel_offsets[i];
-		m_gyro[i] -= m_settings.gyro_offsets[i];
+		accel_f[i] -= m_settings.accel_offsets[i];
+		gyro_f[i] -= m_settings.gyro_offsets[i];
 	}
 
 	// Seed the attitude from gravity instead of converging from identity.
-	if (!m_att_seeded && !imu_ready) {
-		float mag_sq = SQ(m_accel[0]) + SQ(m_accel[1]) + SQ(m_accel[2]);
+	if (!m_att_seeded && !ready) {
+		float mag_sq = SQ(accel_f[0]) + SQ(accel_f[1]) + SQ(accel_f[2]);
 		if (mag_sq > SQ(0.7) && mag_sq < SQ(1.3)) {
-			biquad_seed(&acc_x_biquad, m_accel[0]);
-			biquad_seed(&acc_y_biquad, m_accel[1]);
-			biquad_seed(&acc_z_biquad, m_accel[2]);
-			ahrs_update_initial_orientation(m_accel, m_mag, &m_att);
+			biquad_seed(&acc_x_biquad, accel_f[0]);
+			biquad_seed(&acc_y_biquad, accel_f[1]);
+			biquad_seed(&acc_z_biquad, accel_f[2]);
+			ahrs_update_initial_orientation(accel_f, mag_f, &m_att);
 			m_fusionAhrs.quaternion.element.w = m_att.q0;
 			m_fusionAhrs.quaternion.element.x = m_att.q1;
 			m_fusionAhrs.quaternion.element.y = m_att.q2;
@@ -629,43 +771,43 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	}
 
 	// Apply filters
-	if(m_settings.accel_lowpass_filter_x > 0){
-		m_accel[0] = biquad_process(&acc_x_biquad, m_accel[0]);
+	if (m_settings.accel_lowpass_filter_x > 0.0f) {
+		accel_f[0] = biquad_process(&acc_x_biquad, accel_f[0]);
 	}
-	if(m_settings.accel_lowpass_filter_y > 0){
-		m_accel[1] = biquad_process(&acc_y_biquad, m_accel[1]);
+	if (m_settings.accel_lowpass_filter_y > 0.0f) {
+		accel_f[1] = biquad_process(&acc_y_biquad, accel_f[1]);
 	}
-	if(m_settings.accel_lowpass_filter_z > 0){
-		m_accel[2] = biquad_process(&acc_z_biquad, m_accel[2]);
+	if (m_settings.accel_lowpass_filter_z > 0.0f) {
+		accel_f[2] = biquad_process(&acc_z_biquad, accel_f[2]);
 	}
-	if(m_settings.gyro_lowpass_filter > 0){
-		m_gyro[0] = biquad_process(&gyro_x_biquad, m_gyro[0]);
-		m_gyro[1] = biquad_process(&gyro_y_biquad, m_gyro[1]);
-		m_gyro[2] = biquad_process(&gyro_z_biquad, m_gyro[2]);
+	if (m_settings.gyro_lowpass_filter > 0.0f) {
+		gyro_f[0] = biquad_process(&gyro_x_biquad, gyro_f[0]);
+		gyro_f[1] = biquad_process(&gyro_y_biquad, gyro_f[1]);
+		gyro_f[2] = biquad_process(&gyro_z_biquad, gyro_f[2]);
 	}
 
 	float gyro_rad[3];
-	gyro_rad[0] = DEG2RAD_f(m_gyro[0]);
-	gyro_rad[1] = DEG2RAD_f(m_gyro[1]);
-	gyro_rad[2] = DEG2RAD_f(m_gyro[2]);
+	gyro_rad[0] = DEG2RAD_f(gyro_f[0]);
+	gyro_rad[1] = DEG2RAD_f(gyro_f[1]);
+	gyro_rad[2] = DEG2RAD_f(gyro_f[2]);
 
 	switch (m_settings.mode) {
 		case AHRS_MODE_MADGWICK:
-			ahrs_update_madgwick_imu(gyro_rad, m_accel, dt, (ATTITUDE_INFO *)&m_att);
+			ahrs_update_madgwick_imu(gyro_rad, accel_f, dt, &m_att);
 			break;
 		case AHRS_MODE_MAHONY:
-			ahrs_update_mahony_imu(gyro_rad, m_accel, dt, (ATTITUDE_INFO *)&m_att);
+			ahrs_update_mahony_imu(gyro_rad, accel_f, dt, &m_att);
 			break;
 		case AHRS_MODE_MADGWICK_FUSION: {
 			FusionVector3 calibratedGyroscope = {
-					.axis.x = m_gyro[0],
-					.axis.y = m_gyro[1],
-					.axis.z = m_gyro[2],
+					.axis.x = gyro_f[0],
+					.axis.y = gyro_f[1],
+					.axis.z = gyro_f[2],
 			};
 			FusionVector3 calibratedAccelerometer = {
-					.axis.x = m_accel[0],
-					.axis.y = m_accel[1],
-					.axis.z = m_accel[2],
+					.axis.x = accel_f[0],
+					.axis.y = accel_f[1],
+					.axis.z = accel_f[2],
 			};
 			FusionAhrsUpdateWithoutMagnetometer(&m_fusionAhrs, calibratedGyroscope, calibratedAccelerometer, dt);
 			m_att.q0 = m_fusionAhrs.quaternion.element.w;
@@ -675,7 +817,11 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 		} break;
 	}
 
-	if (m_read_callback) {
-		m_read_callback(m_accel, gyro_rad, m_mag, dt);
+	imu_publish_snapshot(&m_att, accel_f, gyro_f, mag_f);
+
+	void (*cb)(float *acc, float *gyro, float *mag, float dt) =
+		__atomic_load_n(&m_read_callback, __ATOMIC_ACQUIRE);
+	if (cb) {
+		cb(accel_f, gyro_rad, mag_f, dt);
 	}
 }
