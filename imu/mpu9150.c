@@ -90,13 +90,15 @@ static bool get_raw_mag(imu_device_t *dev, int16_t *mag) {
 
 static void reset_init_mpu(imu_device_t *dev) {
 	mpu_state_t *st = dev->priv;
+	uint8_t orig_addr = dev->dev_addr;
 
 	transport_recover(dev->transport);
 
 	// Set clock source to gyro x; if that address doesn't answer, try the other one.
 	if (!write_reg(dev, dev->dev_addr, MPU9150_PWR_MGMT_1, 0x01)) {
-		dev->dev_addr = (dev->dev_addr == MPU_ADDR1) ? MPU_ADDR2 : MPU_ADDR1;
+		dev->dev_addr = (orig_addr == MPU_ADDR1) ? MPU_ADDR2 : MPU_ADDR1;
 		if (!write_reg(dev, dev->dev_addr, MPU9150_PWR_MGMT_1, 0x01)) {
+			dev->dev_addr = orig_addr;
 			return;
 		}
 	}
@@ -127,7 +129,9 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	reset_init_mpu(dev);
 
 	uint8_t who = 0;
-	read_reg(dev, dev->dev_addr, MPU9150_WHO_AM_I, &who, 1);
+	if (!read_reg(dev, dev->dev_addr, MPU9150_WHO_AM_I, &who, 1)) {
+		return false;
+	}
 	switch (who) {
 	case 0x68: dev->variant = "9150"; return true; // shared with the MPU-6050 die
 	case 0x71: dev->variant = "9250"; return true;
@@ -178,7 +182,7 @@ static bool read_sample(imu_device_t *dev, float accel[3], float gyro[3], float 
 		if (++st->mag_cnt >= MAG_DIV) {
 			st->mag_cnt = 0;
 			if (!get_raw_mag(dev, st->mag_raw)) {
-				reset_init_mpu(dev);
+				memset(st->mag_raw, 0, sizeof(st->mag_raw));
 			}
 		}
 	} else {
