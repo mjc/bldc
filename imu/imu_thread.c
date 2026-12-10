@@ -39,6 +39,19 @@
 // short duplicate runs of a poll transiently outrunning the ODR.
 #define FROZEN_SAMPLES_LIMIT 32
 
+// Threshold-triggered headroom guard for elevated (non-cpu_bound) IMU threads.
+// Over each 1 ms window, require non-DMA waits to accumulate both >= 100 us of
+// elapsed wait time and >= 1 SysTick edge (so phase-locked waits between ticks
+// cannot prevent ChibiOS from advancing lower-priority quanta). If either
+// threshold is missed, sleep 2 ticks (100-200 us, >= 1 full SysTick). This is
+// a lightweight heuristic, not a hard CPU reservation: worst-case latency is
+// bounded below by single-callback execution time, and both elapsed wait time
+// and SysTick counts can include ISR preemption during waits.
+#define HEADROOM_WINDOW_MS 1U
+#define HEADROOM_MIN_IDLE_S 0.0001f
+#define HEADROOM_MIN_IDLE_TICKS 1U
+#define HEADROOM_YIELD_TICKS 2U
+
 static THD_FUNCTION(thread_func, arg);
 
 static stkalign_t m_wa[THD_WORKING_AREA_SIZE(1024) / sizeof(stkalign_t)];
@@ -47,6 +60,7 @@ static imu_device_t *m_dev;
 static drdy_t *m_drdy;
 static volatile uint32_t m_read_fails;
 static volatile uint32_t m_frozen_streak;
+static volatile uint32_t m_headroom_yields;
 static float m_prev_sample[6];
 static bool m_drdy_active = false;
 static void (*m_cb)(float *accel, float *gyro, float *mag, float dt);
@@ -115,6 +129,9 @@ static void terminal_status(int argc, const char **argv) {
 				drdy_interrupt_count(m_drdy),
 				drdy_timeout_count(m_drdy));
 	}
+	if (!m_dev->transport->interface->cpu_bound) {
+		commands_printf("Headroom ylds : %u", m_headroom_yields);
+	}
 }
 
 // The timed loop period, rounded down to whole ticks so the rate is at least the requested one.
@@ -127,6 +144,7 @@ void imu_thread_set_device(imu_device_t *dev, uint16_t rate_hz, drdy_t *drdy) {
 	m_drdy = drdy;
 	m_read_fails = 0;
 	m_frozen_streak = 0;
+	m_headroom_yields = 0;
 
 	// Interrupt mode only when both a DRDY pin is wired to this device and the device can
 	// route its data-ready to it; otherwise the timed loop runs and the pin stays unused.
@@ -187,27 +205,65 @@ void imu_thread_stop(void) {
 	m_drdy_active = false;
 }
 
+static bool maybe_yield_headroom(
+		bool elevated, systime_t *window_start, float *idle_s, uint32_t *idle_ticks) {
+	if (!elevated) {
+		return false;
+	}
+	if (chVTTimeElapsedSinceX(*window_start) < MS2ST(HEADROOM_WINDOW_MS)) {
+		return false;
+	}
+	bool yielded = false;
+	if (*idle_s < HEADROOM_MIN_IDLE_S || *idle_ticks < HEADROOM_MIN_IDLE_TICKS) {
+		chThdSleep(HEADROOM_YIELD_TICKS);
+		m_headroom_yields++;
+		yielded = true;
+	}
+	*window_start = chVTGetSystemTimeX();
+	*idle_s = 0.0f;
+	*idle_ticks = 0;
+	return yielded;
+}
+
 static THD_FUNCTION(thread_func, arg) {
 	(void)arg;
 	chRegSetThreadName("IMU");
 
 	const systime_t period = US2ST(1000000 / m_dev->sample_rate_hz);
 	const systime_t interval = loop_interval(m_dev->sample_rate_hz);
+	const bool elevated = !m_dev->transport->interface->cpu_bound;
 
 	uint32_t last_ts = timer_time_now();
+	uint32_t yield_end_ts = 0;
+	bool after_yield = false;
 	systime_t deadline = chVTGetSystemTimeX();
+	systime_t window_start = deadline;
+	float idle_s = 0.0f;
+	uint32_t idle_ticks = 0;
 	bool first_sample = true;
 
 	while (!chThdShouldTerminateX()) {
 		bool drdy = false;
 		if (m_drdy_active) {
+			uint32_t wait_start = timer_time_now();
+			systime_t wait_start_st = chVTGetSystemTimeX();
 			drdy = drdy_wait(m_drdy, DRDY_TIMEOUT_PERIODS * period);
+			idle_s += timer_calc_diff(wait_start, timer_time_now());
+			idle_ticks += chVTTimeElapsedSinceX(wait_start_st);
 			if (chThdShouldTerminateX()) {
 				break;
 			}
 		}
 
 		uint32_t ts = drdy ? drdy_timestamp(m_drdy) : timer_time_now();
+		// If a latched DRDY edge fired before/during a forced headroom yield, the
+		// registers read now hold the latest overwritten sample, not that older edge.
+		if (after_yield) {
+			if (drdy && (int32_t)(ts - yield_end_ts) < 0) {
+				ts = timer_time_now();
+			}
+			after_yield = false;
+		}
 
 		float accel[3], gyro[3], mag[3];
 		if (!m_dev->interface->read_sample(m_dev, accel, gyro, mag)) {
@@ -215,8 +271,13 @@ static THD_FUNCTION(thread_func, arg) {
 			if (m_dev->interface->on_read_fail) {
 				m_dev->interface->on_read_fail(m_dev);
 			}
-			// Always yield at least a tick so a lightweight on_read_fail can't busy-spin.
-			chThdSleep(1);
+			// Yield across full SysTicks so a lightweight on_read_fail can't busy-spin.
+			uint32_t sleep_start = timer_time_now();
+			systime_t sleep_start_st = chVTGetSystemTimeX();
+			chThdSleep(HEADROOM_YIELD_TICKS);
+			idle_s += timer_calc_diff(sleep_start, timer_time_now());
+			idle_ticks += chVTTimeElapsedSinceX(sleep_start_st);
+			maybe_yield_headroom(elevated, &window_start, &idle_s, &idle_ticks);
 			continue;
 		}
 
@@ -248,7 +309,12 @@ static THD_FUNCTION(thread_func, arg) {
 		last_ts = ts;
 
 		// In DRDY mode the next edge wakes the loop, we only sleep in timed mode
-		if (!m_drdy_active) {
+		if (m_drdy_active) {
+			if (maybe_yield_headroom(elevated, &window_start, &idle_s, &idle_ticks)) {
+				yield_end_ts = timer_time_now();
+				after_yield = true;
+			}
+		} else {
 			systime_t now = chVTGetSystemTimeX();
 			deadline += interval;
 			systime_t remaining = deadline - now;
@@ -257,7 +323,14 @@ static THD_FUNCTION(thread_func, arg) {
 				deadline = now + 1;
 				remaining = 1;
 			}
+			uint32_t sleep_start = timer_time_now();
+			systime_t sleep_start_st = chVTGetSystemTimeX();
 			chThdSleep(remaining);
+			idle_s += timer_calc_diff(sleep_start, timer_time_now());
+			idle_ticks += chVTTimeElapsedSinceX(sleep_start_st);
+			if (maybe_yield_headroom(elevated, &window_start, &idle_s, &idle_ticks)) {
+				deadline = chVTGetSystemTimeX();
+			}
 		}
 	}
 }
