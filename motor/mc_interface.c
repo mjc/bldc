@@ -95,6 +95,8 @@ typedef struct {
 	float m_input_voltage_filtered;
 	float m_input_voltage_filtered_slower;
 	float m_input_current_filtered;
+	uint8_t m_batt_isr_bad;
+	bool m_batt_i_needs_seed;
 	float m_temp_override;
 	float m_i_in_filter;
 
@@ -120,19 +122,26 @@ typedef struct {
 	float batt_ah;
 } batt_esr_req_t;
 
+#define BATT_MEAS_V_INVALID		(1U << 0)
+#define BATT_MEAS_I_INVALID		(1U << 1)
+
 typedef struct {
 	float v_in;
 	float v_term_filt;
 	float v_comp;
 	float v_ocv_est;
 	float i_batt_tot;
-	float r_esr_ohm;
-	float r_std_ohm;
+	float r_learned_ohm;
+	float r_applied_ohm;
+	float r_uncertainty_proxy_ohm;
 	float r_sq;
 	float age_s;
 	bool est_valid;
 	bool esr_override;
+	bool v_valid;
+	bool i_valid;
 	bool meas_valid;
+	bool ocv_valid;
 	bool compensated;
 	uint32_t status_flags;
 	uint32_t esr_updates;
@@ -148,7 +157,7 @@ static systime_t m_batt_esr_last_time = 0;
 static float m_batt_acc_v = 0.0f;
 static float m_batt_acc_i = 0.0f;
 static int m_batt_acc_n = 0;
-static bool m_batt_acc_bad = false;
+static uint8_t m_batt_acc_bad_flags = 0;
 static float m_batt_v_comp_last = 0.0f;
 static float m_batt_v_ocv_est = 0.0f;
 static bool m_batt_v_ocv_seeded = false;
@@ -285,7 +294,13 @@ void mc_interface_init(bool reset_conf) {
 	m_batt_acc_v = 0.0f;
 	m_batt_acc_i = 0.0f;
 	m_batt_acc_n = 0;
-	m_batt_acc_bad = false;
+	m_batt_acc_bad_flags = 0;
+	m_motor_1.m_batt_isr_bad = 0;
+	m_motor_1.m_batt_i_needs_seed = false;
+#ifdef HW_HAS_DUAL_MOTORS
+	m_motor_2.m_batt_isr_bad = 0;
+	m_motor_2.m_batt_i_needs_seed = false;
+#endif
 	m_batt_v_comp_last = 0.0f;
 	m_batt_v_ocv_est = 0.0f;
 	m_batt_v_ocv_seeded = false;
@@ -376,7 +391,13 @@ void mc_interface_init(bool reset_conf) {
 	m_batt_acc_v = 0.0f;
 	m_batt_acc_i = 0.0f;
 	m_batt_acc_n = 0;
-	m_batt_acc_bad = false;
+	m_batt_acc_bad_flags = 0;
+	m_motor_1.m_batt_isr_bad = 0;
+	m_motor_1.m_batt_i_needs_seed = false;
+#ifdef HW_HAS_DUAL_MOTORS
+	m_motor_2.m_batt_isr_bad = 0;
+	m_motor_2.m_batt_i_needs_seed = false;
+#endif
 	m_batt_v_comp_last = v_seed;
 	m_batt_v_ocv_est = v_seed;
 	m_batt_v_ocv_seeded = (raw_ok || filt1_converged) && (v_seed > 0.0f);
@@ -385,8 +406,11 @@ void mc_interface_init(bool reset_conf) {
 	tel_seed.v_term_filt = v_seed;
 	tel_seed.v_comp = v_seed;
 	tel_seed.v_ocv_est = v_seed;
-	tel_seed.meas_valid = raw_ok || filt1_converged;
-	tel_seed.status_flags = tel_seed.meas_valid ?
+	tel_seed.v_valid = (raw_ok || filt1_converged) && (v_seed > 0.0f);
+	tel_seed.i_valid = false;
+	tel_seed.meas_valid = false;
+	tel_seed.ocv_valid = m_batt_v_ocv_seeded;
+	tel_seed.status_flags = tel_seed.v_valid ?
 			(BATT_ESR_STATUS_MEAS_VALID | BATT_ESR_STATUS_LOW_EXCITATION) :
 			BATT_ESR_STATUS_INVALID_VOLTAGE;
 	tel_seed.batt_type = m_motor_1.m_conf.si_battery_type;
@@ -470,15 +494,17 @@ static void batt_req_sync_conf_locked(BATTERY_TYPE batt_type, int cells, float b
 		m_batt_req.invalidate_seq++;
 		m_batt_tel.v_comp = m_batt_tel.v_in;
 		m_batt_tel.v_ocv_est = m_batt_tel.v_term_filt;
-		m_batt_tel.r_esr_ohm = 0.0f;
-		m_batt_tel.r_std_ohm = 0.0f;
+		m_batt_tel.r_learned_ohm = 0.0f;
+		m_batt_tel.r_applied_ohm = 0.0f;
+		m_batt_tel.r_uncertainty_proxy_ohm = 0.0f;
 		m_batt_tel.r_sq = 0.0f;
 		m_batt_tel.age_s = 0.0f;
 		m_batt_tel.est_valid = false;
 		m_batt_tel.esr_override = false;
+		m_batt_tel.ocv_valid = false;
 		m_batt_tel.compensated = false;
 		m_batt_tel.esr_updates = 0;
-		m_batt_tel.status_flags = m_batt_tel.meas_valid ?
+		m_batt_tel.status_flags = m_batt_tel.v_valid ?
 				(BATT_ESR_STATUS_MEAS_VALID | BATT_ESR_STATUS_LOW_EXCITATION) :
 				BATT_ESR_STATUS_INVALID_VOLTAGE;
 	}
@@ -1855,15 +1881,16 @@ float mc_interface_get_battery_level(float *wh_left) {
 	tel = m_batt_tel;
 	utils_sys_unlock_cnt();
 
-	if (!tel.meas_valid) {
+	if (!tel.v_valid) {
 		if (wh_left) {
 			*wh_left = 0.0f;
 		}
 		return 0.0f;
 	}
 
+	const float v_eval = tel.ocv_valid ? tel.v_ocv_est : tel.v_term_filt;
 	return battery_voltage_to_level(tel.batt_type, tel.cells,
-			tel.batt_ah, tel.v_ocv_est, wh_left);
+			tel.batt_ah, v_eval, wh_left);
 }
 
 void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out) {
@@ -1877,25 +1904,30 @@ void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out) {
 	utils_sys_unlock_cnt();
 
 	float wh_left = 0.0f;
+	const float v_eval = tel.ocv_valid ? tel.v_ocv_est : tel.v_term_filt;
 	out->v_in = tel.v_in;
 	out->v_term_filt = tel.v_term_filt;
 	out->v_comp = tel.v_comp;
 	out->v_ocv_est = tel.v_ocv_est;
 	out->i_batt_tot = tel.i_batt_tot;
-	out->r_esr_ohm = tel.r_esr_ohm;
-	out->r_std_ohm = tel.r_std_ohm;
+	out->r_learned_ohm = tel.r_learned_ohm;
+	out->r_applied_ohm = tel.r_applied_ohm;
+	out->r_uncertainty_proxy_ohm = tel.r_uncertainty_proxy_ohm;
 	out->r_sq = tel.r_sq;
 	out->age_s = tel.age_s;
 	out->est_valid = tel.est_valid;
 	out->esr_override = tel.esr_override;
+	out->v_valid = tel.v_valid;
+	out->i_valid = tel.i_valid;
 	out->meas_valid = tel.meas_valid;
+	out->ocv_valid = tel.ocv_valid;
 	out->compensated = tel.compensated;
 	out->status_flags = tel.status_flags;
 	out->esr_updates = tel.esr_updates;
-	out->raw_level = tel.meas_valid ? battery_voltage_to_level(tel.batt_type, tel.cells,
+	out->raw_level = tel.v_valid ? battery_voltage_to_level(tel.batt_type, tel.cells,
 			tel.batt_ah, tel.v_term_filt, NULL) : 0.0f;
-	out->level = tel.meas_valid ? battery_voltage_to_level(tel.batt_type, tel.cells,
-			tel.batt_ah, tel.v_ocv_est, &wh_left) : 0.0f;
+	out->level = tel.v_valid ? battery_voltage_to_level(tel.batt_type, tel.cells,
+			tel.batt_ah, v_eval, &wh_left) : 0.0f;
 	out->wh_left = wh_left;
 }
 
@@ -1907,7 +1939,7 @@ void mc_interface_batt_esr_reset(void) {
 
 float mc_interface_batt_esr_set_override(bool enable, float r_ohm) {
 	utils_sys_lock_cnt();
-	const float v_ref = m_batt_tel.meas_valid ? m_batt_tel.v_in : 0.0f;
+	const float v_ref = m_batt_tel.v_valid ? m_batt_tel.v_in : 0.0f;
 	if (enable && isfinite(r_ohm) && r_ohm >= 0.0f) {
 		utils_truncate_number(&r_ohm, 0.0f, batt_esr_max_ohm(v_ref));
 	} else {
@@ -2210,14 +2242,12 @@ __attribute__((aligned(16))) void mc_interface_mc_timer_isr(bool is_second_motor
 	mc_configuration *conf_now = (mc_configuration*)&motor->m_conf;
 	const float input_voltage = GET_INPUT_VOLTAGE();
 	const float alpha_vin = ema_alpha(INPUT_VOLTAGE_CUTOFF_HZ, dt);
-	if (isfinite(input_voltage)) {
-		if (!isfinite(motor->m_input_voltage_filtered)) {
-			motor->m_input_voltage_filtered = input_voltage;
-		} else {
-			ema_step(&motor->m_input_voltage_filtered, input_voltage, alpha_vin);
-		}
+	// Keep motor-control voltage limits isolated from non-finite ADC readings, and latch
+	// estimator voltage validity separately so transient faults never leak into current limits.
+	if (isfinite(input_voltage) && input_voltage > 0.0f) {
+		ema_step(&motor->m_input_voltage_filtered, input_voltage, alpha_vin);
 	} else {
-		motor->m_input_voltage_filtered = NAN;
+		motor->m_batt_isr_bad |= BATT_MEAS_V_INVALID;
 	}
 
 	FOC_PROFILE_LINE_FINE()
@@ -2285,15 +2315,18 @@ __attribute__((aligned(16))) void mc_interface_mc_timer_isr(bool is_second_motor
 
 	// Additional input current filter for the mapped current limit
 	ema_step(&motor->m_i_in_filter, current_in_filtered, motor->m_conf.l_in_current_map_filter);
-	// Match input voltage LPF dynamics at PWM ISR rate and propagate invalidity explicitly.
+	// Match input voltage LPF dynamics at PWM ISR rate; latch invalidity explicitly without
+	// leaving NAN in filtered state or allowing transient ISR drops to escape 1 ms sampling.
 	if (isfinite(current_in_esr)) {
-		if (!isfinite(motor->m_input_current_filtered)) {
+		if (motor->m_batt_i_needs_seed || !isfinite(motor->m_input_current_filtered)) {
 			motor->m_input_current_filtered = current_in_esr;
+			motor->m_batt_i_needs_seed = false;
 		} else {
 			ema_step(&motor->m_input_current_filtered, current_in_esr, alpha_vin);
 		}
 	} else {
-		motor->m_input_current_filtered = NAN;
+		motor->m_batt_i_needs_seed = true;
+		motor->m_batt_isr_bad |= BATT_MEAS_I_INVALID;
 	}
 
 	if (state == MC_STATE_RUNNING) {
@@ -2896,14 +2929,27 @@ static volatile motor_if_state_t *motor_now(void) {
 }
 
 static __attribute__((noinline)) void accumulate_batt_esr_1ms(void) {
+	utils_sys_lock_cnt();
 	const float v_1ms = m_motor_1.m_input_voltage_filtered;
 	float i_1ms = m_motor_1.m_input_current_filtered;
+	uint8_t bad_flags = m_motor_1.m_batt_isr_bad;
+	m_motor_1.m_batt_isr_bad = 0;
 #ifdef HW_HAS_DUAL_MOTORS
 	i_1ms += m_motor_2.m_input_current_filtered;
+	bad_flags |= (m_motor_2.m_batt_isr_bad & BATT_MEAS_I_INVALID);
+	m_motor_2.m_batt_isr_bad = 0;
 #endif
+	utils_sys_unlock_cnt();
 
-	if (!isfinite(v_1ms) || v_1ms <= 0.0f || !isfinite(i_1ms)) {
-		m_batt_acc_bad = true;
+	if (!isfinite(v_1ms) || v_1ms <= 0.0f) {
+		bad_flags |= BATT_MEAS_V_INVALID;
+	}
+	if (!isfinite(i_1ms)) {
+		bad_flags |= BATT_MEAS_I_INVALID;
+	}
+
+	if (bad_flags != 0U) {
+		m_batt_acc_bad_flags |= bad_flags;
 		return;
 	}
 
@@ -2923,18 +2969,23 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 	batt_esr_req_t req;
 	utils_sys_lock_cnt();
 	req = m_batt_req;
-	utils_sys_unlock_cnt();
-
 	float v_in = m_motor_1.m_input_voltage_filtered;
 	float i_batt_tot = m_motor_1.m_input_current_filtered;
 #ifdef HW_HAS_DUAL_MOTORS
 	i_batt_tot += m_motor_2.m_input_current_filtered;
 #endif
-	if (m_batt_acc_bad || m_batt_acc_n <= 0) {
-		if (!(isfinite(v_in) && v_in > 0.0f)) {
+	uint8_t fallback_bad = m_motor_1.m_batt_isr_bad;
+#ifdef HW_HAS_DUAL_MOTORS
+	fallback_bad |= (m_motor_2.m_batt_isr_bad & BATT_MEAS_I_INVALID);
+#endif
+	utils_sys_unlock_cnt();
+
+	if (m_batt_acc_bad_flags != 0U || m_batt_acc_n <= 0) {
+		const uint8_t bad_flags = m_batt_acc_bad_flags | fallback_bad;
+		if ((bad_flags & BATT_MEAS_V_INVALID) != 0U || !(isfinite(v_in) && v_in > 0.0f)) {
 			v_in = NAN;
 		}
-		if (m_batt_acc_bad || !isfinite(i_batt_tot)) {
+		if ((bad_flags & BATT_MEAS_I_INVALID) != 0U || !isfinite(i_batt_tot)) {
 			i_batt_tot = NAN;
 		}
 	} else {
@@ -2944,7 +2995,7 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 	m_batt_acc_v = 0.0f;
 	m_batt_acc_i = 0.0f;
 	m_batt_acc_n = 0;
-	m_batt_acc_bad = false;
+	m_batt_acc_bad_flags = 0;
 
 	if (!req.boot_seeded) {
 		m_batt_esr_last_time = now;
@@ -2984,13 +3035,17 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 		.v_comp = v_comp,
 		.v_ocv_est = m_batt_v_ocv_est,
 		.i_batt_tot = isfinite(i_batt_tot) ? i_batt_tot : 0.0f,
-		.r_esr_ohm = batt_esr_get_usable_resistance(&m_batt_esr, v_ref),
-		.r_std_ohm = batt_esr_get_uncertainty(&m_batt_esr),
+		.r_learned_ohm = batt_esr_get_learned_resistance(&m_batt_esr),
+		.r_applied_ohm = batt_esr_get_usable_resistance(&m_batt_esr, v_ref),
+		.r_uncertainty_proxy_ohm = batt_esr_get_uncertainty(&m_batt_esr),
 		.r_sq = batt_esr_get_r_squared(&m_batt_esr),
 		.age_s = batt_esr_get_age_s(&m_batt_esr),
 		.est_valid = m_batt_esr.est_valid,
 		.esr_override = m_batt_esr.override_enabled,
+		.v_valid = m_batt_esr.v_valid,
+		.i_valid = m_batt_esr.i_valid,
 		.meas_valid = m_batt_esr.meas_valid,
+		.ocv_valid = m_batt_v_ocv_seeded && m_batt_esr.meas_valid,
 		.compensated = m_batt_esr.compensated,
 		.status_flags = m_batt_esr.status_flags,
 		.esr_updates = m_batt_esr.update_count,
@@ -3015,8 +3070,13 @@ static void run_timer_tasks(volatile motor_if_state_t *motor) {
 		// Run the filter faster in the beginning to avoid convergence latency at boot
 		voltage_fc = 0.01;
 	}
-	if (isfinite(motor->m_input_voltage_filtered)) {
-		motor->m_input_voltage_filtered_slower = ema_next(motor->m_input_voltage_filtered_slower, motor->m_input_voltage_filtered, voltage_fc);
+	const float v_filt_now = motor->m_input_voltage_filtered;
+	if (isfinite(v_filt_now)) {
+		if (!isfinite(motor->m_input_voltage_filtered_slower)) {
+			motor->m_input_voltage_filtered_slower = v_filt_now;
+		} else {
+			motor->m_input_voltage_filtered_slower = ema_next(motor->m_input_voltage_filtered_slower, v_filt_now, voltage_fc);
+		}
 	}
 	if (is_motor_1 && m_batt_esr.meas_valid) {
 		ema_step(&m_batt_v_ocv_est, m_batt_v_comp_last, voltage_fc);
