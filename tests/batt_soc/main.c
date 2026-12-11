@@ -455,6 +455,10 @@ static void test_startup_reset_override_poor_fit_and_edges(void) {
 	ASSERT_NEAR(batt_esr_compensate(&st, 40.0f, -100.0f), 30.0f, 1e-4f); // -25% clamp
 	ASSERT_NEAR(batt_esr_compensate(&st, FLT_MAX, 50.0f), FLT_MAX, 1.0f);
 	ASSERT_NEAR(batt_esr_compensate(&st, FLT_MAX, FLT_MAX), FLT_MAX, 1.0f);
+	batt_esr_set_override(&st, true, 1.2f);
+	ASSERT_NEAR(batt_esr_get_override_resistance(&st), 1.2f, 1e-6f);
+	ASSERT_NEAR(batt_esr_get_usable_resistance(&st, 12.0f), 0.5f, 1e-6f);
+	ASSERT_NEAR(batt_esr_get_usable_resistance(&st, 48.0f), 1.2f, 1e-6f);
 
 	// Clamping observability when override exceeds r_max(v_in).
 	batt_esr_state_t st_clamp;
@@ -487,10 +491,36 @@ static void test_startup_reset_override_poor_fit_and_edges(void) {
 
 	batt_esr_reset(&st);
 	ASSERT_TRUE(st.override_enabled);
-	ASSERT_NEAR(batt_esr_get_override_resistance(&st), 0.5f, 1e-6f);
-	ASSERT_NEAR(batt_esr_get_usable_resistance(&st, 48.0f), 0.5f, 1e-6f);
+	ASSERT_NEAR(batt_esr_get_override_resistance(&st), 1.2f, 1e-6f);
+	ASSERT_NEAR(batt_esr_get_usable_resistance(&st, 48.0f), 1.2f, 1e-6f);
 	batt_esr_set_override(&st, false, 0.0f);
 	ASSERT_NEAR(batt_esr_get_override_resistance(&st), 0.0f, 1e-6f);
+}
+
+static void test_display_voltage_stays_continuous_when_esr_becomes_available(void) {
+	float display_v = 0.0f;
+	bool seeded = false;
+	for (int k = 0; k < 1000; k++) {
+		batt_esr_voltage_estimate_step(&display_v, &seeded, 42.0f, 0.01f);
+	}
+	ASSERT_TRUE(seeded);
+	ASSERT_NEAR(display_v, 42.0f, 1e-4f);
+
+	// Resistance acquisition changes the compensated-voltage input, not the display filter.
+	batt_esr_voltage_estimate_step(&display_v, &seeded, 48.0f, 0.01f);
+	ASSERT_NEAR(display_v, 42.06f, 0.01f);
+	ASSERT_TRUE(display_v < 48.0f);
+
+	const float held_v = display_v;
+	batt_esr_voltage_estimate_step(&display_v, &seeded, NAN, 0.01f);
+	ASSERT_NEAR(display_v, held_v, 1e-6f);
+
+	// Pack invalidation clears the display seed, so the first new-pack sample cannot reuse old OCV.
+	display_v = 0.0f;
+	seeded = false;
+	batt_esr_voltage_estimate_step(&display_v, &seeded, 51.0f, 0.01f);
+	ASSERT_TRUE(seeded);
+	ASSERT_NEAR(display_v, 51.0f, 1e-6f);
 }
 
 static void test_overflow_asymmetric_excitation_and_gain_error(void) {
@@ -560,6 +590,7 @@ int main(void) {
 	test_irregular_dt_and_missing_discontinuities();
 	test_zero_excitation_and_constant_load();
 	test_thermal_and_soc_resistance_drift();
+	test_display_voltage_stays_continuous_when_esr_becomes_available();
 	test_pack_diversity_and_config_independence();
 	test_startup_reset_override_poor_fit_and_edges();
 	test_overflow_asymmetric_excitation_and_gain_error();
