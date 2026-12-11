@@ -63,7 +63,7 @@ typedef enum {
 typedef struct {
 	bool filter_valid;
 	// Retains the last accepted fit across low-excitation/idle periods; callers must check
-	// age_s because est_valid does not guarantee freshness across temperature or SoC changes.
+	// time_since_fit_s because est_valid does not guarantee freshness across temperature/SoC changes.
 	bool est_valid;
 	bool override_enabled;
 	// Explicit per-channel validity and combined voltage+current validity.
@@ -92,7 +92,8 @@ typedef struct {
 	float s_iv;
 	float s_vv;
 	float w_ex;
-	double age_s;
+	// Elapsed time [s] since the last accepted regression update (not information-weighted age).
+	double time_since_fit_s;
 
 	// Effective resistance [Ohm], uncalibrated fit-derived uncertainty proxy (not a
 	// validated confidence/SOP bound), uncentered fit R^2, manual override, and output.
@@ -113,7 +114,7 @@ float batt_esr_get_override_resistance(const batt_esr_state_t *st);
 float batt_esr_get_usable_resistance(const batt_esr_state_t *st, float v_ref);
 float batt_esr_get_uncertainty(const batt_esr_state_t *st);
 float batt_esr_get_r_squared(const batt_esr_state_t *st);
-float batt_esr_get_age_s(const batt_esr_state_t *st);
+float batt_esr_get_time_since_fit_s(const batt_esr_state_t *st);
 float batt_esr_compensate(const batt_esr_state_t *st, float v_in, float i_batt);
 float batt_esr_step(batt_esr_state_t *st, float v_in, float i_batt, float dt);
 

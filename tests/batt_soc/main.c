@@ -223,7 +223,7 @@ static void test_irregular_dt_and_missing_discontinuities(void) {
 	ASSERT_TRUE(st.update_count == upd_before);
 	ASSERT_NEAR(batt_esr_get_learned_resistance(&st), r_before, 1e-6f);
 	ASSERT_NEAR(v_gap, v_ocv, 0.25f);
-	ASSERT_TRUE(st.age_s >= 3.9f);
+	ASSERT_TRUE(st.time_since_fit_s >= 3.9f);
 
 	// 3) Invalid voltage/current recovery rebases band-pass filters cleanly.
 	ASSERT_NEAR(batt_esr_step(&st, NAN, 10.0f, 0.01f), 0.0f, 1e-6f);
@@ -236,15 +236,20 @@ static void test_irregular_dt_and_missing_discontinuities(void) {
 	ASSERT_TRUE(st.filter_valid);
 	ASSERT_NEAR(batt_esr_get_learned_resistance(&st), r_before, 1e-6f);
 
-	// Explicit discontinuity notification rebases filters without forgetting learned ESR, and a
-	// subsequent large sampling gap still advances age and flags DISCONTINUITY.
+	// Explicit discontinuity notification rebases filters without forgetting learned ESR, and
+	// still advances time_since_fit_s on both immediate and large-gap reseed steps.
 	batt_esr_notify_discontinuity(&st);
 	ASSERT_TRUE(!st.filter_valid && st.est_valid);
-	const float age_pre_gap = st.age_s;
+	const double age_pre_reseed = st.time_since_fit_s;
+	ASSERT_NEAR(batt_esr_step(&st, 42.0f, 0.0f, 0.01f), 42.0f, 1e-5f);
+	ASSERT_TRUE(st.filter_valid && st.time_since_fit_s > age_pre_reseed + 0.005);
+
+	batt_esr_notify_discontinuity(&st);
+	const double age_pre_gap = st.time_since_fit_s;
 	ASSERT_NEAR(batt_esr_step(&st, 42.0f, 0.0f, 4.0f), 42.0f, 1e-5f);
 	ASSERT_TRUE(st.filter_valid);
 	ASSERT_TRUE((st.status_flags & BATT_ESR_STATUS_DISCONTINUITY) != 0U);
-	ASSERT_NEAR(st.age_s, age_pre_gap + 4.0f, 1e-4f);
+	ASSERT_NEAR((float)st.time_since_fit_s, (float)(age_pre_gap + 4.0), 1e-4f);
 	ASSERT_NEAR(batt_esr_get_learned_resistance(&st), r_before, 1e-6f);
 
 	batt_esr_state_t fast, slow;
@@ -310,17 +315,17 @@ static void test_zero_excitation_and_constant_load(void) {
 	ASSERT_TRUE(st.est_valid && st.compensated);
 	ASSERT_NEAR(batt_esr_get_learned_resistance(&st), r_learned, 0.005f);
 	ASSERT_NEAR(v_comp, v_ocv, 0.15f);
-	ASSERT_TRUE(st.age_s > 590.0f);
+	ASSERT_TRUE(st.time_since_fit_s > 590.0f);
 
 	// Idle age advances without float32 ULP stall past 72.8 hours (262,080 s).
 	for (int k = 0; k < 800; k++) {
 		batt_esr_step(&st, v_ocv, 0.0f, 0.01f);
 	}
-	st.age_s = 270000.0;
+	st.time_since_fit_s = 270000.0;
 	for (int k = 0; k < 100; k++) {
 		batt_esr_step(&st, v_ocv, 0.0f, 0.01f);
 	}
-	ASSERT_TRUE(st.age_s > 270000.9 && !st.compensated);
+	ASSERT_TRUE(st.time_since_fit_s > 270000.9 && !st.compensated);
 	ASSERT_TRUE((st.status_flags & BATT_ESR_STATUS_LOW_EXCITATION) != 0U);
 }
 
@@ -382,7 +387,7 @@ static void test_pack_diversity_and_config_independence(void) {
 		batt_esr_step(&single, 48.0f - 25.0f * 0.08f, 25.0f, 0.01f);
 	}
 	ASSERT_NEAR(batt_esr_get_learned_resistance(&single), 0.080f, 0.005f);
-	ASSERT_TRUE(batt_esr_get_age_s(&single) > 8.0f);
+	ASSERT_TRUE(batt_esr_get_time_since_fit_s(&single) > 8.0f);
 }
 
 static void test_startup_reset_override_poor_fit_and_edges(void) {
@@ -394,7 +399,10 @@ static void test_startup_reset_override_poor_fit_and_edges(void) {
 	ASSERT_NEAR(batt_esr_step(NULL, NAN, 10.0f, 0.01f), 0.0f, 1e-5f);
 	ASSERT_NEAR(batt_esr_step(&st, 0.0f, 10.0f, 0.01f), 0.0f, 1e-5f);
 	ASSERT_TRUE(!st.meas_valid && !st.est_valid);
+	// Invalid dt omits MEAS_VALID rather than contradicting meas_valid = false.
 	ASSERT_NEAR(batt_esr_step(&st, 48.0f, 10.0f, 0.0f), 48.0f, 1e-5f);
+	ASSERT_TRUE(!st.meas_valid && (st.status_flags & BATT_ESR_STATUS_MEAS_VALID) == 0U &&
+			(st.status_flags & BATT_ESR_STATUS_DISCONTINUITY) != 0U);
 	ASSERT_NEAR(batt_esr_step(&st, 48.0f, 10.0f, NAN), 48.0f, 1e-5f);
 
 	// Contradictory physics (voltage rises as load increases): flags poor fit and withholds comp.
@@ -486,12 +494,20 @@ static void test_startup_reset_override_poor_fit_and_edges(void) {
 }
 
 static void test_overflow_asymmetric_excitation_and_gain_error(void) {
-	// 1) Finite outlier large enough to overflow sufficient statistics resets regression state cleanly.
+	// 1) Finite outlier large enough to overflow sufficient statistics resets regression state
+	// AND rejects the offending outlier sample from compensation / meas_valid.
 	batt_esr_state_t st_ovf;
 	batt_esr_init(&st_ovf);
-	batt_esr_step(&st_ovf, 48.0f, 0.0f, 0.01f);
-	batt_esr_step(&st_ovf, 48.0f, 1.0e22f, 0.01f);
-	ASSERT_TRUE(!st_ovf.filter_valid && st_ovf.poor_fit);
+	for (int k = 0; k < 800; k++) {
+		float ib = ((k / 100) % 2 == 0) ? 25.0f : 0.0f;
+		batt_esr_step(&st_ovf, 48.0f - ib * 0.08f, ib, 0.01f);
+	}
+	ASSERT_TRUE(st_ovf.est_valid);
+	const float v_ovf_out = batt_esr_step(&st_ovf, 48.0f, 1.0e22f, 0.01f);
+	ASSERT_NEAR(v_ovf_out, 48.0f, 1e-5f);
+	ASSERT_TRUE(!st_ovf.meas_valid && !st_ovf.compensated && !st_ovf.filter_valid && st_ovf.poor_fit &&
+			(st_ovf.status_flags & BATT_ESR_STATUS_MEAS_VALID) == 0U &&
+			(st_ovf.status_flags & BATT_ESR_STATUS_DISCONTINUITY) != 0U);
 	ASSERT_TRUE(isfinite(st_ovf.s_ii) && isfinite(st_ovf.s_iv) && isfinite(st_ovf.s_vv));
 	for (int k = 0; k < 2000; k++) {
 		float ib = ((k / 120) % 2 == 0) ? 30.0f : 0.0f;

@@ -99,15 +99,17 @@ typedef struct {
 	float v_ocv_est;
 	float i_batt_tot;
 	float r_learned_ohm;
-	float r_applied_ohm;
+	// Selected nominal resistance [Ohm] before per-step BATT_ESR_MAX_COMP_FRAC delta-V clamp.
+	float r_selected_ohm;
 	float r_uncertainty_proxy_ohm;
 	float r_sq;
-	float age_s;
+	float time_since_fit_s;
 	bool est_valid;
 	bool esr_override;
 	bool v_valid;
 	bool i_valid;
 	bool meas_valid;
+	// True when v_ocv_est is seeded with valid V+I inputs and active non-zero ESR compensation.
 	bool ocv_valid;
 	bool compensated;
 	uint32_t status_flags;

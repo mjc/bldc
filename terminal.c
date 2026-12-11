@@ -134,50 +134,47 @@ static void crash_diag(void) {
 	}
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+#define TERM_BATT_OPT_SIZE __attribute__((optimize("Os")))
+#else
+#define TERM_BATT_OPT_SIZE
+#endif
+
 // Private functions
-static __attribute__((noinline)) void cmd_batt_soc_help(void) {
+static TERM_BATT_OPT_SIZE __attribute__((noinline)) void cmd_batt_soc_help(void) {
 	commands_printf("batt_soc [esr reset|auto|set <mohm>]");
 	commands_printf("  Battery SoC/ESR status and overrides.");
 }
 
-static __attribute__((noinline)) void cmd_batt_soc(int argc, char **argv) {
+static TERM_BATT_OPT_SIZE __attribute__((noinline)) void cmd_batt_soc(int argc, char **argv) {
 	if (argc == 1) {
 		mc_batt_soc_status_t st;
 		mc_interface_get_batt_soc_status(&st);
 		commands_printf("V_in       : %.2f V (filt %.2f V)%s", (double)st.v_in,
 				(double)st.v_term_filt, st.v_valid ? "" : " (INVALID)");
 		commands_printf("V_comp     : %.2f V (ocv_est %.2f V%s, %s)", (double)st.v_comp,
-				(double)st.v_ocv_est, st.ocv_valid ? "" : " fallback",
+				(double)st.v_ocv_est, st.ocv_valid ? "" : " uncomp",
 				st.compensated ? "comp" : "raw");
 		commands_printf("I_batt_tot : %.2f A%s", (double)st.i_batt_tot,
 				st.i_valid ? "" : " (INVALID)");
 		if (st.esr_override) {
-			commands_printf("R_esr      : %.1f mOhm (override; learned %.1f +- %.1f mOhm, auto %s, R2=%.2f, age %.1fs, %lu upd)",
-					(double)(st.r_applied_ohm * 1e3f),
-					(double)(st.r_learned_ohm * 1e3f),
-					(double)(st.r_uncertainty_proxy_ohm * 1e3f),
-					st.est_valid ? "valid" : "learning",
-					(double)st.r_sq,
-					(double)st.age_s,
-					(unsigned long)st.esr_updates);
-		} else {
-			commands_printf("R_esr      : %.1f +- %.1f mOhm (auto %s, R2=%.2f, age %.1fs, %lu upd)",
-					(double)(st.r_learned_ohm * 1e3f),
-					(double)(st.r_uncertainty_proxy_ohm * 1e3f),
-					st.est_valid ? "valid" : "learning",
-					(double)st.r_sq,
-					(double)st.age_s,
-					(unsigned long)st.esr_updates);
+			commands_printf("R_esr ovr  : %.1f mOhm", (double)(st.r_selected_ohm * 1e3f));
 		}
+		commands_printf("R_esr      : %.1f +- %.1f mOhm (%s, R2=%.2f, fit %.1fs ago, %lu upd)",
+				(double)(st.r_learned_ohm * 1e3f),
+				(double)(st.r_uncertainty_proxy_ohm * 1e3f),
+				st.est_valid ? "valid" : "learning",
+				(double)st.r_sq,
+				(double)st.time_since_fit_s,
+				(unsigned long)st.esr_updates);
 		commands_printf("Status     : 0x%03lx%s%s%s",
 				(unsigned long)st.status_flags,
 				st.compensated ? " COMP" : " UNCOMP",
 				(st.status_flags & BATT_ESR_STATUS_COMP_CLAMPED) ? " CLAMPED" : "",
 				(st.status_flags & BATT_ESR_STATUS_POOR_FIT) ? " POOR_FIT" : "");
 		commands_printf("Level raw  : %.1f %%", (double)(st.raw_level * 100.0f));
-		commands_printf("Level comp : %.1f %% (%.1f Wh left)",
+		commands_printf("Level comp : %.1f %% (%.1f Wh left)\n",
 				(double)(st.level * 100.0f), (double)st.wh_left);
-		commands_printf("");
 	} else if (argc >= 3 && strcmp(argv[1], "esr") == 0) {
 		if (argc == 3 && strcmp(argv[2], "reset") == 0) {
 			mc_interface_batt_esr_reset();
