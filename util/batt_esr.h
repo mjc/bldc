@@ -92,8 +92,8 @@ typedef struct {
 	float s_iv;
 	float s_vv;
 	float w_ex;
-	// Elapsed time [s] since the last accepted regression update (not information-weighted age).
-	double time_since_fit_s;
+	// Elapsed time since the last accepted fit in milliseconds, saturating after ~49 days.
+	uint32_t time_since_fit_ms;
 
 	// Effective resistance [Ohm], uncalibrated fit-derived uncertainty proxy (not a
 	// validated confidence/SOP bound), uncentered fit R^2, manual override, and output.

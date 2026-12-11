@@ -172,7 +172,7 @@ float batt_esr_get_r_squared(const batt_esr_state_t *st) {
 }
 
 float batt_esr_get_time_since_fit_s(const batt_esr_state_t *st) {
-	return st ? (float)st->time_since_fit_s : 0.0f;
+	return st ? (float)st->time_since_fit_ms * 0.001f : 0.0f;
 }
 
 static float compensate_with_ref(const batt_esr_state_t *st, float v_in, float i_batt, float v_ref,
@@ -326,7 +326,7 @@ static bool update_ewls_stats(batt_esr_state_t *st, float v_in, float i_batt, fl
 		st->r_sq = r2_cand;
 		st->est_valid = true;
 		st->poor_fit = false;
-		st->time_since_fit_s = 0.0;
+		st->time_since_fit_ms = 0U;
 		st->update_count++;
 	} else {
 		st->poor_fit = true;
@@ -353,7 +353,16 @@ float batt_esr_step(batt_esr_state_t *st, float v_in, float i_batt, float dt) {
 	st->v_valid = v_valid;
 	st->i_valid = i_valid;
 	if (dt_valid) {
-		st->time_since_fit_s += (double)dt;
+		if (dt >= 4294967.0f) {
+			st->time_since_fit_ms = UINT32_MAX;
+		} else {
+			const uint32_t dt_ms = (uint32_t)(dt * 1000.0f);
+			if (UINT32_MAX - st->time_since_fit_ms < dt_ms) {
+				st->time_since_fit_ms = UINT32_MAX;
+			} else {
+				st->time_since_fit_ms += dt_ms;
+			}
+		}
 	}
 
 	uint32_t event_flags = BATT_ESR_STATUS_NONE;
