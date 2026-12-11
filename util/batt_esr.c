@@ -178,6 +178,19 @@ float batt_esr_get_time_since_fit_s(const batt_esr_state_t *st) {
 	return st ? (float)st->time_since_fit_ms * 0.001f : 0.0f;
 }
 
+void batt_esr_voltage_estimate_step(float *estimate, bool *seeded, float voltage, float alpha) {
+	if (!estimate || !seeded || !isfinite(voltage) || voltage <= 0.0f ||
+			!isfinite(alpha) || alpha <= 0.0f || alpha > 1.0f) {
+		return;
+	}
+	if (!*seeded) {
+		*estimate = voltage;
+		*seeded = true;
+	} else {
+		*estimate += alpha * (voltage - *estimate);
+	}
+}
+
 static float compensate_with_ref(const batt_esr_state_t *st, float v_in, float i_batt, float v_ref,
 		bool *compensated_out, bool *clamped_out) {
 	if (compensated_out) {

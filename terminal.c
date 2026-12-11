@@ -187,7 +187,7 @@ static TERM_BATT_OPT_SIZE __attribute__((noinline)) void cmd_batt_soc(int argc, 
 			char extra = 0;
 			if (sscanf(argv[3], "%f %c", &r_mohm, &extra) == 1 && isfinite(r_mohm) && r_mohm >= 0.0f) {
 				const float applied_ohm = mc_interface_batt_esr_set_override(true, r_mohm * 1e-3f);
-				commands_printf("ESR override: %.1f mOhm\n", (double)(applied_ohm * 1e3f));
+				commands_printf("ESR override requested: %.1f mOhm\n", (double)(applied_ohm * 1e3f));
 			} else {
 				cmd_batt_soc_help();
 			}
