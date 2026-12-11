@@ -1876,17 +1876,13 @@ void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out) {
 	tel = m_batt_tel;
 	utils_sys_unlock_cnt();
 
-	const float v_ref = (tel.v_ocv_est > tel.v_in) ? tel.v_ocv_est : tel.v_in;
-	float r_esr_ohm = tel.r_esr_ohm;
-	utils_truncate_number(&r_esr_ohm, 0.0f, batt_esr_max_ohm(v_ref));
-
 	float wh_left = 0.0f;
 	out->v_in = tel.v_in;
 	out->v_term_filt = tel.v_term_filt;
 	out->v_comp = tel.v_comp;
 	out->v_ocv_est = tel.v_ocv_est;
 	out->i_batt_tot = tel.i_batt_tot;
-	out->r_esr_ohm = r_esr_ohm;
+	out->r_esr_ohm = tel.r_esr_ohm;
 	out->r_std_ohm = tel.r_std_ohm;
 	out->r_sq = tel.r_sq;
 	out->age_s = tel.age_s;
@@ -1911,9 +1907,7 @@ void mc_interface_batt_esr_reset(void) {
 
 float mc_interface_batt_esr_set_override(bool enable, float r_ohm) {
 	utils_sys_lock_cnt();
-	const float v_ref = m_batt_tel.meas_valid ?
-			((m_batt_tel.v_ocv_est > m_batt_tel.v_in) ? m_batt_tel.v_ocv_est : m_batt_tel.v_in) :
-			0.0f;
+	const float v_ref = m_batt_tel.meas_valid ? m_batt_tel.v_in : 0.0f;
 	if (enable && isfinite(r_ohm) && r_ohm >= 0.0f) {
 		utils_truncate_number(&r_ohm, 0.0f, batt_esr_max_ohm(v_ref));
 	} else {
@@ -2216,7 +2210,15 @@ __attribute__((aligned(16))) void mc_interface_mc_timer_isr(bool is_second_motor
 	mc_configuration *conf_now = (mc_configuration*)&motor->m_conf;
 	const float input_voltage = GET_INPUT_VOLTAGE();
 	const float alpha_vin = ema_alpha(INPUT_VOLTAGE_CUTOFF_HZ, dt);
-	ema_step(&motor->m_input_voltage_filtered, input_voltage, alpha_vin);
+	if (isfinite(input_voltage)) {
+		if (!isfinite(motor->m_input_voltage_filtered)) {
+			motor->m_input_voltage_filtered = input_voltage;
+		} else {
+			ema_step(&motor->m_input_voltage_filtered, input_voltage, alpha_vin);
+		}
+	} else {
+		motor->m_input_voltage_filtered = NAN;
+	}
 
 	FOC_PROFILE_LINE_FINE()
 
@@ -2268,7 +2270,7 @@ __attribute__((aligned(16))) void mc_interface_mc_timer_isr(bool is_second_motor
 		current_in_filtered = mcpwm_foc_get_tot_current_in_filtered_motor(is_second_motor);
 		abs_current = mcpwm_foc_get_abs_motor_current_motor(is_second_motor);
 		abs_current_filtered = mcpwm_foc_get_abs_motor_current_filtered_motor(is_second_motor);
-		current_in_esr = current_in_filtered;
+		current_in_esr = mcpwm_foc_get_tot_current_in_motor(is_second_motor);
 	} else {
 		state = mcpwm_get_state();
 		current = mcpwm_get_tot_current();
@@ -2283,9 +2285,15 @@ __attribute__((aligned(16))) void mc_interface_mc_timer_isr(bool is_second_motor
 
 	// Additional input current filter for the mapped current limit
 	ema_step(&motor->m_i_in_filter, current_in_filtered, motor->m_conf.l_in_current_map_filter);
-	// Match input voltage LPF dynamics at PWM ISR rate so 100 Hz ESR sampling stays aligned.
+	// Match input voltage LPF dynamics at PWM ISR rate and propagate invalidity explicitly.
 	if (isfinite(current_in_esr)) {
-		ema_step(&motor->m_input_current_filtered, current_in_esr, alpha_vin);
+		if (!isfinite(motor->m_input_current_filtered)) {
+			motor->m_input_current_filtered = current_in_esr;
+		} else {
+			ema_step(&motor->m_input_current_filtered, current_in_esr, alpha_vin);
+		}
+	} else {
+		motor->m_input_current_filtered = NAN;
 	}
 
 	if (state == MC_STATE_RUNNING) {
@@ -2967,13 +2975,16 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 		}
 	}
 
+	const float v_ref = (m_batt_esr.filter_valid && isfinite(m_batt_esr.v_slow) &&
+			(!isfinite(v_in) || m_batt_esr.v_slow > v_in)) ? m_batt_esr.v_slow :
+			(isfinite(v_in) ? v_in : 0.0f);
 	batt_esr_telemetry_t tel_snap = {
 		.v_in = isfinite(v_in) ? v_in : 0.0f,
 		.v_term_filt = m_motor_1.m_input_voltage_filtered_slower,
 		.v_comp = v_comp,
 		.v_ocv_est = m_batt_v_ocv_est,
 		.i_batt_tot = isfinite(i_batt_tot) ? i_batt_tot : 0.0f,
-		.r_esr_ohm = batt_esr_get_resistance(&m_batt_esr),
+		.r_esr_ohm = batt_esr_get_usable_resistance(&m_batt_esr, v_ref),
 		.r_std_ohm = batt_esr_get_uncertainty(&m_batt_esr),
 		.r_sq = batt_esr_get_r_squared(&m_batt_esr),
 		.age_s = batt_esr_get_age_s(&m_batt_esr),
@@ -3004,7 +3015,9 @@ static void run_timer_tasks(volatile motor_if_state_t *motor) {
 		// Run the filter faster in the beginning to avoid convergence latency at boot
 		voltage_fc = 0.01;
 	}
-	motor->m_input_voltage_filtered_slower = ema_next(motor->m_input_voltage_filtered_slower, motor->m_input_voltage_filtered, voltage_fc);
+	if (isfinite(motor->m_input_voltage_filtered)) {
+		motor->m_input_voltage_filtered_slower = ema_next(motor->m_input_voltage_filtered_slower, motor->m_input_voltage_filtered, voltage_fc);
+	}
 	if (is_motor_1 && m_batt_esr.meas_valid) {
 		ema_step(&m_batt_v_ocv_est, m_batt_v_comp_last, voltage_fc);
 	}
