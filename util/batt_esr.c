@@ -53,8 +53,11 @@ static void reset_ewls_stats(batt_esr_state_t *st) {
 }
 
 static float voltage_ref_baseline(const batt_esr_state_t *st, float v_in) {
-	if (st && st->filter_valid && isfinite(st->v_slow) && st->v_slow > v_in) {
-		return st->v_slow;
+	if (st && st->filter_valid && isfinite(st->v_slow) && st->v_slow > 0.0f) {
+		// Bound the reference below by the maximum allowed sag correction. This keeps
+		// sustained load from shrinking the resistance ceiling with terminal voltage.
+		const float unsagged_floor = st->v_slow * (1.0f + BATT_ESR_MAX_COMP_FRAC);
+		return (unsagged_floor > v_in) ? unsagged_floor : v_in;
 	}
 	return v_in;
 }
