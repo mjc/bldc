@@ -125,6 +125,7 @@ void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out);
 void mc_interface_batt_esr_reset(void);
 float mc_interface_batt_esr_set_override(bool enable, float r_ohm);
 void mc_interface_refresh_batt_conf(void);
+bool mc_interface_batt_conf_is_owner(void);
 float mc_interface_get_speed(void);
 float mc_interface_get_distance(void);
 float mc_interface_get_distance_abs(void);

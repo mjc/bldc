@@ -463,15 +463,15 @@ static void test_startup_reset_override_poor_fit_and_edges(void) {
 	batt_esr_step(&st_clamp, 48.0f, 1.0f, 0.01f);
 	ASSERT_TRUE(st_clamp.comp_clamped && (st_clamp.status_flags & BATT_ESR_STATUS_COMP_CLAMPED) != 0U);
 
-	// Sustained discharge preserves full compensation when within plausibility ceiling (24 V, 5 A, 560 mOhm).
+	// Sustained discharge keeps an unsagged reference for the plausibility ceiling (15 V, 5 A, 560 mOhm).
 	batt_esr_state_t st_sustained;
 	batt_esr_init(&st_sustained);
 	batt_esr_set_override(&st_sustained, true, 0.56f);
 	float v_sust_comp = 0.0f;
 	for (int k = 0; k < 1000; k++) {
-		v_sust_comp = batt_esr_step(&st_sustained, 21.2f, 5.0f, 0.01f);
+		v_sust_comp = batt_esr_step(&st_sustained, 12.2f, 5.0f, 0.01f);
 	}
-	ASSERT_NEAR(v_sust_comp, 24.0f, 0.05f);
+	ASSERT_NEAR(v_sust_comp, 15.0f, 0.05f);
 	ASSERT_TRUE(!st_sustained.comp_clamped);
 
 	// Physically implausible fitted slope (> r_max) is rejected instead of claiming confident clamped ESR.

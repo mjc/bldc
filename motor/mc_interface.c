@@ -486,8 +486,11 @@ static void batt_req_sync_conf_locked(BATTERY_TYPE batt_type, int cells, float b
 		m_batt_req.r_override_ohm = 0.0f;
 		m_batt_req.override_seq++;
 		m_batt_req.invalidate_seq++;
-		m_batt_tel.v_comp = m_batt_tel.v_in;
-		m_batt_tel.v_ocv_est = m_batt_tel.v_term_filt;
+		// Make getters report unavailable until the first post-change sample publishes.
+		m_batt_tel.v_in = 0.0f;
+		m_batt_tel.v_term_filt = 0.0f;
+		m_batt_tel.v_comp = 0.0f;
+		m_batt_tel.v_ocv_est = 0.0f;
 		m_batt_tel.r_learned_ohm = 0.0f;
 		m_batt_tel.r_selected_ohm = 0.0f;
 		m_batt_tel.r_uncertainty_proxy_ohm = 0.0f;
@@ -495,12 +498,14 @@ static void batt_req_sync_conf_locked(BATTERY_TYPE batt_type, int cells, float b
 		m_batt_tel.time_since_fit_s = 0.0f;
 		m_batt_tel.est_valid = false;
 		m_batt_tel.esr_override = false;
+		m_batt_tel.v_valid = false;
+		m_batt_tel.i_valid = false;
+		m_batt_tel.meas_valid = false;
 		m_batt_tel.ocv_valid = false;
 		m_batt_tel.compensated = false;
 		m_batt_tel.esr_updates = 0;
-		m_batt_tel.status_flags = (m_batt_tel.v_valid ? 0U : BATT_ESR_STATUS_INVALID_VOLTAGE) |
-				(m_batt_tel.i_valid ? 0U : BATT_ESR_STATUS_INVALID_CURRENT) |
-				(m_batt_tel.meas_valid ? BATT_ESR_STATUS_MEAS_VALID : 0U) |
+		m_batt_tel.status_flags = BATT_ESR_STATUS_INVALID_VOLTAGE |
+				BATT_ESR_STATUS_INVALID_CURRENT |
 				BATT_ESR_STATUS_LOW_EXCITATION;
 	}
 }
@@ -1946,7 +1951,9 @@ void mc_interface_batt_esr_reset(void) {
 
 float mc_interface_batt_esr_set_override(bool enable, float r_ohm) {
 	utils_sys_lock_cnt();
-	const float v_ref = m_batt_tel.v_valid ? m_batt_tel.v_in : 0.0f;
+	const float v_slow = m_batt_tel.v_term_filt;
+	const float v_ref = m_batt_tel.v_valid ? fmaxf(m_batt_tel.v_in,
+			(isfinite(v_slow) && v_slow > 0.0f) ? v_slow * (1.0f + BATT_ESR_MAX_COMP_FRAC) : 0.0f) : 0.0f;
 	if (enable && isfinite(r_ohm) && r_ohm >= 0.0f) {
 		utils_truncate_number(&r_ohm, 0.0f, batt_esr_max_ohm(v_ref));
 	} else {
@@ -1957,6 +1964,10 @@ float mc_interface_batt_esr_set_override(bool enable, float r_ohm) {
 	m_batt_req.override_seq++;
 	utils_sys_unlock_cnt();
 	return r_ohm;
+}
+
+bool mc_interface_batt_conf_is_owner(void) {
+	return motor_now() == &m_motor_1;
 }
 
 /**
@@ -2989,6 +3000,14 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 #endif
 	utils_sys_unlock_cnt();
 
+	const bool pack_changed = req.invalidate_seq != m_timer_req.invalidate_seq;
+	if (pack_changed) {
+		// The boxcar may contain pre-change measurements. Discard it before reset/sample use.
+		m_batt_acc_v = 0.0f;
+		m_batt_acc_i = 0.0f;
+		m_batt_acc_n = 0;
+		m_batt_acc_bad_flags = 0;
+	}
 	if (m_batt_acc_bad_flags != 0U || m_batt_acc_n <= 0) {
 		const uint8_t bad_flags = m_batt_acc_bad_flags | fallback_bad;
 		if ((bad_flags & BATT_MEAS_V_INVALID) != 0U || !(isfinite(v_in) && v_in > 0.0f)) {
@@ -3016,6 +3035,9 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 		batt_esr_set_override(&m_batt_esr, false, 0.0f);
 		m_timer_req.invalidate_seq = req.invalidate_seq;
 		m_batt_v_ocv_seeded = false;
+		m_motor_1.m_input_voltage_filtered_slower = NAN;
+		v_in = NAN;
+		i_batt_tot = NAN;
 	}
 	if (req.reset_seq != m_timer_req.reset_seq) {
 		batt_esr_reset(&m_batt_esr);
@@ -3035,13 +3057,14 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 		}
 	}
 
-	const float v_ref = (m_batt_esr.filter_valid && isfinite(m_batt_esr.v_slow) &&
-			(!isfinite(v_in) || m_batt_esr.v_slow > v_in)) ? m_batt_esr.v_slow :
-			(isfinite(v_in) ? v_in : 0.0f);
+	const float v_slow_ref = (m_batt_esr.filter_valid && isfinite(m_batt_esr.v_slow) &&
+			m_batt_esr.v_slow > 0.0f) ? m_batt_esr.v_slow * (1.0f + BATT_ESR_MAX_COMP_FRAC) : 0.0f;
+	const float v_ref = fmaxf(isfinite(v_in) ? v_in : 0.0f, v_slow_ref);
 	const float r_selected_ohm = batt_esr_get_usable_resistance(&m_batt_esr, v_ref);
 	batt_esr_telemetry_t tel_snap = {
 		.v_in = isfinite(v_in) ? v_in : 0.0f,
-		.v_term_filt = m_motor_1.m_input_voltage_filtered_slower,
+		.v_term_filt = isfinite(m_motor_1.m_input_voltage_filtered_slower) ?
+				m_motor_1.m_input_voltage_filtered_slower : (m_batt_esr.v_valid ? v_in : 0.0f),
 		.v_comp = v_comp,
 		.v_ocv_est = m_batt_v_ocv_est,
 		.i_batt_tot = isfinite(i_batt_tot) ? i_batt_tot : 0.0f,
