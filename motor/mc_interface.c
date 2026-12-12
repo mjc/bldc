@@ -1879,8 +1879,7 @@ static bool batt_tel_eval_voltage(const batt_esr_telemetry_t *tel, float *v_eval
 	// Keep battery display voltage on one continuous filtered path through resistance acquisition
 	// and measurement fallback. ocv_valid separately reports whether ESR compensation is credible.
 	const bool have_display_v = isfinite(tel->v_ocv_est) && tel->v_ocv_est > 0.0f;
-	const float v_eval = (have_display_v && (tel->v_valid || tel->r_selected_ohm > 0.0f)) ?
-			tel->v_ocv_est : tel->v_term_filt;
+	const float v_eval = have_display_v ? tel->v_ocv_est : tel->v_term_filt;
 	*v_eval_out = v_eval;
 	return tel->v_valid || (isfinite(v_eval) && v_eval > 0.0f);
 }
@@ -3048,7 +3047,7 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 	}
 
 	float v_comp = batt_esr_step(&m_batt_esr, v_in, i_batt_tot, dt);
-	if (m_batt_esr.v_valid) {
+	if (m_batt_esr.meas_valid) {
 		m_batt_v_comp_last = v_comp;
 		if (!m_batt_v_ocv_seeded) {
 			batt_esr_voltage_estimate_step(&m_batt_v_ocv_est, &m_batt_v_ocv_seeded, v_comp, 1.0f);
@@ -3109,7 +3108,7 @@ static void run_timer_tasks(volatile motor_if_state_t *motor) {
 			motor->m_input_voltage_filtered_slower = ema_next(motor->m_input_voltage_filtered_slower, v_filt_now, voltage_fc);
 		}
 	}
-	if (is_motor_1 && m_batt_esr.v_valid) {
+	if (is_motor_1 && m_batt_esr.meas_valid) {
 		batt_esr_voltage_estimate_step(&m_batt_v_ocv_est, &m_batt_v_ocv_seeded,
 				m_batt_v_comp_last, voltage_fc);
 	}
