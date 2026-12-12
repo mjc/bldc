@@ -3012,8 +3012,8 @@ static bool peer_sets_equal(const uint8_t *a, int n_a, const uint8_t *b, int n_b
 	return true;
 }
 
-static float collect_can_batt_current(float v_local, systime_t pass_now,
-		uint8_t *peer_ids, int *active_out) {
+static float collect_can_batt_current(float v_local, uint8_t *peer_ids,
+		int *active_out) {
 	*active_out = 0;
 	if (!main_init_done()) {
 		return 0.0f;
@@ -3026,7 +3026,8 @@ static float collect_can_batt_current(float v_local, systime_t pass_now,
 		if (!comm_can_get_status_msg_4_snapshot_index(i, &msg4_snap)) {
 			continue;
 		}
-		const int32_t age_ticks = (int32_t)(pass_now - msg4_snap.rx_time);
+		const systime_t snapshot_now = chVTGetSystemTimeX();
+		const int32_t age_ticks = (int32_t)(snapshot_now - msg4_snap.rx_time);
 		if (age_ticks < 0) {
 			continue;
 		}
@@ -3159,18 +3160,25 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 	}
 
 	int can_active = 0;
+	const bool local_voltage_valid = isfinite(v_in) && v_in > 5.0f;
 	uint8_t can_peer_ids[10] = {0};
 #if CAN_ENABLE
 	if (isfinite(i_batt_tot)) {
-		i_batt_tot += collect_can_batt_current(v_in, now, can_peer_ids, &can_active);
+		i_batt_tot += collect_can_batt_current(v_in, can_peer_ids, &can_active);
 	}
-	if (!peer_sets_equal(can_peer_ids, can_active, m_prev_can_peer_ids, m_prev_can_peers)) {
+	if (local_voltage_valid &&
+			!peer_sets_equal(can_peer_ids, can_active, m_prev_can_peer_ids, m_prev_can_peers)) {
 		batt_esr_notify_discontinuity(&m_batt_esr);
 		m_prev_can_peers = can_active;
 		memset(m_prev_can_peer_ids, 0, sizeof(m_prev_can_peer_ids));
 		if (can_active > 0) {
 			memcpy(m_prev_can_peer_ids, can_peer_ids, (size_t)can_active);
 		}
+	}
+	if (!local_voltage_valid && m_prev_can_peers > 0) {
+		// The peer set cannot be validated without local pack voltage. Preserve the
+		// known topology and reject the partial current sample.
+		i_batt_tot = NAN;
 	}
 #endif
 
