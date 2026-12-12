@@ -54,10 +54,10 @@ static void reset_ewls_stats(batt_esr_state_t *st) {
 
 static float voltage_ref_baseline(const batt_esr_state_t *st, float v_in) {
 	if (st && st->filter_valid && isfinite(st->v_slow) && st->v_slow > 0.0f) {
-		// Bound the reference below by the maximum allowed sag correction. This keeps
-		// sustained load from shrinking the resistance ceiling with terminal voltage.
-		const float unsagged_floor = st->v_slow * (1.0f + BATT_ESR_MAX_COMP_FRAC);
-		return (unsagged_floor > v_in) ? unsagged_floor : v_in;
+		// Allow headroom for sag. This numerical ceiling still follows sustained
+		// changes in the slow terminal voltage.
+		const float slow_floor = st->v_slow * (1.0f + BATT_ESR_MAX_COMP_FRAC);
+		return (slow_floor > v_in) ? slow_floor : v_in;
 	}
 	return v_in;
 }
@@ -179,17 +179,15 @@ float batt_esr_get_time_since_fit_s(const batt_esr_state_t *st) {
 	return st ? (float)st->time_since_fit_ms * 0.001f : 0.0f;
 }
 
-void batt_esr_voltage_estimate_step(float *estimate, bool *seeded, float voltage, float alpha) {
-	if (!estimate || !seeded || !isfinite(voltage) || voltage <= 0.0f ||
+float batt_esr_display_voltage_step(const batt_esr_state_t *st, float previous, float alpha) {
+	// v_comp falls back to terminal voltage when current is missing. A finite
+	// pair rejected by the estimator must instead leave the display unchanged.
+	if (!st || !st->v_valid || (st->i_valid && !st->meas_valid) ||
+			!isfinite(st->v_comp) || st->v_comp <= 0.0f ||
 			!isfinite(alpha) || alpha <= 0.0f || alpha > 1.0f) {
-		return;
+		return previous;
 	}
-	if (!*seeded) {
-		*estimate = voltage;
-		*seeded = true;
-	} else {
-		*estimate += alpha * (voltage - *estimate);
-	}
+	return previous > 0.0f ? previous + alpha * (st->v_comp - previous) : st->v_comp;
 }
 
 static float compensate_with_ref(const batt_esr_state_t *st, float v_in, float i_batt, float v_ref,
