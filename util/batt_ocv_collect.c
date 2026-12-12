@@ -31,6 +31,7 @@
 #define BATT_OCV_COLLECT_VFILT_TAU_S		4.0f
 #define BATT_OCV_COLLECT_DVDT_TAU_S			4.0f
 #define BATT_OCV_COLLECT_EXT_CHG_DVDT_V_S	0.00012f
+#define BATT_OCV_COLLECT_MAX_SAMPLE_GAP_S	1.0f
 #define BATT_OCV_COLLECT_EXT_CHG_DWELL_MS	14000U
 #define BATT_OCV_COLLECT_EXT_CHG_WIN_S		7.0f
 #define BATT_OCV_COLLECT_EXT_CHG_DECEL_MIN	0.97f
@@ -331,7 +332,8 @@ bool batt_ocv_collect_step(batt_ocv_collect_state_t *st,
 	if (!in->meas_valid || !in->pack_complete || in->ext_charger_detected ||
 			in->fault_active || !isfinite(in->v_in) || in->v_in <= 0.0f ||
 			!isfinite(in->i_batt_tot) || !isfinite(in->delta_ah_net) ||
-			!isfinite(in->dt) || in->dt < 0.0f) {
+			!isfinite(in->dt) || in->dt < 0.0f ||
+			in->dt > BATT_OCV_COLLECT_MAX_SAMPLE_GAP_S) {
 		abort_interval(st, true);
 		reset_rest_tracking(st);
 		if (!isfinite(in->v_in) || in->v_in <= 0.0f) {

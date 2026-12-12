@@ -841,20 +841,26 @@ static void batt_ctrl_sync_conf_mtx_locked(BATTERY_TYPE batt_type, int cells,
 	m_batt_ocv_unsaved = true;
 	m_batt_ocv_pub_seq++;
 	if (batt_pack_changed) {
-		const float v_raw = m_motor_1.m_input_voltage_filtered;
-		if (isfinite(v_raw) && v_raw > 0.0f) {
-			m_motor_1.m_input_voltage_filtered_slower = v_raw;
-#ifdef HW_HAS_DUAL_MOTORS
-			m_motor_2.m_input_voltage_filtered_slower = v_raw;
-#endif
-			m_batt_v_comp_last = v_raw;
-			m_batt_v_ocv_est = v_raw;
-			m_batt_v_ocv_seeded = true;
-			m_batt_tel.v_in = v_raw;
-			m_batt_tel.v_term_filt = v_raw;
-			m_batt_tel.v_comp = v_raw;
-			m_batt_tel.v_ocv_est = v_raw;
-		}
+		m_batt_tel.v_in = 0.0f;
+		m_batt_tel.v_term_filt = 0.0f;
+		m_batt_tel.v_comp = 0.0f;
+		m_batt_tel.v_ocv_est = 0.0f;
+		m_batt_tel.i_batt_tot = 0.0f;
+		m_batt_tel.v_valid = false;
+		m_batt_tel.i_valid = false;
+		m_batt_tel.meas_valid = false;
+		m_batt_tel.r_learned_ohm = 0.0f;
+		m_batt_tel.r_applied_ohm = 0.0f;
+		m_batt_tel.r_uncertainty_proxy_ohm = 0.0f;
+		m_batt_tel.r_sq = 0.0f;
+		m_batt_tel.age_s = 0.0f;
+		m_batt_tel.est_valid = false;
+		m_batt_tel.esr_override = false;
+		m_batt_tel.ocv_valid = false;
+		m_batt_tel.compensated = false;
+		m_batt_tel.esr_updates = 0U;
+		m_batt_tel.status_flags = BATT_ESR_STATUS_INVALID_VOLTAGE |
+				BATT_ESR_STATUS_INVALID_CURRENT | BATT_ESR_STATUS_LOW_EXCITATION;
 		m_batt_tel.coulomb_initialized = false;
 	}
 	batt_tel_refresh_coulomb_stock_locked();
@@ -2586,6 +2592,7 @@ static mc_batt_ocv_save_res_t batt_ocv_save_impl(bool auto_mode) {
 	utils_sys_lock_cnt();
 	const bool idle = mc_interface_is_motor_idle_for_flash();
 	const float i_tot = m_batt_tel.i_batt_tot;
+	const bool i_valid = m_batt_tel.i_valid;
 	const bool collecting = m_batt_tel.ocv_collecting;
 	s_ocv_save_st = m_batt_ocv_pub;
 	const bool snap_en = m_batt_ctrl.ocv_enabled;
@@ -2600,7 +2607,7 @@ static mc_batt_ocv_save_res_t batt_ocv_save_impl(bool auto_mode) {
 		chMtxUnlock(&m_batt_ctrl_mtx);
 		return MC_BATT_OCV_SAVE_OK;
 	}
-	if (!idle || (auto_mode && (!isfinite(i_tot) ||
+	if (!idle || (auto_mode && (!i_valid || !isfinite(i_tot) ||
 			fabsf(i_tot) >= BATT_OCV_COLLECT_REST_CURRENT_A || collecting ||
 			UTILS_AGE_S(last_save) < BATT_OCV_EE_AUTO_SAVE_COOLDOWN_S))) {
 		chMtxUnlock(&m_batt_ctrl_mtx);
