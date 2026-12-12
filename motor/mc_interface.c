@@ -193,16 +193,6 @@ typedef struct {
 #endif
 } batt_esr_telemetry_t;
 
-static bool batt_tel_eval_voltage(const batt_esr_telemetry_t *tel, float *v_eval_out) {
-	const bool have_display_voltage = isfinite(tel->v_ocv_est) && tel->v_ocv_est > 0.0f;
-	float v_eval = have_display_voltage ? tel->v_ocv_est : tel->v_term_filt;
-	if (!isfinite(v_eval) || v_eval <= 0.0f) {
-		v_eval = tel->v_in;
-	}
-	*v_eval_out = v_eval;
-	return isfinite(v_eval) && v_eval > 0.0f;
-}
-
 // Single-owner estimator state (mutated exclusively by timer_thread).
 static batt_esr_state_t m_batt_esr;
 static batt_soc_state_t m_batt_soc;
@@ -234,9 +224,7 @@ static float m_batt_acc_v = 0.0f;
 static float m_batt_acc_i = 0.0f;
 static int m_batt_acc_n = 0;
 static uint8_t m_batt_acc_bad_flags = 0;
-static float m_batt_v_comp_last = 0.0f;
 static float m_batt_v_ocv_est = 0.0f;
-static bool m_batt_v_ocv_seeded = false;
 static int m_batt_esr_div = 0;
 
 static float take_batt_amp_seconds_delta(void);
@@ -561,9 +549,7 @@ void mc_interface_init(bool reset_conf) {
 	m_prev_can_peers = 0;
 	memset(m_prev_can_peer_ids, 0, sizeof(m_prev_can_peer_ids));
 #endif
-	m_batt_v_comp_last = 0.0f;
 	m_batt_v_ocv_est = 0.0f;
-	m_batt_v_ocv_seeded = false;
 	m_batt_esr_div = 0;
 	m_batt_esr_last_time = chVTGetSystemTimeX();
 
@@ -657,9 +643,7 @@ void mc_interface_init(bool reset_conf) {
 #ifdef HW_HAS_DUAL_MOTORS
 	m_motor_2.m_batt_isr_bad = 0;
 #endif
-	m_batt_v_comp_last = v_seed;
 	m_batt_v_ocv_est = v_seed;
-	m_batt_v_ocv_seeded = (raw_ok || filt1_converged) && (v_seed > 0.0f);
 	batt_esr_telemetry_t tel_seed = {0};
 	tel_seed.v_in = v_seed;
 	tel_seed.v_term_filt = v_seed;
@@ -2237,14 +2221,6 @@ float mc_interface_get_battery_level(float *wh_left) {
 		return tel.coulomb_level;
 	}
 
-	float v_eval;
-	if (!batt_tel_eval_voltage(&tel, &v_eval)) {
-		if (wh_left) {
-			*wh_left = 0.0f;
-		}
-		return 0.0f;
-	}
-
 	const bool use_terminal = mode == MC_BATT_SOC_MODE_VOLTAGE && tel.v_valid;
 #if BATT_OCV_LEARN_ENABLE
 	// Coulomb fallback always uses the shared primary pack.
@@ -2268,7 +2244,7 @@ float mc_interface_get_battery_level(float *wh_left) {
 #endif
 	return batt_soc_voltage_level(tel.batt_type, tel.cells, tel.batt_ah,
 			use_terminal && isfinite(tel.v_term_filt) && tel.v_term_filt > 0.0f ?
-			tel.v_term_filt : v_eval, wh_left);
+			tel.v_term_filt : tel.v_ocv_est, wh_left);
 }
 
 void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out) {
@@ -2289,8 +2265,7 @@ void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out) {
 
 	float raw_wh_left = 0.0f;
 	float esr_wh_left = 0.0f;
-	float v_eval = 0.0f;
-	const bool have_eval_v = batt_tel_eval_voltage(&tel, &v_eval);
+	const bool have_eval_v = tel.v_ocv_est > 0.0f;
 #if BATT_OCV_LEARN_ENABLE
 	float raw_level = 0.0f;
 	float esr_level = 0.0f;
@@ -2307,13 +2282,13 @@ void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out) {
 		raw_level = tel.v_valid ?
 				batt_soc_voltage_level(tel.batt_type, tel.cells, tel.batt_ah, tel.v_term_filt, &raw_wh_left) : 0.0f;
 		esr_level = have_eval_v ?
-				batt_soc_voltage_level(tel.batt_type, tel.cells, tel.batt_ah, v_eval, &esr_wh_left) : 0.0f;
+				batt_soc_voltage_level(tel.batt_type, tel.cells, tel.batt_ah, tel.v_ocv_est, &esr_wh_left) : 0.0f;
 	}
 #else
 	const float raw_level = tel.v_valid ?
 			batt_soc_voltage_level(tel.batt_type, tel.cells, tel.batt_ah, tel.v_term_filt, &raw_wh_left) : 0.0f;
 	const float esr_level = have_eval_v ?
-			batt_soc_voltage_level(tel.batt_type, tel.cells, tel.batt_ah, v_eval, &esr_wh_left) : 0.0f;
+			batt_soc_voltage_level(tel.batt_type, tel.cells, tel.batt_ah, tel.v_ocv_est, &esr_wh_left) : 0.0f;
 #endif
 	out->v_in = tel.v_in;
 	out->v_term_filt = tel.v_term_filt;
@@ -3915,9 +3890,7 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 	const bool pack_invalidated = (m_timer_ctrl.sync.invalidate_gen != prev_invalidate_gen);
 	if (pack_invalidated) {
 		batt_soc_reset(&m_batt_soc);
-		m_batt_v_ocv_seeded = false;
 		m_batt_v_ocv_est = 0.0f;
-		m_batt_v_comp_last = 0.0f;
 		m_motor_1.m_input_voltage_filtered_slower = NAN;
 		v_in = NAN;
 		i_batt_tot = NAN;
@@ -3965,12 +3938,9 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 #endif
 
 	float v_comp = batt_esr_step_can(&m_batt_esr, v_in, i_batt_tot, dt, can_active > 0);
-	if (m_batt_esr.meas_valid) {
-		m_batt_v_comp_last = v_comp;
-		if (!m_batt_v_ocv_seeded) {
-			batt_esr_voltage_estimate_step(&m_batt_v_ocv_est,
-					&m_batt_v_ocv_seeded, v_comp, 1.0f);
-		}
+	if (m_batt_v_ocv_est <= 0.0f) {
+		// Seed before publishing the first usable sample of a new pack.
+		m_batt_v_ocv_est = batt_esr_display_voltage_step(&m_batt_esr, 0.0f, 1.0f);
 	}
 
 	static batt_esr_telemetry_t tel_snap;
@@ -4057,7 +4027,7 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 	tel_snap.v_valid = m_batt_esr.v_valid;
 	tel_snap.i_valid = m_batt_esr.i_valid;
 	tel_snap.meas_valid = m_batt_esr.meas_valid;
-	tel_snap.ocv_valid = m_batt_v_ocv_seeded && m_batt_esr.meas_valid &&
+	tel_snap.ocv_valid = m_batt_v_ocv_est > 0.0f && m_batt_esr.meas_valid &&
 			tel_snap.r_selected_ohm > 0.0f && !m_batt_esr.comp_clamped &&
 			(m_batt_esr.override_enabled || (m_batt_esr.est_valid && !m_batt_esr.poor_fit));
 	tel_snap.compensated = m_batt_esr.compensated;
@@ -4132,9 +4102,8 @@ static void run_timer_tasks(volatile motor_if_state_t *motor) {
 			UTILS_LP_FAST(motor->m_input_voltage_filtered_slower, v_filt_now, voltage_fc);
 		}
 	}
-	if (is_motor_1 && m_batt_esr.meas_valid) {
-		batt_esr_voltage_estimate_step(&m_batt_v_ocv_est, &m_batt_v_ocv_seeded,
-				m_batt_v_comp_last, voltage_fc);
+	if (is_motor_1 && m_batt_esr.v_valid) {
+		m_batt_v_ocv_est = batt_esr_display_voltage_step(&m_batt_esr, m_batt_v_ocv_est, voltage_fc);
 	}
 
 	// Update backup data (for motor 1 only)
