@@ -2205,106 +2205,70 @@ static float battery_pack_wh_tot(BATTERY_TYPE batt_type, int cells, float ah_tot
 }
 
 float mc_interface_get_battery_wh_tot(void) {
-	batt_esr_telemetry_t tel;
 	utils_sys_lock_cnt();
-	tel = m_batt_tel;
+	const BATTERY_TYPE type = m_batt_tel.batt_type;
+	const int cells = m_batt_tel.cells;
+	const float ah = m_batt_tel.batt_ah;
 	utils_sys_unlock_cnt();
 
-	return battery_pack_wh_tot(tel.batt_type, tel.cells, tel.batt_ah);
+	return battery_pack_wh_tot(type, cells, ah);
 }
 
 float mc_interface_get_battery_level(float *wh_left) {
+#if BATT_OCV_LEARN_ENABLE
 	const volatile motor_if_state_t *motor = motor_now();
-	batt_esr_telemetry_t tel;
-	mc_batt_soc_mode_t mode;
-	BATTERY_TYPE conf_type;
-	int conf_cells;
-	float conf_ah;
-	bool coulomb_ok;
-
+#endif
 	utils_sys_lock_cnt();
-	tel = m_batt_tel;
-	mode = m_batt_ctrl.soc_mode;
-	coulomb_ok = (mode == MC_BATT_SOC_MODE_COULOMB) && tel.coulomb_initialized &&
-			(tel.cells > 0) && (tel.coulomb_ah_usable > 0.0f) &&
-			(batt_soc_chemistry_policy(tel.batt_type) != BATT_SOC_POLICY_VOLTAGE_ONLY);
-	conf_type = motor->m_conf.si_battery_type;
-	conf_cells = motor->m_conf.si_battery_cells;
-	conf_ah = motor->m_conf.si_battery_ah;
-#if BATT_OCV_LEARN_ENABLE && defined(HW_HAS_DUAL_MOTORS)
-	const bool use_m2_ocv = (motor == &m_motor_2);
+	const batt_esr_telemetry_t tel = m_batt_tel;
+	const mc_batt_soc_mode_t mode = m_batt_ctrl.soc_mode;
+#if BATT_OCV_LEARN_ENABLE
+	const BATTERY_TYPE type = motor->m_conf.si_battery_type;
+	const int cells = motor->m_conf.si_battery_cells;
+	const float ah = motor->m_conf.si_battery_ah;
 #endif
 	utils_sys_unlock_cnt();
 
-	float v_eval = 0.0f;
-	const bool have_eval_v = batt_tel_eval_voltage(&tel, &v_eval);
-	if (mode == MC_BATT_SOC_MODE_COULOMB) {
-		if (coulomb_ok) {
-			if (wh_left) {
-				*wh_left = tel.coulomb_wh_left;
-			}
-			return tel.coulomb_level;
+	if (mode == MC_BATT_SOC_MODE_COULOMB && tel.coulomb_initialized &&
+			tel.cells > 0 && tel.coulomb_ah_usable > 0.0f &&
+			batt_soc_chemistry_policy(tel.batt_type) != BATT_SOC_POLICY_VOLTAGE_ONLY) {
+		if (wh_left) {
+			*wh_left = tel.coulomb_wh_left;
 		}
-		if (!have_eval_v) {
-			if (wh_left) {
-				*wh_left = 0.0f;
-			}
-			return 0.0f;
-		}
-#if BATT_OCV_LEARN_ENABLE
-		if (tel.ocv_active && tel.ocv_levels_valid) {
-			if (wh_left) {
-				*wh_left = tel.ocv_slower_wh_left;
-			}
-			return tel.ocv_slower_level;
-		}
-#endif
-		// Coulomb fallback remains anchored to the shared primary-pack voltage snapshot.
-		return batt_soc_voltage_level(tel.batt_type, tel.cells, tel.batt_ah, v_eval, wh_left);
+		return tel.coulomb_level;
 	}
 
-	if (!have_eval_v) {
+	float v_eval;
+	if (!batt_tel_eval_voltage(&tel, &v_eval)) {
 		if (wh_left) {
 			*wh_left = 0.0f;
 		}
 		return 0.0f;
 	}
+
+	const bool use_terminal = mode == MC_BATT_SOC_MODE_VOLTAGE && tel.v_valid;
 #if BATT_OCV_LEARN_ENABLE
-	if (tel.ocv_active && tel.ocv_levels_valid && conf_type == tel.batt_type &&
-			conf_cells == tel.cells && fabsf(conf_ah - tel.batt_ah) <= 1e-6f) {
-		if (mode == MC_BATT_SOC_MODE_VOLTAGE && tel.v_valid) {
+	// Coulomb fallback always uses the shared primary pack.
+	const bool shared = mode == MC_BATT_SOC_MODE_COULOMB;
+	const bool same_pack = type == tel.batt_type && cells == tel.cells &&
+			fabsf(ah - tel.batt_ah) <= 1e-6f;
+	if (tel.ocv_active && tel.ocv_levels_valid && (shared || same_pack)) {
+#ifdef HW_HAS_DUAL_MOTORS
+		if (!shared && motor == &m_motor_2) {
 			if (wh_left) {
-				*wh_left =
-#ifdef HW_HAS_DUAL_MOTORS
-						use_m2_ocv ? tel.ocv_v2_wh_left :
-#endif
-						tel.ocv_v_wh_left;
+				*wh_left = use_terminal ? tel.ocv_v2_wh_left : tel.ocv_slower2_wh_left;
 			}
-			return
-#ifdef HW_HAS_DUAL_MOTORS
-					use_m2_ocv ? tel.ocv_v2_level :
-#endif
-					tel.ocv_v_level;
+			return use_terminal ? tel.ocv_v2_level : tel.ocv_slower2_level;
 		}
+#endif
 		if (wh_left) {
-			*wh_left =
-#ifdef HW_HAS_DUAL_MOTORS
-					(use_m2_ocv && mode != MC_BATT_SOC_MODE_COULOMB) ? tel.ocv_slower2_wh_left :
-#endif
-					tel.ocv_slower_wh_left;
+			*wh_left = use_terminal ? tel.ocv_v_wh_left : tel.ocv_slower_wh_left;
 		}
-		return
-#ifdef HW_HAS_DUAL_MOTORS
-				(use_m2_ocv && mode != MC_BATT_SOC_MODE_COULOMB) ? tel.ocv_slower2_level :
-#endif
-				tel.ocv_slower_level;
+		return use_terminal ? tel.ocv_v_level : tel.ocv_slower_level;
 	}
 #endif
-	if (mode == MC_BATT_SOC_MODE_VOLTAGE && tel.v_valid &&
-			isfinite(tel.v_term_filt) && tel.v_term_filt > 0.0f) {
-		v_eval = tel.v_term_filt;
-	}
-	return batt_soc_voltage_level(tel.batt_type, tel.cells, tel.batt_ah, v_eval, wh_left);
+	return batt_soc_voltage_level(tel.batt_type, tel.cells, tel.batt_ah,
+			use_terminal && isfinite(tel.v_term_filt) && tel.v_term_filt > 0.0f ?
+			tel.v_term_filt : v_eval, wh_left);
 }
 
 void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out) {
