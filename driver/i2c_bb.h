@@ -38,6 +38,7 @@ typedef struct {
 	I2C_BB_RATE rate;
 	bool has_started;
 	bool has_error;
+	bool reading;
 	mutex_t mutex;
 } i2c_bb_state;
 

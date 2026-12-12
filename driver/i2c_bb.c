@@ -55,6 +55,7 @@ void i2c_bb_init(i2c_bb_state *s) {
 	palSetPadMode(s->scl_gpio, s->scl_pin, PAL_MODE_OUTPUT_OPENDRAIN | PAL_STM32_PUDR_PULLUP);
 	s->has_started = false;
 	s->has_error = false;
+	s->reading = false;
 }
 
 void i2c_bb_restore_bus(i2c_bb_state *s) {
@@ -74,6 +75,7 @@ void i2c_bb_restore_bus(i2c_bb_state *s) {
 
 	s->has_started = false;
 	s->has_error = false;
+	s->reading = false;
 
 	i2c_start_cond(s);
 	i2c_stop_cond(s);
@@ -140,6 +142,7 @@ bool i2c_bb_write_byte(i2c_bb_state *s, bool send_start, bool send_stop, unsigne
 		if (s->has_error) {
 			goto stop;
 		}
+		s->reading = (byte & 1) != 0;
 	}
 
 	for (bit = 0;bit < 8;bit++) {
@@ -233,10 +236,10 @@ static void i2c_stop_cond(i2c_bb_state *s) {
 	i2c_delay(rate2secs(s));
 
 	if (READ_SDA() == 0) {
-		// An interrupted slave read can leave SDA driven low until the byte ends.
-		// Release SDA and clock at most one byte plus its NACK before retrying STOP.
+		// A slave transmitting data may need the remaining bits and a NACK.
+		// A receiver holding ACK would treat nine more clocks as a write of 0xff.
 		s->has_error = true;
-		for (int i = 0; i < 9; i++) {
+		for (int i = 0; s->reading && i < 9; i++) {
 			SCL_LOW();
 			i2c_delay(rate2secs(s));
 			SCL_HIGH();
@@ -246,7 +249,7 @@ static void i2c_stop_cond(i2c_bb_state *s) {
 			}
 			i2c_delay(rate2secs(s));
 		}
-		// Set up STOP while SCL is low so the slave sees a complete STOP edge.
+		// The falling edge also lets a receiver release its ACK before STOP.
 		SCL_LOW();
 		SDA_LOW();
 		i2c_delay(rate2secs(s));
@@ -262,6 +265,7 @@ static void i2c_stop_cond(i2c_bb_state *s) {
 	}
 
 	s->has_started = false;
+	s->reading = false;
 }
 
 static void i2c_write_bit(i2c_bb_state *s, bool bit) {
