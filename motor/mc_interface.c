@@ -4035,6 +4035,7 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 		// A missing local voltage makes peer compatibility unknowable. Do not interpret
 		// that uncertainty as a topology change or integrate a partial pack current.
 		i_batt_tot = NAN;
+		delta_ah_net = NAN;
 	}
 #endif
 
@@ -4050,9 +4051,10 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 	static batt_esr_telemetry_t tel_snap;
 	memset(&tel_snap, 0, sizeof(tel_snap));
 #if BATT_OCV_LEARN_ENABLE
+	const bool pack_complete = local_voltage_valid && !peer_set_changed;
 	const bool ocv_emitted = run_batt_ocv_task(&ctrl_next, pack_invalidated,
 			peer_set_changed, v_in, i_batt_tot, delta_ah_net, dt,
-			m_batt_esr.meas_valid, local_voltage_valid && !peer_set_changed, &tel_snap);
+			m_batt_esr.meas_valid, pack_complete, &tel_snap);
 	const batt_ocv_curve_t *ocv_curve = m_timer_ocv_curve.valid ?
 			&m_timer_ocv_curve : NULL;
 	if (ocv_emitted) {
@@ -4062,7 +4064,7 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 		m_batt_rb_i = m_batt_esr.meas_valid ? i_batt_tot : NAN;
 		m_batt_rb_dq = delta_ah_net;
 		m_batt_rb_dt = dt;
-		m_batt_rb_can_incomplete = !local_voltage_valid || peer_set_changed;
+		m_batt_rb_can_incomplete = !pack_complete;
 	}
 #else
 	(void)peer_set_changed;
@@ -4132,8 +4134,8 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 	tel_snap.i_valid = m_batt_esr.i_valid;
 	tel_snap.meas_valid = m_batt_esr.meas_valid;
 	tel_snap.ocv_valid = m_batt_v_ocv_seeded && m_batt_esr.meas_valid &&
-			(m_batt_esr.est_valid || m_batt_esr.override_enabled) &&
-			!m_batt_esr.poor_fit && !m_batt_esr.comp_clamped;
+			tel_snap.r_selected_ohm > 0.0f && !m_batt_esr.comp_clamped &&
+			(m_batt_esr.override_enabled || (m_batt_esr.est_valid && !m_batt_esr.poor_fit));
 	tel_snap.compensated = m_batt_esr.compensated;
 	tel_snap.status_flags = m_batt_esr.status_flags;
 	tel_snap.esr_updates = m_batt_esr.update_count;
