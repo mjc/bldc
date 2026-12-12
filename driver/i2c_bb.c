@@ -239,7 +239,7 @@ static void i2c_stop_cond(i2c_bb_state *s) {
 		// An interrupted slave read can leave SDA driven low until the byte ends.
 		// Release SDA and clock at most one byte plus its NACK before retrying STOP.
 		s->has_error = true;
-		for (int i = 0; i < 9 && READ_SDA() == 0; i++) {
+		for (int i = 0; i < 9; i++) {
 			SCL_LOW();
 			i2c_delay(rate2secs(s));
 			SCL_HIGH();
