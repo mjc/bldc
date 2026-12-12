@@ -497,30 +497,44 @@ static void test_startup_reset_override_poor_fit_and_edges(void) {
 	ASSERT_NEAR(batt_esr_get_override_resistance(&st), 0.0f, 1e-6f);
 }
 
-static void test_display_voltage_stays_continuous_when_esr_becomes_available(void) {
-	float display_v = 0.0f;
-	bool seeded = false;
-	for (int k = 0; k < 1000; k++) {
-		batt_esr_voltage_estimate_step(&display_v, &seeded, 42.0f, 0.01f);
+static void test_display_voltage_selection(void) {
+	batt_esr_state_t st;
+	batt_esr_init(&st);
+	batt_esr_step(&st, 42.0f, 20.0f, 0.01f);
+	float display = batt_esr_display_voltage_step(&st, 0.0f, 0.25f);
+	ASSERT_NEAR(display, 42.0f, 1e-5f);
+
+	// Enabling compensation and losing current both feed the same display filter.
+	batt_esr_set_override(&st, true, 0.3f);
+	batt_esr_step(&st, 42.0f, 20.0f, 0.01f);
+	display = batt_esr_display_voltage_step(&st, display, 0.25f);
+	ASSERT_NEAR(display, 43.5f, 1e-5f);
+	batt_esr_step(&st, 41.5f, NAN, 0.01f);
+	ASSERT_TRUE(st.v_valid && !st.i_valid && !st.meas_valid && !st.compensated);
+	display = batt_esr_display_voltage_step(&st, display, 0.25f);
+	ASSERT_NEAR(display, 43.0f, 1e-5f);
+	for (int k = 0; k < 100; k++) {
+		batt_esr_step(&st, 40.0f, NAN, 0.01f);
+		display = batt_esr_display_voltage_step(&st, display, 0.25f);
 	}
-	ASSERT_TRUE(seeded);
-	ASSERT_NEAR(display_v, 42.0f, 1e-4f);
+	ASSERT_NEAR(display, 40.0f, 1e-4f);
+	batt_esr_step(&st, 40.0f, 20.0f, 0.01f);
+	display = batt_esr_display_voltage_step(&st, display, 0.25f);
+	ASSERT_NEAR(display, 41.5f, 1e-4f);
 
-	// Resistance acquisition changes the compensated-voltage input, not the display filter.
-	batt_esr_voltage_estimate_step(&display_v, &seeded, 48.0f, 0.01f);
-	ASSERT_NEAR(display_v, 42.06f, 0.01f);
-	ASSERT_TRUE(display_v < 48.0f);
+	// A rejected finite pair must hold even though v_comp contains terminal voltage.
+	batt_esr_step(&st, 50.0f, 1.0e22f, 0.01f);
+	ASSERT_TRUE(st.v_valid && st.i_valid && !st.meas_valid);
+	ASSERT_NEAR(batt_esr_display_voltage_step(&st, display, 0.25f), display, 1e-6f);
+	batt_esr_step(&st, NAN, 20.0f, 0.01f);
+	ASSERT_NEAR(batt_esr_display_voltage_step(&st, display, 0.25f), display, 1e-6f);
 
-	const float held_v = display_v;
-	batt_esr_voltage_estimate_step(&display_v, &seeded, NAN, 0.01f);
-	ASSERT_NEAR(display_v, held_v, 1e-6f);
-
-	// Pack invalidation clears the display seed, so the first new-pack sample cannot reuse old OCV.
-	display_v = 0.0f;
-	seeded = false;
-	batt_esr_voltage_estimate_step(&display_v, &seeded, 51.0f, 0.01f);
-	ASSERT_TRUE(seeded);
-	ASSERT_NEAR(display_v, 51.0f, 1e-6f);
+	// A new pack can seed from voltage alone, including with compensation disabled.
+	batt_esr_init(&st);
+	ASSERT_NEAR(batt_esr_display_voltage_step(&st, 0.0f, 0.25f), 0.0f, 1e-6f);
+	batt_esr_set_override(&st, true, 0.0f);
+	batt_esr_step(&st, 51.0f, NAN, 0.01f);
+	ASSERT_NEAR(batt_esr_display_voltage_step(&st, 0.0f, 0.25f), 51.0f, 1e-6f);
 }
 
 static void test_overflow_asymmetric_excitation_and_gain_error(void) {
@@ -590,7 +604,7 @@ int main(void) {
 	test_irregular_dt_and_missing_discontinuities();
 	test_zero_excitation_and_constant_load();
 	test_thermal_and_soc_resistance_drift();
-	test_display_voltage_stays_continuous_when_esr_becomes_available();
+	test_display_voltage_selection();
 	test_pack_diversity_and_config_independence();
 	test_startup_reset_override_poor_fit_and_edges();
 	test_overflow_asymmetric_excitation_and_gain_error();
