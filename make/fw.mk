@@ -286,5 +286,12 @@ endif
 RULESPATH = $(CHIBIOS)/os/common/ports/ARMCMx/compilers/GCC
 include $(RULESPATH)/rules.mk
 
+ifeq ($(USE_LISPBM),1)
+$(OBJDIR)/eval_cps.o $(OBJDIR)/fundamental.o $(OBJDIR)/heap.o \
+$(OBJDIR)/symrepr.o $(OBJDIR)/lbm_image.o $(OBJDIR)/lbm_flat_value.o \
+$(OBJDIR)/print.o $(OBJDIR)/tokpar.o $(OBJDIR)/array_extensions.o \
+$(OBJDIR)/string_extensions.o $(OBJDIR)/lbm_dyn_lib.o: TOPT += -Os
+endif
+
 build/$(PROJECT)/$(PROJECT).bin: build/$(PROJECT)/$(PROJECT).elf
 	$(BIN) build/$(PROJECT)/$(PROJECT).elf build/$(PROJECT)/$(PROJECT).bin --gap-fill 0xFF
