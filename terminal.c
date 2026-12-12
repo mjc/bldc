@@ -39,6 +39,7 @@
 #include "crc.h"
 #include "firmware_metadata.h"
 #include "main.h"
+#include "batt_esr.h"
 
 #include <string.h>
 #include <ctype.h>
@@ -131,6 +132,79 @@ static void crash_diag(void) {
 			commands_printf("%s: %08x", reg_names[i], regs[i]);
 		}
 	}
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+#define TERM_BATT_OPT_SIZE __attribute__((optimize("Os")))
+#else
+#define TERM_BATT_OPT_SIZE
+#endif
+
+// Private functions
+static TERM_BATT_OPT_SIZE __attribute__((noinline)) void cmd_batt_soc_help(void) {
+	commands_printf("batt_soc [esr reset|auto|set <mohm>]");
+	commands_printf("  Battery SoC/ESR status and overrides.");
+}
+
+static TERM_BATT_OPT_SIZE __attribute__((noinline)) void cmd_batt_soc(int argc, char **argv) {
+	if (argc == 1) {
+		mc_batt_soc_status_t st;
+		mc_interface_get_batt_soc_status(&st);
+		commands_printf("V_in       : %.2f V (filt %.2f V)%s", (double)st.v_in,
+				(double)st.v_term_filt, st.v_valid ? "" : " (INVALID)");
+		commands_printf("V_comp     : %.2f V (ocv_est %.2f V%s, %s)", (double)st.v_comp,
+				(double)st.v_ocv_est, st.ocv_valid ? "" : " uncomp",
+				st.compensated ? "comp" : "raw");
+		commands_printf("I_batt_tot : %.2f A%s", (double)st.i_batt_tot,
+				st.i_valid ? "" : " (INVALID)");
+		if (st.esr_override) {
+			commands_printf("R_esr ovr  : %.1f mOhm", (double)(st.r_selected_ohm * 1e3f));
+		}
+		commands_printf("R_esr      : %.1f +- %.1f mOhm (%s, R2=%.2f, fit %.1fs ago, %lu upd)",
+				(double)(st.r_learned_ohm * 1e3f),
+				(double)(st.r_uncertainty_proxy_ohm * 1e3f),
+				st.est_valid ? "valid" : "learning",
+				(double)st.r_sq,
+				(double)st.time_since_fit_s,
+				(unsigned long)st.esr_updates);
+		commands_printf("Status     : 0x%03lx%s%s%s",
+				(unsigned long)st.status_flags,
+				st.compensated ? " COMP" : " UNCOMP",
+				(st.status_flags & BATT_ESR_STATUS_COMP_CLAMPED) ? " CLAMPED" : "",
+				(st.status_flags & BATT_ESR_STATUS_POOR_FIT) ? " POOR_FIT" : "");
+		commands_printf("Level raw  : %.1f %%", (double)(st.raw_level * 100.0f));
+		commands_printf("Level comp : %.1f %% (%.1f Wh left)\n",
+				(double)(st.level * 100.0f), (double)st.wh_left);
+	} else if (argc >= 3 && strcmp(argv[1], "esr") == 0) {
+		if (argc == 3 && strcmp(argv[2], "reset") == 0) {
+			mc_interface_batt_esr_reset();
+			commands_printf("ESR reset\n");
+		} else if (argc == 3 && strcmp(argv[2], "auto") == 0) {
+			mc_interface_batt_esr_set_override(false, 0.0f);
+			commands_printf("ESR: auto\n");
+		} else if (argc == 4 && strcmp(argv[2], "set") == 0) {
+			float r_mohm = -1.0f;
+			char extra = 0;
+			if (sscanf(argv[3], "%f %c", &r_mohm, &extra) == 1 && isfinite(r_mohm) && r_mohm >= 0.0f) {
+				const float applied_ohm = mc_interface_batt_esr_set_override(true, r_mohm * 1e-3f);
+				commands_printf("ESR override requested: %.1f mOhm\n", (double)(applied_ohm * 1e3f));
+			} else {
+				cmd_batt_soc_help();
+			}
+		} else {
+			cmd_batt_soc_help();
+		}
+	} else {
+		cmd_batt_soc_help();
+	}
+}
+
+static __attribute__((noinline)) bool cmd_batt_soc_dispatch(int argc, char **argv) {
+	if (strcmp(argv[0], "batt_soc") != 0) {
+		return false;
+	}
+	cmd_batt_soc(argc, argv);
+	return true;
 }
 
 __attribute__((section(".text2"))) void terminal_process_string(char *str) {
@@ -1294,6 +1368,8 @@ __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 		commands_printf("uptime");
 		commands_printf("  Prints how many seconds have passed since boot.");
 
+		cmd_batt_soc_help();
+
 		commands_printf("hall_analyze [current]");
 		commands_printf("  Rotate motor in open loop and analyze hall sensors.");
 
@@ -1334,7 +1410,7 @@ __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 		}
 
 		commands_printf(" ");
-	} else {
+	} else if (!cmd_batt_soc_dispatch(argc, argv)) {
 		commands_printf("Invalid command: %s\n"
 				"type help to list all available commands\n", argv[0]);
 	}
