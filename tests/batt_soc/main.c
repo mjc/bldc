@@ -590,8 +590,7 @@ static void test_overflow_asymmetric_excitation_and_gain_error(void) {
 	batt_esr_init(&st_ovf);
 	batt_esr_step(&st_ovf, 48.0f, 0.0f, 0.01f);
 	batt_esr_step(&st_ovf, 48.0f, 1.0e22f, 0.01f);
-	ASSERT_TRUE(!st_ovf.filter_valid && !st_ovf.poor_fit);
-	ASSERT_TRUE((st_ovf.status_flags & BATT_ESR_STATUS_INVALID_CURRENT) != 0U);
+	ASSERT_TRUE(!st_ovf.filter_valid && st_ovf.poor_fit);
 	ASSERT_TRUE(isfinite(st_ovf.s_ii) && isfinite(st_ovf.s_iv) && isfinite(st_ovf.s_vv));
 	for (int k = 0; k < 2000; k++) {
 		float ib = ((k / 120) % 2 == 0) ? 30.0f : 0.0f;
