@@ -216,7 +216,6 @@ static float m_batt_rb_v;
 static float m_batt_rb_i;
 static float m_batt_rb_dq;
 static float m_batt_rb_dt;
-static bool m_batt_rb_can_incomplete;
 static batt_ocv_collect_state_t m_batt_ocv_collect;
 static batt_ocv_curve_t m_timer_ocv_curve;
 static uint32_t m_timer_ocv_eff_epoch = 1U;
@@ -270,6 +269,19 @@ static void batt_ctrl_read(batt_esr_ctrl_t *out) {
 	utils_sys_unlock_cnt();
 }
 
+#if BATT_OCV_LEARN_ENABLE
+static bool ocv_ctrl_diverged_locked(const batt_esr_ctrl_t *snap) {
+	return (m_batt_ctrl.sync.invalidate_gen != snap->sync.invalidate_gen) ||
+			(m_batt_ctrl.ocv_reset_gen != snap->ocv_reset_gen) ||
+			(m_batt_ctrl.ocv_epoch != snap->ocv_epoch) ||
+			(m_batt_ctrl.ocv_enabled != snap->ocv_enabled) ||
+			(m_batt_ctrl.batt_type != snap->batt_type) ||
+			(m_batt_ctrl.cells != snap->cells) ||
+			(fabsf(m_batt_ctrl.batt_ah - snap->batt_ah) > 1e-6f);
+}
+
+#endif
+
 static void batt_tel_publish_checked(const batt_esr_telemetry_t *snap,
 #if BATT_OCV_LEARN_ENABLE
 		const batt_ocv_curve_t *curve_snap, const batt_esr_ctrl_t *ctrl_snap,
@@ -283,14 +295,7 @@ static void batt_tel_publish_checked(const batt_esr_telemetry_t *snap,
 #endif
 	utils_sys_lock_cnt();
 #if BATT_OCV_LEARN_ENABLE
-	const bool ocv_ctrl_diverged =
-			(m_batt_ctrl.sync.invalidate_gen != ctrl_snap->sync.invalidate_gen) ||
-			(m_batt_ctrl.ocv_reset_gen != ctrl_snap->ocv_reset_gen) ||
-			(m_batt_ctrl.ocv_epoch != ctrl_snap->ocv_epoch) ||
-			(m_batt_ctrl.ocv_enabled != ctrl_snap->ocv_enabled) ||
-			(m_batt_ctrl.batt_type != ctrl_snap->batt_type) ||
-			(m_batt_ctrl.cells != ctrl_snap->cells) ||
-			(fabsf(m_batt_ctrl.batt_ah - ctrl_snap->batt_ah) > 1e-6f);
+	const bool ocv_ctrl_diverged = ocv_ctrl_diverged_locked(ctrl_snap);
 #endif
 	if (meta_gen == m_batt_ctrl.meta_gen) {
 		m_batt_tel = *snap;
@@ -324,7 +329,8 @@ static void batt_tel_publish_checked(const batt_esr_telemetry_t *snap,
 		m_batt_soc = m_batt_soc_prev;
 		m_timer_ctrl.soc_set_gen = m_batt_soc_set_gen_prev;
 		batt_ocv_collect_reset(&m_batt_ocv_collect);
-		if (rollback_same_pack && !m_batt_rb_can_incomplete) {
+		// The collector only emits observations for complete pack samples.
+		if (rollback_same_pack) {
 			const batt_ocv_curve_t *prev_c =
 					(rollback_keep_prev_curve && m_batt_curve_prev.valid) ?
 					&m_batt_curve_prev : NULL;
@@ -833,49 +839,13 @@ static void batt_ctrl_sync_conf_mtx_locked(BATTERY_TYPE batt_type, int cells,
 	}
 	utils_sys_lock_cnt();
 	m_batt_ctrl = next;
+#if !BATT_OCV_LEARN_ENABLE
 	const float old_usable = m_batt_tel.coulomb_ah_usable;
+#endif
 	m_batt_tel.batt_type = next.batt_type;
 	m_batt_tel.cells = next.cells;
 	m_batt_tel.batt_ah = next.batt_ah;
 	m_batt_tel.coulomb_ah_usable = batt_soc_usable_ah(next.batt_type, next.batt_ah);
-#if BATT_OCV_LEARN_ENABLE
-	m_batt_tel.ocv_q_usable_config_ah = m_batt_tel.coulomb_ah_usable;
-	batt_tel_clear_ocv_locked(true);
-	memset(&m_batt_ocv_pub, 0, sizeof(m_batt_ocv_pub));
-	if (next.ocv_enabled) {
-		batt_ocv_learn_init(&m_batt_ocv_pub, next.batt_type, next.cells, next.batt_ah);
-	}
-	m_batt_ocv_pending_erase = !m_batt_ocv_pub.initialized;
-	m_batt_ocv_unsaved = true;
-	m_batt_ocv_pub_seq++;
-	if (batt_pack_changed) {
-		m_batt_tel.v_in = 0.0f;
-		m_batt_tel.v_term_filt = 0.0f;
-		m_batt_tel.v_comp = 0.0f;
-		m_batt_tel.v_ocv_est = 0.0f;
-		m_batt_tel.i_batt_tot = 0.0f;
-		m_batt_tel.v_valid = false;
-		m_batt_tel.i_valid = false;
-		m_batt_tel.meas_valid = false;
-		m_batt_tel.r_learned_ohm = 0.0f;
-		m_batt_tel.r_selected_ohm = 0.0f;
-		m_batt_tel.r_uncertainty_proxy_ohm = 0.0f;
-		m_batt_tel.r_sq = 0.0f;
-		m_batt_tel.time_since_fit_s = 0.0f;
-		m_batt_tel.est_valid = false;
-		m_batt_tel.esr_override = false;
-		m_batt_tel.ocv_valid = false;
-		m_batt_tel.compensated = false;
-		m_batt_tel.esr_updates = 0U;
-		m_batt_tel.coulomb_initialized = false;
-		m_batt_tel.status_flags = (m_batt_tel.v_valid ? 0U : BATT_ESR_STATUS_INVALID_VOLTAGE) |
-				(m_batt_tel.i_valid ? 0U : BATT_ESR_STATUS_INVALID_CURRENT) |
-				(m_batt_tel.meas_valid ? BATT_ESR_STATUS_MEAS_VALID : 0U) |
-				BATT_ESR_STATUS_LOW_EXCITATION;
-	}
-	batt_tel_refresh_coulomb_stock_locked();
-	(void)old_usable;
-#else
 	if (batt_pack_changed) {
 		m_batt_tel.v_in = 0.0f;
 		m_batt_tel.v_term_filt = 0.0f;
@@ -895,16 +865,22 @@ static void batt_ctrl_sync_conf_mtx_locked(BATTERY_TYPE batt_type, int cells,
 		m_batt_tel.ocv_valid = false;
 		m_batt_tel.compensated = false;
 		m_batt_tel.esr_updates = 0;
-		m_batt_tel.status_flags = (m_batt_tel.v_valid ? 0U : BATT_ESR_STATUS_INVALID_VOLTAGE) |
-				(m_batt_tel.i_valid ? 0U : BATT_ESR_STATUS_INVALID_CURRENT) |
-				(m_batt_tel.meas_valid ? BATT_ESR_STATUS_MEAS_VALID : 0U) |
-				BATT_ESR_STATUS_LOW_EXCITATION;
+		m_batt_tel.status_flags = BATT_ESR_STATUS_INVALID_VOLTAGE |
+				BATT_ESR_STATUS_INVALID_CURRENT | BATT_ESR_STATUS_LOW_EXCITATION;
 		m_batt_tel.coulomb_initialized = false;
-		m_batt_tel.coulomb_soc = 0.0f;
-		m_batt_tel.coulomb_ah_left = 0.0f;
-		m_batt_tel.coulomb_level = batt_soc_voltage_level(next.batt_type, next.cells,
-				next.batt_ah, m_batt_tel.v_ocv_est, &m_batt_tel.coulomb_wh_left);
-	} else if (m_batt_tel.coulomb_initialized && old_usable > 0.0f &&
+	}
+#if BATT_OCV_LEARN_ENABLE
+	m_batt_tel.ocv_q_usable_config_ah = m_batt_tel.coulomb_ah_usable;
+	batt_tel_clear_ocv_locked(true);
+	memset(&m_batt_ocv_pub, 0, sizeof(m_batt_ocv_pub));
+	if (next.ocv_enabled) {
+		batt_ocv_learn_init(&m_batt_ocv_pub, next.batt_type, next.cells, next.batt_ah);
+	}
+	m_batt_ocv_pending_erase = !m_batt_ocv_pub.initialized;
+	m_batt_ocv_unsaved = true;
+	m_batt_ocv_pub_seq++;
+#else
+	if (m_batt_tel.coulomb_initialized && old_usable > 0.0f &&
 			m_batt_tel.coulomb_ah_usable > 0.0f &&
 			batt_soc_chemistry_policy(next.batt_type) != BATT_SOC_POLICY_VOLTAGE_ONLY) {
 		const float ratio = m_batt_tel.coulomb_ah_usable / old_usable;
@@ -3780,16 +3756,6 @@ static float collect_can_batt_current(float v_local, uint8_t *peer_ids,
 #endif
 
 #if BATT_OCV_LEARN_ENABLE
-static bool ocv_ctrl_diverged_locked(const batt_esr_ctrl_t *snap) {
-	return (m_batt_ctrl.sync.invalidate_gen != snap->sync.invalidate_gen) ||
-			(m_batt_ctrl.ocv_reset_gen != snap->ocv_reset_gen) ||
-			(m_batt_ctrl.ocv_epoch != snap->ocv_epoch) ||
-			(m_batt_ctrl.ocv_enabled != snap->ocv_enabled) ||
-			(m_batt_ctrl.batt_type != snap->batt_type) ||
-			(m_batt_ctrl.cells != snap->cells) ||
-			(fabsf(m_batt_ctrl.batt_ah - snap->batt_ah) > 1e-6f);
-}
-
 static __attribute__((noinline)) bool run_batt_ocv_task(
 		const batt_esr_ctrl_t *ctrl_next, bool pack_invalidated,
 		bool allowlist_changed, float v_in, float i_batt_tot,
@@ -3984,11 +3950,6 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 	batt_esr_apply_ctrl(&m_batt_esr, &m_timer_ctrl.sync, &ctrl_next.sync);
 	const bool pack_invalidated = (m_timer_ctrl.sync.invalidate_gen != prev_invalidate_gen);
 	if (pack_invalidated) {
-		// Discard measurements and retained voltage state from the previous pack.
-		m_batt_acc_v = 0.0f;
-		m_batt_acc_i = 0.0f;
-		m_batt_acc_n = 0;
-		m_batt_acc_bad_flags = 0;
 		batt_soc_reset(&m_batt_soc);
 		m_batt_v_ocv_seeded = false;
 		m_batt_v_ocv_est = 0.0f;
@@ -4064,7 +4025,6 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 		m_batt_rb_i = m_batt_esr.meas_valid ? i_batt_tot : NAN;
 		m_batt_rb_dq = delta_ah_net;
 		m_batt_rb_dt = dt;
-		m_batt_rb_can_incomplete = !pack_complete;
 	}
 #else
 	(void)peer_set_changed;

@@ -60,15 +60,8 @@
 #include <string.h>
 #include <math.h>
 
-#ifdef NO_STM32
-#define CONF_TEXT2
-#define CONF_RAM4
-#if defined(__APPLE__)
+#if defined(NO_STM32) && defined(__APPLE__)
 #define sincosf(x, s, c) __sincosf((x), (s), (c))
-#endif
-#else
-#define CONF_TEXT2 __attribute__((section(".text2")))
-#define CONF_RAM4 __attribute__((section(".ram4")))
 #endif
 
 //#define TEST_BAD_MC_CRC
