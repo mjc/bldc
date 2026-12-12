@@ -121,7 +121,6 @@ done:
 	i2c_stop_cond(s);
 
 	bool ok = !s->has_error;
-	s->has_error = false;
 
 	chMtxUnlock(&s->mutex);
 
@@ -133,7 +132,7 @@ bool i2c_bb_write_byte(i2c_bb_state *s, bool send_start, bool send_stop, unsigne
 	bool nack = true;
 
 	if (s->has_error) {
-		return true;
+		goto stop;
 	}
 
 	if (send_start) {
@@ -166,7 +165,7 @@ unsigned char i2c_bb_read_byte(i2c_bb_state *s, bool nack, bool send_stop) {
 	unsigned char bit;
 
 	if (s->has_error) {
-		return 0;
+		goto stop;
 	}
 
 	for (bit = 0;bit < 8;bit++) {
@@ -222,25 +221,45 @@ static void i2c_start_cond(i2c_bb_state *s) {
 static void i2c_stop_cond(i2c_bb_state *s) {
 	SDA_LOW();
 	i2c_delay(rate2secs(s));
-
 	SCL_HIGH();
 
 	if (!clock_stretch_timeout(s)) {
 		SDA_HIGH();
+		s->has_started = false;
 		return;
 	}
 
-	// Stop bit setup time, minimum 4us
 	i2c_delay(rate2secs(s));
-
-	// SCL is high, set SDA from 0 to 1
 	SDA_HIGH();
-
 	i2c_delay(rate2secs(s));
 
 	if (READ_SDA() == 0) {
-//		arbitration_lost();
+		// An interrupted slave read can leave SDA driven low until the byte ends.
+		// Release SDA and clock at most one byte plus its NACK before retrying STOP.
 		s->has_error = true;
+		for (int i = 0; i < 9 && READ_SDA() == 0; i++) {
+			SCL_LOW();
+			i2c_delay(rate2secs(s));
+			SCL_HIGH();
+			if (!clock_stretch_timeout(s)) {
+				s->has_started = false;
+				return;
+			}
+			i2c_delay(rate2secs(s));
+		}
+		// Set up STOP while SCL is low so the slave sees a complete STOP edge.
+		SCL_LOW();
+		SDA_LOW();
+		i2c_delay(rate2secs(s));
+		SCL_HIGH();
+		if (!clock_stretch_timeout(s)) {
+			SDA_HIGH();
+			s->has_started = false;
+			return;
+		}
+		i2c_delay(rate2secs(s));
+		SDA_HIGH();
+		i2c_delay(rate2secs(s));
 	}
 
 	s->has_started = false;
