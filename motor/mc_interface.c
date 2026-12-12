@@ -157,9 +157,7 @@ static float m_batt_acc_v = 0.0f;
 static float m_batt_acc_i = 0.0f;
 static int m_batt_acc_n = 0;
 static uint8_t m_batt_acc_bad_flags = 0;
-static float m_batt_v_comp_last = 0.0f;
 static float m_batt_v_ocv_est = 0.0f;
-static bool m_batt_v_ocv_seeded = false;
 static int m_batt_esr_div = 0;
 
 // Bounded critical-section snapshots shared with timer_thread.
@@ -298,9 +296,7 @@ void mc_interface_init(bool reset_conf) {
 #ifdef HW_HAS_DUAL_MOTORS
 	m_motor_2.m_batt_isr_bad = 0;
 #endif
-	m_batt_v_comp_last = 0.0f;
 	m_batt_v_ocv_est = 0.0f;
-	m_batt_v_ocv_seeded = false;
 	m_batt_esr_div = 0;
 	m_batt_esr_last_time = chVTGetSystemTimeX();
 
@@ -393,15 +389,13 @@ void mc_interface_init(bool reset_conf) {
 #ifdef HW_HAS_DUAL_MOTORS
 	m_motor_2.m_batt_isr_bad = 0;
 #endif
-	m_batt_v_comp_last = v_seed;
 	m_batt_v_ocv_est = v_seed;
-	m_batt_v_ocv_seeded = (raw_ok || filt1_converged) && (v_seed > 0.0f);
 	batt_esr_telemetry_t tel_seed = {0};
 	tel_seed.v_in = v_seed;
 	tel_seed.v_term_filt = v_seed;
 	tel_seed.v_comp = v_seed;
 	tel_seed.v_ocv_est = v_seed;
-	tel_seed.v_valid = m_batt_v_ocv_seeded;
+	tel_seed.v_valid = v_seed > 0.0f;
 	tel_seed.i_valid = false;
 	tel_seed.meas_valid = false;
 	tel_seed.ocv_valid = false;
@@ -478,36 +472,20 @@ static void batt_req_sync_conf_locked(BATTERY_TYPE batt_type, int cells, float b
 	m_batt_req.batt_type = batt_type;
 	m_batt_req.cells = cells;
 	m_batt_req.batt_ah = batt_ah;
-	m_batt_tel.batt_type = batt_type;
-	m_batt_tel.cells = cells;
-	m_batt_tel.batt_ah = batt_ah;
 	if (pack_changed) {
 		m_batt_req.override_enabled = false;
 		m_batt_req.r_override_ohm = 0.0f;
 		m_batt_req.override_seq++;
 		m_batt_req.invalidate_seq++;
 		// Make getters report unavailable until the first post-change sample publishes.
-		m_batt_tel.v_in = 0.0f;
-		m_batt_tel.v_term_filt = 0.0f;
-		m_batt_tel.v_comp = 0.0f;
-		m_batt_tel.v_ocv_est = 0.0f;
-		m_batt_tel.r_learned_ohm = 0.0f;
-		m_batt_tel.r_selected_ohm = 0.0f;
-		m_batt_tel.r_uncertainty_proxy_ohm = 0.0f;
-		m_batt_tel.r_sq = 0.0f;
-		m_batt_tel.time_since_fit_s = 0.0f;
-		m_batt_tel.est_valid = false;
-		m_batt_tel.esr_override = false;
-		m_batt_tel.v_valid = false;
-		m_batt_tel.i_valid = false;
-		m_batt_tel.meas_valid = false;
-		m_batt_tel.ocv_valid = false;
-		m_batt_tel.compensated = false;
-		m_batt_tel.esr_updates = 0;
-		m_batt_tel.status_flags = BATT_ESR_STATUS_INVALID_VOLTAGE |
-				BATT_ESR_STATUS_INVALID_CURRENT |
-				BATT_ESR_STATUS_LOW_EXCITATION;
+		m_batt_tel = (batt_esr_telemetry_t) {
+			.status_flags = BATT_ESR_STATUS_INVALID_VOLTAGE |
+					BATT_ESR_STATUS_INVALID_CURRENT | BATT_ESR_STATUS_LOW_EXCITATION,
+		};
 	}
+	m_batt_tel.batt_type = batt_type;
+	m_batt_tel.cells = cells;
+	m_batt_tel.batt_ah = batt_ah;
 }
 
 void mc_interface_refresh_batt_conf(void) {
@@ -1875,31 +1853,14 @@ float mc_interface_get_battery_wh_tot(void) {
 	return battery_pack_wh_tot(tel.batt_type, tel.cells, tel.batt_ah);
 }
 
-static bool batt_tel_eval_voltage(const batt_esr_telemetry_t *tel, float *v_eval_out) {
-	// Keep battery display voltage on one continuous filtered path through resistance acquisition
-	// and measurement fallback. ocv_valid separately reports whether ESR compensation is credible.
-	const bool have_display_v = isfinite(tel->v_ocv_est) && tel->v_ocv_est > 0.0f;
-	const float v_eval = have_display_v ? tel->v_ocv_est : tel->v_term_filt;
-	*v_eval_out = v_eval;
-	return tel->v_valid || (isfinite(v_eval) && v_eval > 0.0f);
-}
-
 float mc_interface_get_battery_level(float *wh_left) {
 	batt_esr_telemetry_t tel;
 	utils_sys_lock_cnt();
 	tel = m_batt_tel;
 	utils_sys_unlock_cnt();
 
-	float v_eval = 0.0f;
-	if (!batt_tel_eval_voltage(&tel, &v_eval)) {
-		if (wh_left) {
-			*wh_left = 0.0f;
-		}
-		return 0.0f;
-	}
-
 	return battery_voltage_to_level(tel.batt_type, tel.cells,
-			tel.batt_ah, v_eval, wh_left);
+			tel.batt_ah, tel.v_ocv_est, wh_left);
 }
 
 void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out) {
@@ -1913,8 +1874,6 @@ void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out) {
 	utils_sys_unlock_cnt();
 
 	float wh_left = 0.0f;
-	float v_eval = 0.0f;
-	const bool have_eval_v = batt_tel_eval_voltage(&tel, &v_eval);
 	const bool have_raw_v = tel.v_valid && isfinite(tel.v_term_filt) && tel.v_term_filt > 0.0f;
 	out->v_in = tel.v_in;
 	out->v_term_filt = tel.v_term_filt;
@@ -1937,8 +1896,8 @@ void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out) {
 	out->esr_updates = tel.esr_updates;
 	out->raw_level = have_raw_v ? battery_voltage_to_level(tel.batt_type, tel.cells,
 			tel.batt_ah, tel.v_term_filt, NULL) : 0.0f;
-	out->level = have_eval_v ? battery_voltage_to_level(tel.batt_type, tel.cells,
-			tel.batt_ah, v_eval, &wh_left) : 0.0f;
+	out->level = battery_voltage_to_level(tel.batt_type, tel.cells,
+			tel.batt_ah, tel.v_ocv_est, &wh_left);
 	out->wh_left = wh_left;
 }
 
@@ -2329,8 +2288,8 @@ __attribute__((aligned(16))) void mc_interface_mc_timer_isr(bool is_second_motor
 
 	// Additional input current filter for the mapped current limit
 	ema_step(&motor->m_i_in_filter, current_in_filtered, motor->m_conf.l_in_current_map_filter);
-	// Match input voltage LPF dynamics and recovery symmetrically: hold state on non-finite
-	// samples and latch invalidity for the 100 Hz task so both channels settle identically.
+	// Use the voltage filter coefficient. Each channel holds independently on
+	// invalid input, and the 100 Hz task rejects the affected pair.
 	if (isfinite(current_in_esr)) {
 		if (!isfinite(motor->m_input_current_filtered)) {
 			motor->m_input_current_filtered = current_in_esr;
@@ -3035,9 +2994,7 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 		batt_esr_reset(&m_batt_esr);
 		batt_esr_set_override(&m_batt_esr, false, 0.0f);
 		m_timer_req.invalidate_seq = req.invalidate_seq;
-		m_batt_v_ocv_seeded = false;
 		m_batt_v_ocv_est = 0.0f;
-		m_batt_v_comp_last = 0.0f;
 		m_motor_1.m_input_voltage_filtered_slower = NAN;
 		v_in = NAN;
 		i_batt_tot = NAN;
@@ -3052,11 +3009,9 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 	}
 
 	float v_comp = batt_esr_step(&m_batt_esr, v_in, i_batt_tot, dt);
-	if (m_batt_esr.meas_valid) {
-		m_batt_v_comp_last = v_comp;
-		if (!m_batt_v_ocv_seeded) {
-			batt_esr_voltage_estimate_step(&m_batt_v_ocv_est, &m_batt_v_ocv_seeded, v_comp, 1.0f);
-		}
+	if (m_batt_v_ocv_est <= 0.0f) {
+		// Seed before publishing the first usable sample of a new pack.
+		m_batt_v_ocv_est = batt_esr_display_voltage_step(&m_batt_esr, 0.0f, 1.0f);
 	}
 
 	const float v_slow_ref = (m_batt_esr.filter_valid && isfinite(m_batt_esr.v_slow) &&
@@ -3080,7 +3035,7 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 		.v_valid = m_batt_esr.v_valid,
 		.i_valid = m_batt_esr.i_valid,
 		.meas_valid = m_batt_esr.meas_valid,
-		.ocv_valid = m_batt_v_ocv_seeded && m_batt_esr.meas_valid && (r_selected_ohm > 0.0f),
+		.ocv_valid = m_batt_v_ocv_est > 0.0f && m_batt_esr.meas_valid && (r_selected_ohm > 0.0f),
 		.compensated = m_batt_esr.compensated,
 		.status_flags = m_batt_esr.status_flags,
 		.esr_updates = m_batt_esr.update_count,
@@ -3113,9 +3068,8 @@ static void run_timer_tasks(volatile motor_if_state_t *motor) {
 			motor->m_input_voltage_filtered_slower = ema_next(motor->m_input_voltage_filtered_slower, v_filt_now, voltage_fc);
 		}
 	}
-	if (is_motor_1 && m_batt_esr.meas_valid) {
-		batt_esr_voltage_estimate_step(&m_batt_v_ocv_est, &m_batt_v_ocv_seeded,
-				m_batt_v_comp_last, voltage_fc);
+	if (is_motor_1 && m_batt_esr.v_valid) {
+		m_batt_v_ocv_est = batt_esr_display_voltage_step(&m_batt_esr, m_batt_v_ocv_est, voltage_fc);
 	}
 
 	// Update backup data (for motor 1 only)
