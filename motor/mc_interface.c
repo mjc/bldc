@@ -546,24 +546,14 @@ static void batt_ctrl_sync_conf_mtx_locked(BATTERY_TYPE batt_type, int cells,
 	m_batt_tel.batt_ah = next.batt_ah;
 	m_batt_tel.coulomb_ah_usable = batt_soc_usable_ah(next.batt_type, next.batt_ah);
 	if (batt_pack_changed) {
-		const float v_raw = m_motor_1.m_input_voltage_filtered;
-		if (isfinite(v_raw) && v_raw > 0.0f) {
-			m_motor_1.m_input_voltage_filtered_slower = v_raw;
-#ifdef HW_HAS_DUAL_MOTORS
-			m_motor_2.m_input_voltage_filtered_slower = v_raw;
-#endif
-			m_batt_v_comp_last = v_raw;
-			m_batt_v_ocv_est = v_raw;
-			m_batt_v_ocv_seeded = true;
-			m_batt_tel.v_in = v_raw;
-			m_batt_tel.v_term_filt = v_raw;
-			m_batt_tel.v_comp = v_raw;
-			m_batt_tel.v_ocv_est = v_raw;
-			m_batt_tel.v_valid = true;
-		} else {
-			m_batt_tel.v_comp = m_batt_tel.v_in;
-			m_batt_tel.v_ocv_est = m_batt_tel.v_term_filt;
-		}
+		m_batt_tel.v_in = 0.0f;
+		m_batt_tel.v_term_filt = 0.0f;
+		m_batt_tel.v_comp = 0.0f;
+		m_batt_tel.v_ocv_est = 0.0f;
+		m_batt_tel.i_batt_tot = 0.0f;
+		m_batt_tel.v_valid = false;
+		m_batt_tel.i_valid = false;
+		m_batt_tel.meas_valid = false;
 		m_batt_tel.r_learned_ohm = 0.0f;
 		m_batt_tel.r_selected_ohm = 0.0f;
 		m_batt_tel.r_uncertainty_proxy_ohm = 0.0f;
@@ -577,9 +567,8 @@ static void batt_ctrl_sync_conf_mtx_locked(BATTERY_TYPE batt_type, int cells,
 		m_batt_tel.ocv_valid = false;
 		m_batt_tel.compensated = false;
 		m_batt_tel.esr_updates = 0;
-		m_batt_tel.status_flags = m_batt_tel.v_valid ?
-				(BATT_ESR_STATUS_MEAS_VALID | BATT_ESR_STATUS_LOW_EXCITATION) :
-				BATT_ESR_STATUS_INVALID_VOLTAGE;
+		m_batt_tel.status_flags = BATT_ESR_STATUS_INVALID_VOLTAGE |
+				BATT_ESR_STATUS_INVALID_CURRENT | BATT_ESR_STATUS_LOW_EXCITATION;
 		m_batt_tel.coulomb_initialized = false;
 		m_batt_tel.coulomb_soc = 0.0f;
 		m_batt_tel.coulomb_ah_left = 0.0f;
