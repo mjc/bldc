@@ -137,6 +137,7 @@ void batt_esr_notify_discontinuity(batt_esr_state_t *st) {
 	}
 	st->filter_valid = false;
 	st->x2_env = 0.0f;
+	st->holdoff_s = BATT_ESR_TAU_SLOW_S * 0.5f;
 }
 
 void batt_esr_set_override(batt_esr_state_t *st, bool enable, float r_ohm) {
@@ -253,10 +254,13 @@ float batt_esr_compensate(const batt_esr_state_t *st, float v_in, float i_batt) 
 	return compensate_with_ref(st, v_in, i_batt, voltage_ref_baseline(st, v_in), NULL, NULL);
 }
 
-static bool update_ewls_stats(batt_esr_state_t *st, float v_in, float i_batt, float dt) {
-	const float af = exact_alpha(BATT_ESR_TAU_FAST_S, dt);
-	const float as = exact_alpha(BATT_ESR_TAU_SLOW_S, dt);
-	const float a_env = exact_alpha(BATT_ESR_ENV_TAU_S, dt);
+static bool update_ewls_stats(batt_esr_state_t *st, float v_in, float i_batt, float dt,
+		bool can_mode) {
+	const float tau_fast = can_mode ? BATT_ESR_CAN_TAU_FAST_S : BATT_ESR_TAU_FAST_S;
+	const float tau_slow = can_mode ? BATT_ESR_CAN_TAU_SLOW_S : BATT_ESR_TAU_SLOW_S;
+	const float af = exact_alpha(tau_fast, dt);
+	const float as = exact_alpha(tau_slow, dt);
+	const float a_env = exact_alpha(can_mode ? (2.0f * tau_fast) : BATT_ESR_ENV_TAU_S, dt);
 
 	st->v_fast += af * (v_in - st->v_fast);
 	st->v_slow += as * (v_in - st->v_slow);
@@ -325,7 +329,7 @@ static bool update_ewls_stats(batt_esr_state_t *st, float v_in, float i_batt, fl
 	}
 
 	// Fit-derived uncertainty proxy: heuristic slow-filter autocorrelation DOF (not calibrated for SOP bounds).
-	float dof = st->w_ex / BATT_ESR_TAU_SLOW_S - 1.0f;
+	float dof = st->w_ex / tau_slow - 1.0f;
 	if (dof < 1.0f) {
 		dof = 1.0f;
 	}
@@ -358,7 +362,7 @@ static bool update_ewls_stats(batt_esr_state_t *st, float v_in, float i_batt, fl
 	return true;
 }
 
-float batt_esr_step(batt_esr_state_t *st, float v_in, float i_batt, float dt) {
+float batt_esr_step_can(batt_esr_state_t *st, float v_in, float i_batt, float dt, bool can_mode) {
 	const bool v_valid = isfinite(v_in) && v_in > 0.0f;
 	if (!st) {
 		return v_valid ? v_in : 0.0f;
@@ -389,8 +393,14 @@ float batt_esr_step(batt_esr_state_t *st, float v_in, float i_batt, float dt) {
 		if (v_valid && i_valid) {
 			event_flags |= BATT_ESR_STATUS_DISCONTINUITY;
 		}
-	} else if (!st->filter_valid || dt > BATT_ESR_DT_MAX_S) {
-		if (dt > BATT_ESR_DT_MAX_S) {
+	} else if (!st->filter_valid || dt > BATT_ESR_DT_MAX_S || st->holdoff_s > 0.0f) {
+		if (st->holdoff_s > 0.0f) {
+			st->holdoff_s -= dt;
+			if (st->holdoff_s < 0.0f) {
+				st->holdoff_s = 0.0f;
+			}
+			event_flags |= BATT_ESR_STATUS_DISCONTINUITY;
+		} else if (dt > BATT_ESR_DT_MAX_S) {
 			event_flags |= BATT_ESR_STATUS_DISCONTINUITY;
 		}
 		st->low_excitation = true;
@@ -400,7 +410,7 @@ float batt_esr_step(batt_esr_state_t *st, float v_in, float i_batt, float dt) {
 		st->i_slow = i_batt;
 		st->x2_env = 0.0f;
 		st->filter_valid = true;
-	} else if (!update_ewls_stats(st, v_in, i_batt, dt)) {
+	} else if (!update_ewls_stats(st, v_in, i_batt, dt, can_mode)) {
 		sample_ok = false;
 		event_flags |= BATT_ESR_STATUS_DISCONTINUITY;
 	}
@@ -417,4 +427,8 @@ float batt_esr_step(batt_esr_state_t *st, float v_in, float i_batt, float dt) {
 
 	st->status_flags = build_status_flags(st, event_flags);
 	return st->v_comp;
+}
+
+float batt_esr_step(batt_esr_state_t *st, float v_in, float i_batt, float dt) {
+	return batt_esr_step_can(st, v_in, i_batt, dt, false);
 }

@@ -27,6 +27,9 @@
 // attenuating switching/sensor ripple (< tau_fast) and slow OCV/diffusion drift (> tau_slow).
 #define BATT_ESR_TAU_FAST_S			0.08f
 #define BATT_ESR_TAU_SLOW_S			1.20f
+// Slower matched band-pass constants [s] accommodating asynchronous CAN peer latency.
+#define BATT_ESR_CAN_TAU_FAST_S		0.40f
+#define BATT_ESR_CAN_TAU_SLOW_S		2.00f
 // Fast envelope constant [s] bridging brief zero-crossings without multi-second dead-calm tails.
 #define BATT_ESR_ENV_TAU_S			(2.0f * BATT_ESR_TAU_FAST_S)
 // Timing gap threshold [s] above which a step is rejected as a discontinuity (> 5 * tau_fast).
@@ -94,6 +97,7 @@ typedef struct {
 	float w_ex;
 	// Elapsed time since the last accepted fit in milliseconds, saturating after ~49 days.
 	uint32_t time_since_fit_ms;
+	float holdoff_s;
 
 	// Effective resistance [Ohm], uncalibrated fit-derived uncertainty proxy (not a
 	// validated confidence/SOP bound), uncentered fit R^2, manual override, and output.
@@ -118,5 +122,6 @@ float batt_esr_get_time_since_fit_s(const batt_esr_state_t *st);
 void batt_esr_voltage_estimate_step(float *estimate, bool *seeded, float voltage, float alpha);
 float batt_esr_compensate(const batt_esr_state_t *st, float v_in, float i_batt);
 float batt_esr_step(batt_esr_state_t *st, float v_in, float i_batt, float dt);
+float batt_esr_step_can(batt_esr_state_t *st, float v_in, float i_batt, float dt, bool can_mode);
 
 #endif /* BATT_ESR_H_ */
