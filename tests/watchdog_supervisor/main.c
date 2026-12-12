@@ -50,6 +50,9 @@ static size_t g_num_threads;
 
 static uint32_t g_brake_calls;
 static uint32_t g_ignore_calls;
+static bool g_check_publish_ordering;
+static systime_t g_expected_unpublished_ts;
+static uint32_t g_ordering_checks;
 static bool g_step_timeout_via_jmp;
 static jmp_buf g_timeout_jmp;
 
@@ -92,6 +95,9 @@ static void reset_env(systime_t start_tick) {
 
 	g_brake_calls = 0;
 	g_ignore_calls = 0;
+	g_check_publish_ordering = false;
+	g_expected_unpublished_ts = 0;
+	g_ordering_checks = 0;
 	g_step_timeout_via_jmp = false;
 	g_inject_isr_on_time_read = false;
 	g_inject_isr_advance = 0;
@@ -111,6 +117,7 @@ mock_iwdg_regs_t *mock_iwdg_access(void) {
 		g_iwdg_sr_clear_after--;
 		if (g_iwdg_sr_clear_after == 0) {
 			mock_iwdg_regs.SR = 0;
+			g_iwdg_reconfiguring = false;
 		}
 	}
 	return &mock_iwdg_regs;
@@ -120,16 +127,24 @@ int palReadPad(int port, int pin) { (void)port; (void)pin; return 1; }
 float ADC_VOLTS(int ind) { (void)ind; return 0.0f; }
 
 systime_t chVTGetSystemTimeX(void) {
+	systime_t ret = g_now;
 	if (g_inject_isr_on_time_read) {
 		g_inject_isr_on_time_read = false;
 		g_now += g_inject_isr_advance;
 		timeout_feed_WDT(g_inject_isr_channel);
 	}
-	return g_now;
+	return ret;
 }
 
 void chSysLock(void) { CHECK(g_sys_locked == 0); g_sys_locked = 1; }
-void chSysUnlock(void) { CHECK(g_sys_locked == 1); g_sys_locked = 0; }
+void chSysUnlock(void) {
+	CHECK(g_sys_locked == 1);
+	g_sys_locked = 0;
+	if (g_check_publish_ordering && (mock_exti_regs.IMR & EXTI_Line16) != 0) {
+		CHECK(timeout_thread_timestamp == g_expected_unpublished_ts);
+		g_ordering_checks++;
+	}
+}
 syssts_t chSysGetStatusAndLockX(void) {
 	syssts_t prev = (syssts_t)g_sys_locked;
 	g_sys_locked = 1;
@@ -179,7 +194,9 @@ void IWDG_SetPrescaler(uint8_t prescaler) {
 		mock_iwdg_regs.SR = g_iwdg_sr_post_write_mask;
 		g_iwdg_sr_clear_after = g_iwdg_sr_post_write_clear_after;
 	}
-	g_iwdg_reconfiguring = false;
+	if (mock_iwdg_regs.SR == 0) {
+		g_iwdg_reconfiguring = false;
+	}
 }
 
 void IWDG_SetReload(uint16_t reload) { g_iwdg_reload = reload; }
@@ -203,8 +220,22 @@ void SHUTDOWN_SET_SAMPLING_DISABLED(bool disabled) {
 void mc_interface_release_motor_override(void) {}
 void mc_interface_unlock(void) {}
 void mc_interface_select_motor_thread(int motor) { (void)motor; }
-void mc_interface_set_brake_current(float current) { (void)current; g_brake_calls++; }
-void mc_interface_ignore_input_both(int time_ms) { (void)time_ms; g_ignore_calls++; }
+void mc_interface_set_brake_current(float current) {
+	(void)current;
+	if (g_check_publish_ordering) {
+		CHECK(timeout_thread_timestamp == g_expected_unpublished_ts);
+		g_ordering_checks++;
+	}
+	g_brake_calls++;
+}
+void mc_interface_ignore_input_both(int time_ms) {
+	(void)time_ms;
+	if (g_check_publish_ordering) {
+		CHECK(timeout_thread_timestamp == g_expected_unpublished_ts);
+		g_ordering_checks++;
+	}
+	g_ignore_calls++;
+}
 
 static void run_one_timeout_iteration(void) {
 	g_step_timeout_via_jmp = true;
@@ -327,18 +358,41 @@ static void test_timeout_thread_completion_ordering(void) {
 	g_now += MS2ST(15);
 	mock_exti_regs.IMR = 0;
 	systime_t before = timeout_thread_timestamp;
+	g_check_publish_ordering = true;
+	g_expected_unpublished_ts = before;
+	g_ordering_checks = 0;
 	run_one_timeout_iteration();
+	g_check_publish_ordering = false;
 	CHECK(timeout_has_timeout());
 	CHECK(g_brake_calls == 2);
 	CHECK((mock_exti_regs.IMR & EXTI_Line16) != 0);
+	// 2 brake calls + 1 PVD unlock must all observe the pre-iteration timestamp.
+	CHECK(g_ordering_checks == 3);
 	CHECK(timeout_thread_timestamp == g_now && timeout_thread_timestamp != before);
 
-	// Kill switch triggers ignore_input_both without setting has_timeout.
-	timeout_set_kill_sw_ext(true);
-	g_now += MS2ST(10);
+	// Clear timeout state first so the kill-switch check proves has_timeout stays false.
+	timeout_reset();
+	g_now += MS2ST(5);
 	run_one_timeout_iteration();
+	CHECK(!timeout_has_timeout());
+
+	// Kill switch triggers ignore_input_both without setting has_timeout, and
+	// publishes timeout_thread_timestamp only after braking, ignore_input_both, and PVD re-arm.
+	timeout_set_kill_sw_ext(true);
+	g_now += MS2ST(5);
+	mock_exti_regs.IMR = 0;
+	before = timeout_thread_timestamp;
+	g_check_publish_ordering = true;
+	g_expected_unpublished_ts = before;
+	g_ordering_checks = 0;
+	run_one_timeout_iteration();
+	g_check_publish_ordering = false;
+	CHECK(!timeout_has_timeout());
 	CHECK(timeout_kill_sw_active());
 	CHECK(g_ignore_calls == 1);
+	// 2 brake calls + 1 ignore_input_both + 1 PVD unlock before publication.
+	CHECK(g_ordering_checks == 4);
+	CHECK(timeout_thread_timestamp == g_now && timeout_thread_timestamp != before);
 }
 
 static void test_wraparound_bounds_and_isr_preemption(void) {
@@ -357,6 +411,8 @@ static void test_wraparound_bounds_and_isr_preemption(void) {
 	}
 
 	// ISR preempting between timestamp load and chVTGetSystemTimeX must not underflow.
+	// Returning the pre-ISR tick while the injected ISR advances g_now and feeds
+	// also catches any regression that reads now before loading last.
 	reset_env(MS2ST(5));
 	timeout_init();
 	g_now += MS2ST(5);
@@ -364,6 +420,7 @@ static void test_wraparound_bounds_and_isr_preemption(void) {
 	g_inject_isr_advance = MS2ST(2);
 	g_inject_isr_channel = THREAD_MCPWM;
 	CHECK(wdt_supervisor_check_and_kick());
+	CHECK(!g_inject_isr_on_time_read);
 }
 
 static void test_sleep_overrun_resync(void) {
@@ -394,11 +451,16 @@ static void test_slow_mode_idempotence_and_locking(void) {
 	CHECK(g_iwdg_kicks == kicks_before);
 	CHECK(!wdt_recovering);
 
-	// Unlocked caller entering and leaving slow mode.
+	// Unlocked caller entering and leaving slow mode, exercising multi-poll
+	// post-write PVU/RVU clearing with zero kicks during register reconfig.
+	g_iwdg_sr_post_write_mask = IWDG_SR_PVU | IWDG_SR_RVU;
+	g_iwdg_sr_post_write_clear_after = 3;
+	kicks_before = g_iwdg_kicks;
 	timeout_configure_IWDT_slowest();
 	CHECK(wdt_iwdg_slow);
 	CHECK(g_iwdg_prescaler == IWDG_Prescaler_256);
 	CHECK(g_iwdg_reload == 4000);
+	CHECK(g_iwdg_kicks == kicks_before + 2);
 	CHECK(g_sampling_disabled);
 	CHECK(!g_sampling_changed_while_locked);
 	CHECK(!g_iwdg_kick_during_reconfig);
@@ -409,8 +471,24 @@ static void test_slow_mode_idempotence_and_locking(void) {
 	timeout_configure_IWDT_slowest();
 	CHECK(g_iwdg_kicks == kicks_after_slow);
 
+	// Unlocked restore clears sampling outside the inner critical section.
+	kicks_before = g_iwdg_kicks;
+	timeout_configure_IWDT();
+	CHECK(!wdt_iwdg_slow);
+	CHECK(g_iwdg_prescaler == IWDG_Prescaler_4);
+	CHECK(g_iwdg_reload == 140);
+	CHECK(g_iwdg_kicks == kicks_before + 2);
+	CHECK(!g_sampling_disabled);
+	CHECK(!g_sampling_changed_while_locked);
+	CHECK(!g_iwdg_kick_during_reconfig);
+	CHECK(g_sys_locked == 0);
+	CHECK(wdt_recovering);
+
 	// Already-locked caller (conf_general/flash_helper pattern) preserves lock state.
 	g_sys_locked = 1;
+	timeout_configure_IWDT_slowest();
+	CHECK(g_sys_locked == 1);
+	CHECK(wdt_iwdg_slow);
 	timeout_configure_IWDT();
 	CHECK(g_sys_locked == 1);
 	g_sys_locked = 0;
@@ -431,36 +509,66 @@ static void test_burst_recovery_and_unpaired_diagnostic(void) {
 	timeout_configure_IWDT();
 	CHECK(wdt_recovering);
 
-	// Partial recovery: MCPWM checks in at +2 ms; CAN/timeout still within grace.
-	g_now += MS2ST(2);
-	timeout_feed_WDT(THREAD_MCPWM);
-	CHECK(wdt_supervisor_check_and_kick());
-	CHECK(wdt_recovering);
-
-	// Consecutive writes (e.g. 80-word EEPROM burst) must NOT reset the recovery window.
+	// Partial recovery: MCPWM and CAN check in while timeout_thread stays stalled.
+	// Consecutive writes while within timeout_thread's 20 ms recovery grace must
+	// share the original recovery start without renewing it.
 	systime_t orig_recovery_start = wdt_recovery_start;
-	for (int w = 0; w < 80; w++) {
+	for (uint32_t ms = 1; ms < 20; ms++) {
+		g_now = orig_recovery_start + MS2ST(ms);
+		timeout_feed_WDT(THREAD_MCPWM);
+#if CAN_ENABLE
+		timeout_feed_WDT(THREAD_CANBUS);
+#endif
 		timeout_configure_IWDT_slowest();
 		timeout_configure_IWDT();
 		CHECK(wdt_recovery_start == orig_recovery_start);
+		CHECK(g_halt_count == 0);
+		CHECK(wdt_supervisor_check_and_kick());
 	}
 
-	// Once timeout_thread passes its 20 ms grace without checking in, kicks stop.
+	// Once timeout_thread passes its 20 ms grace without checking in, both
+	// supervisor kicks and any further slow-mode attempts must fail closed with
+	// zero additional hardware reloads.
 	g_now = orig_recovery_start + WDT_DEADLINE_TIMEOUT;
 	timeout_feed_WDT(THREAD_MCPWM);
 #if CAN_ENABLE
 	timeout_feed_WDT(THREAD_CANBUS);
 #endif
+	uint32_t kicks_at_expiry = g_iwdg_kicks;
 	CHECK(!wdt_supervisor_check_and_kick());
+	timeout_configure_IWDT_slowest();
+	CHECK(g_halt_count == 1);
+	CHECK(g_last_halt_reason != NULL);
+	CHECK(!wdt_iwdg_slow);
+	CHECK(g_iwdg_kicks == kicks_at_expiry);
 	CHECK(wdt_recovering);
 
-	// Genuine progress completes recovery and clears wdt_recovering.
+	// Genuine progress completes recovery and allows subsequent writes with a fresh window.
+	g_halt_count = 0;
 	run_one_timeout_iteration();
 	CHECK(wdt_supervisor_check_and_kick());
 	CHECK(!wdt_recovering);
 
+	// All channels progressing between two writes (before a supervisor tick runs)
+	// also clears recovery so the second write gets its own fresh window.
+	timeout_configure_IWDT_slowest();
+	g_now += MS2ST(50);
+	timeout_configure_IWDT();
+	CHECK(wdt_recovering);
+	systime_t first_recovery = wdt_recovery_start;
+	g_now += MS2ST(5);
+	feed_all_channels();
+	timeout_configure_IWDT_slowest();
+	CHECK(!wdt_recovering);
+	g_now += MS2ST(50);
+	timeout_configure_IWDT();
+	CHECK(wdt_recovering);
+	CHECK(wdt_recovery_start != first_recovery);
+
 	// 2. Unpaired slow-mode diagnostic (master doublepulse pattern): healthy channels
 	// continue getting freshness-gated reloads, while a stalled channel stops reloads.
+	g_now += MS2ST(2);
+	feed_all_channels();
 	timeout_configure_IWDT_slowest();
 	CHECK(wdt_iwdg_slow);
 	for (uint32_t ms = 1; ms <= 30; ms++) {
