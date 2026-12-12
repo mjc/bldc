@@ -23,6 +23,9 @@
 #include "conf_general.h"
 #include "hw.h"
 #include "datatypes.h"
+#if BATT_OCV_LEARN_ENABLE
+#include "batt_ocv_learn.h"
+#endif
 
 // Functions
 void mc_interface_init(bool reset_conf);
@@ -92,7 +95,90 @@ void mc_interface_sample_print_data(debug_sampling_mode mode, uint16_t len, uint
 		void(*reply_func)(unsigned char *data, unsigned int len));
 float mc_interface_temp_fet_filtered(void);
 float mc_interface_temp_motor_filtered(void);
+typedef enum {
+	MC_BATT_SOC_MODE_VOLTAGE = 0,
+	MC_BATT_SOC_MODE_ESR = 1,
+	MC_BATT_SOC_MODE_COULOMB = 2,
+} mc_batt_soc_mode_t;
+
+typedef struct {
+	float v_in;
+	float v_term_filt;
+	float v_comp;
+	float v_ocv_est;
+	float i_batt_tot;
+	float r_learned_ohm;
+	// Resistance selected for compensation before the voltage-compensation clamp.
+	float r_selected_ohm;
+	float r_uncertainty_proxy_ohm;
+	float r_sq;
+	float time_since_fit_s;
+	bool est_valid;
+	bool esr_override;
+	bool v_valid;
+	bool i_valid;
+	bool meas_valid;
+	// True when the OCV estimate is supported by a valid, unclamped ESR model.
+	bool ocv_valid;
+	bool compensated;
+	uint32_t status_flags;
+	uint32_t esr_updates;
+	float raw_level;
+	float level;
+	float wh_left;
+	int can_active_peers;
+	uint8_t can_peer_ids[10];
+	mc_batt_soc_mode_t mode;
+	bool coulomb_initialized;
+	float coulomb_soc;
+	float coulomb_ah_left;
+	float coulomb_ah_usable;
+	// Wh-weighted remaining energy fraction matching mc_interface_get_battery_level().
+	float coulomb_level;
+	float coulomb_wh_left;
+#if BATT_OCV_LEARN_ENABLE
+	bool ocv_enabled;
+	bool ocv_active;
+	bool ocv_pack_mismatch;
+	bool ocv_collecting;
+	bool ocv_rest_qualified;
+	bool ocv_unsaved;
+	float ocv_coverage;
+	float ocv_alpha;
+	float ocv_q_total_ah;
+	float ocv_q_usable_config_ah;
+	uint32_t ocv_updates;
+	uint32_t ocv_aborts;
+#endif
+} mc_batt_soc_status_t;
+
+// Returns Wh-weighted remaining energy fraction in [0, 1] across all modes.
 float mc_interface_get_battery_level(float *wh_left);
+float mc_interface_get_battery_wh_tot(void);
+void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out);
+void mc_interface_batt_esr_reset(void);
+float mc_interface_batt_esr_set_override(bool enable, float r_ohm);
+bool mc_interface_batt_conf_is_owner(void);
+void mc_interface_refresh_batt_conf(void);
+void mc_interface_batt_soc_set_mode(mc_batt_soc_mode_t mode);
+mc_batt_soc_mode_t mc_interface_batt_soc_get_mode(void);
+void mc_interface_batt_soc_reset(void);
+// Override Coulomb Ah charge fraction (in [0, 1]).
+bool mc_interface_batt_soc_set_soc(float soc);
+#if BATT_OCV_LEARN_ENABLE
+typedef enum {
+	MC_BATT_OCV_SAVE_OK = 0,
+	MC_BATT_OCV_SAVE_MOTOR_ACTIVE,
+	MC_BATT_OCV_SAVE_FAILED,
+} mc_batt_ocv_save_res_t;
+
+void mc_interface_batt_ocv_set_enabled(bool enable);
+bool mc_interface_batt_ocv_get_enabled(void);
+void mc_interface_batt_ocv_reset(void);
+bool mc_interface_batt_ocv_get_curve_snapshot(batt_ocv_curve_t *out);
+mc_batt_ocv_save_res_t mc_interface_batt_ocv_save(void);
+void mc_interface_batt_ocv_poll_persist(void);
+#endif
 float mc_interface_get_speed(void);
 float mc_interface_get_distance(void);
 float mc_interface_get_distance_abs(void);
@@ -114,6 +200,7 @@ void mc_interface_override_temp_motor(float temp);
 void mc_interface_ignore_input_both(int time_ms);
 void mc_interface_release_motor_override_both(void);
 bool mc_interface_wait_for_motor_release_both(float timeout);
+bool mc_interface_is_motor_idle_for_flash(void);
 
 // Statistics
 float mc_interface_stat_speed_avg(void);

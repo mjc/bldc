@@ -71,6 +71,12 @@ __attribute__((section(".libif"))) static volatile union {
 	char pad[2048];
 } cif;
 
+_Static_assert(sizeof(vesc_c_if) <= sizeof(cif.pad),
+		"vesc_c_if exceeds 2048-byte .libif region");
+_Static_assert(offsetof(vesc_c_if, store_eeprom_vars) ==
+		offsetof(vesc_c_if, foc_set_fw_override) + sizeof(((vesc_c_if *)0)->foc_set_fw_override),
+		"store_eeprom_vars must be appended at the end of vesc_c_if");
+
 static thread_t* lib_running_threads[20];
 static size_t lib_running_threads_cnt = 0;
 
@@ -518,8 +524,12 @@ static int lib_get_cfg_int(CFG_PARAM p) {
 
 static bool lib_set_cfg_float(CFG_PARAM p, float value) {
 	bool res = false;
+	if (p == CFG_PARAM_si_battery_ah && !mc_interface_batt_conf_is_owner()) {
+		return false;
+	}
 
 	mc_configuration *mcconf = (mc_configuration*)mc_interface_get_configuration();
+	mc_configuration *mcconf_copy = NULL;
 	int changed_mc = 0;
 
 	app_configuration *appconf = mempools_alloc_appconf();
@@ -568,7 +578,14 @@ static bool lib_set_cfg_float(CFG_PARAM p, float value) {
 
 		case CFG_PARAM_si_gear_ratio: mcconf->si_gear_ratio = value; changed_mc = 1; res = true; break;
 		case CFG_PARAM_si_wheel_diameter: mcconf->si_wheel_diameter = value; changed_mc = 1; res = true; break;
-		case CFG_PARAM_si_battery_ah: mcconf->si_battery_ah = value; changed_mc = 1; res = true; break;
+		case CFG_PARAM_si_battery_ah:
+			mcconf_copy = mempools_alloc_mcconf();
+			*mcconf_copy = *mcconf;
+			mcconf_copy->si_battery_ah = value;
+			mcconf = mcconf_copy;
+			changed_mc = 2;
+			res = true;
+			break;
 		case CFG_PARAM_si_motor_nl_current: mcconf->si_motor_nl_current = value; changed_mc = 1; res = true; break;
 
 		case CFG_PARAM_foc_motor_r: mcconf->foc_motor_r = value; changed_mc = 1; res = true; break;
@@ -579,6 +596,12 @@ static bool lib_set_cfg_float(CFG_PARAM p, float value) {
 
 	if (changed_mc > 0) {
 		commands_apply_mcconf_hw_limits(mcconf);
+		if (changed_mc == 2) {
+			mc_interface_set_configuration(mcconf);
+			mempools_free_mcconf(mcconf_copy);
+		} else {
+			mc_interface_refresh_batt_conf();
+		}
 	}
 
 	if (changed_app > 0) {
@@ -593,8 +616,13 @@ static bool lib_set_cfg_float(CFG_PARAM p, float value) {
 
 static bool lib_set_cfg_int(CFG_PARAM p, int value) {
 	bool res = false;
+	if ((p == CFG_PARAM_si_battery_type || p == CFG_PARAM_si_battery_cells) &&
+			!mc_interface_batt_conf_is_owner()) {
+		return false;
+	}
 
 	mc_configuration *mcconf = (mc_configuration*)mc_interface_get_configuration();
+	mc_configuration *mcconf_copy = NULL;
 	int changed_mc = 0;
 
 	app_configuration *appconf = mempools_alloc_appconf();
@@ -609,13 +637,33 @@ static bool lib_set_cfg_int(CFG_PARAM p, int value) {
 	case CFG_PARAM_app_shutdown_mode: appconf->shutdown_mode = value; changed_app = 1; res = true; break;
 
 	case CFG_PARAM_si_motor_poles: mcconf->si_motor_poles = value; changed_mc = 1; res = true; break;
-	case CFG_PARAM_si_battery_type: mcconf->si_battery_type = value; changed_mc = 1; res = true; break;
-	case CFG_PARAM_si_battery_cells: mcconf->si_battery_cells = value; changed_mc = 1; res = true; break;
+	case CFG_PARAM_si_battery_type:
+		mcconf_copy = mempools_alloc_mcconf();
+		*mcconf_copy = *mcconf;
+		mcconf_copy->si_battery_type = value;
+		mcconf = mcconf_copy;
+		changed_mc = 2;
+		res = true;
+		break;
+	case CFG_PARAM_si_battery_cells:
+		mcconf_copy = mempools_alloc_mcconf();
+		*mcconf_copy = *mcconf;
+		mcconf_copy->si_battery_cells = value;
+		mcconf = mcconf_copy;
+		changed_mc = 2;
+		res = true;
+		break;
 	default: break;
 	}
 
 	if (changed_mc > 0) {
 		commands_apply_mcconf_hw_limits(mcconf);
+		if (changed_mc == 2) {
+			mc_interface_set_configuration(mcconf);
+			mempools_free_mcconf(mcconf_copy);
+		} else {
+			mc_interface_refresh_batt_conf();
+		}
 	}
 
 	if (changed_app > 0) {
@@ -1077,6 +1125,9 @@ lbm_value ext_load_native_lib(lbm_value *args, lbm_uint argn) {
 
 		// 7.00
 		cif.cif.foc_set_fw_override = mcpwm_foc_set_fw_override;
+
+		// Bulk custom EEPROM extension
+		cif.cif.store_eeprom_vars = conf_general_store_eeprom_vars_custom;
 
 		lib_init_done = true;
 	}
