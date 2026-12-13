@@ -108,6 +108,11 @@ typedef struct {
 	bool ocv_valid;
 	bool compensated;
 	bool coulomb_initialized;
+	bool ocv_enabled;
+	bool ocv_active;
+	bool ocv_collecting;
+	bool ocv_rest_qualified;
+	bool ocv_unsaved;
 	float v_in;
 	float v_term_filt;
 	float v_comp;
@@ -132,7 +137,16 @@ typedef struct {
 	float coulomb_ah_usable;
 	float coulomb_level;
 	float coulomb_wh_left;
+	float ocv_coverage;
+	float ocv_q_total_ah;
+	uint32_t ocv_updates;
 } mc_batt_soc_status_t;
+
+typedef enum {
+	MC_BATT_OCV_SAVE_OK = 0,
+	MC_BATT_OCV_SAVE_MOTOR_ACTIVE,
+	MC_BATT_OCV_SAVE_FAILED,
+} mc_batt_ocv_save_res_t;
 
 float mc_interface_get_battery_level(float *wh_left);
 float mc_interface_get_battery_wh_tot(void);
@@ -145,6 +159,10 @@ void mc_interface_batt_soc_reset(void);
 bool mc_interface_batt_soc_set_soc(float soc);
 void mc_interface_batt_poll_persist(void);
 bool mc_interface_is_motor_idle_for_flash(void);
+bool mc_interface_batt_ocv_set_enabled(bool enable);
+bool mc_interface_batt_ocv_get_enabled(void);
+void mc_interface_batt_ocv_reset(void);
+mc_batt_ocv_save_res_t mc_interface_batt_ocv_save(void);
 void mc_interface_refresh_batt_conf(void);
 bool mc_interface_batt_conf_is_owner(void);
 float mc_interface_get_speed(void);

@@ -21,7 +21,7 @@ void mc_batt_step_100hz(volatile float *v_filtered,
 #ifdef HW_HAS_DUAL_MOTORS
 		volatile float *i_filtered_2, volatile uint8_t *batt_isr_bad_2,
 #endif
-		volatile float *v_filtered_slower);
+		volatile float *v_filtered_slower, bool fault_now);
 void mc_batt_display_voltage_update(float voltage_fc);
 
 void mc_interface_conf_mtx_lock(void);
