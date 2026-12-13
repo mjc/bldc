@@ -39,6 +39,7 @@
 #include "crc.h"
 #include "terminal.h"
 #include "firmware_metadata.h"
+#include "main.h"
 
 #include <string.h>
 #include <math.h>
@@ -53,6 +54,8 @@
 #define EEPROM_BASE_CUSTOM		4000
 #define EEPROM_BASE_MCCONF_2	5000
 #define EEPROM_BASE_BACKUP		6000
+#define EEPROM_BASE_BATT_SOC	6900
+#define EEPROM_BATT_SOC_MAGIC	0xB500U
 
 // Global variables
 uint16_t VirtAddVarTab[NB_OF_VAR];
@@ -95,6 +98,8 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
 	for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
 		VirtAddVarTab[ind++] = EEPROM_BASE_BACKUP + i;
 	}
+
+	VirtAddVarTab[ind++] = EEPROM_BASE_BATT_SOC;
 
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
@@ -517,6 +522,46 @@ __attribute__((section(".text2"))) bool conf_general_store_mc_configuration(mc_c
 	utils_sys_unlock_cnt();
 
 	return is_ok;
+}
+
+static bool eeprom_flash_run(bool (*fn)(void *), void *ctx, bool motors_active_check) {
+	utils_sys_lock_cnt();
+	if (motors_active_check && (!main_init_done() || !mc_interface_is_motor_idle_for_flash())) {
+		utils_sys_unlock_cnt();
+		return false;
+	}
+	timeout_configure_IWDT_slowest();
+	FLASH_Unlock();
+	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
+			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+	const bool is_ok = fn(ctx);
+	FLASH_Lock();
+	timeout_configure_IWDT();
+	utils_sys_unlock_cnt();
+	return is_ok;
+}
+
+static bool write_batt_soc_mode_cb(void *ctx) {
+	const uint8_t mode = *(const uint8_t *)ctx;
+	return EE_WriteVariable(EEPROM_BASE_BATT_SOC,
+			(uint16_t)(EEPROM_BATT_SOC_MAGIC | mode)) == FLASH_COMPLETE;
+}
+
+bool conf_general_read_eeprom_var_batt_soc_mode(uint8_t *mode_out) {
+	if (!mode_out) {
+		return false;
+	}
+	uint16_t val = 0;
+	if (EE_ReadVariable(EEPROM_BASE_BATT_SOC, &val) != 0 ||
+			(val & 0xFF00U) != EEPROM_BATT_SOC_MAGIC) {
+		return false;
+	}
+	*mode_out = (uint8_t)(val & 0xFFU);
+	return true;
+}
+
+bool conf_general_store_eeprom_var_batt_soc_mode(uint8_t mode, bool motors_active_check) {
+	return eeprom_flash_run(write_batt_soc_mode_cb, &mode, motors_active_check);
 }
 
 __attribute__((section(".text2"))) bool conf_general_detect_motor_param(float current, float min_rpm, float low_duty,

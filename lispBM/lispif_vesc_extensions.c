@@ -2350,6 +2350,40 @@ static lbm_value ext_get_batt(lbm_value *args, lbm_uint argn) {
 	return lbm_enc_float(mc_interface_get_battery_level(0));
 }
 
+static lbm_value ext_set_batt_soc_mode(lbm_value *args, lbm_uint argn) {
+	LBM_CHECK_ARGN_NUMBER(1);
+	float m = lbm_dec_as_float(args[0]);
+	int mi = (int)m;
+	if (!isfinite(m) || (float)mi != m || mi < MC_BATT_SOC_MODE_VOLTAGE || mi > MC_BATT_SOC_MODE_COULOMB) {
+		return ENC_SYM_EERROR;
+	}
+	mc_interface_batt_soc_set_mode((mc_batt_soc_mode_t)mi);
+	return ENC_SYM_TRUE;
+}
+
+static lbm_value ext_get_batt_soc_mode(lbm_value *args, lbm_uint argn) {
+	(void)args;
+	return (argn == 0) ? lbm_enc_i((int)mc_interface_batt_soc_get_mode()) : ENC_SYM_EERROR;
+}
+
+static lbm_value ext_batt_soc_reset(lbm_value *args, lbm_uint argn) {
+	(void)args;
+	if (argn != 0) {
+		return ENC_SYM_EERROR;
+	}
+	mc_interface_batt_soc_reset();
+	return ENC_SYM_TRUE;
+}
+
+static lbm_value ext_batt_soc_set(lbm_value *args, lbm_uint argn) {
+	LBM_CHECK_ARGN_NUMBER(1);
+	float soc = lbm_dec_as_float(args[0]);
+	if (!isfinite(soc) || soc < 0.0f || soc > 1.0f) {
+		return ENC_SYM_EERROR;
+	}
+	return mc_interface_batt_soc_set_soc(soc) ? ENC_SYM_TRUE : ENC_SYM_EERROR;
+}
+
 static lbm_value ext_get_fault(lbm_value *args, lbm_uint argn) {
 	(void)args; (void)argn;
 	return lbm_enc_i(mc_interface_get_fault());
@@ -6869,6 +6903,10 @@ void lispif_load_vesc_extensions(bool main_found) {
 		lbm_add_extension("get-dist", ext_get_dist);
 		lbm_add_extension("get-dist-abs", ext_get_dist_abs);
 		lbm_add_extension("get-batt", ext_get_batt);
+		lbm_add_extension("set-batt-soc-mode", ext_set_batt_soc_mode);
+		lbm_add_extension("get-batt-soc-mode", ext_get_batt_soc_mode);
+		lbm_add_extension("batt-soc-reset", ext_batt_soc_reset);
+		lbm_add_extension("batt-soc-set", ext_batt_soc_set);
 		lbm_add_extension("get-fault", ext_get_fault);
 		lbm_add_extension("get-ah", ext_get_ah);
 		lbm_add_extension("get-wh", ext_get_wh);
