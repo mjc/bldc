@@ -1,5 +1,7 @@
 #include "batt_esr.h"
+#include "batt_ocv.h"
 #include "batt_soc.h"
+#include "crc.h"
 #include "utils_math.h"
 #include <float.h>
 #include <math.h>
@@ -715,6 +717,410 @@ static void test_coulomb_integration_rest_and_charger(void) {
 	ASSERT_TRUE(chg.soc > 0.60f);
 }
 
+static void test_ocv_rest_drift_direction(float direction) {
+	const int cells = 15;
+	batt_ocv_state_t lrn;
+	batt_ocv_collect_t col;
+	ASSERT_TRUE(batt_ocv_init(&lrn, BATTERY_TYPE_LIION_3_0__4_2, cells, 6.0f));
+	batt_ocv_collect_reset(&col);
+	for (int k = 0; k < 200; k++) {
+		batt_ocv_collect_step(&col, &lrn, cells * 3.80f, cells * 3.80f, false, 0.0f, 0.0f, 0.5f, true, false);
+	}
+	ASSERT_TRUE(col.rest_qualified);
+
+	float v_cell = 3.80f;
+	bool drift_reset = false;
+	for (int k = 0; k < 100 && !drift_reset; k++) {
+		v_cell += direction * 0.0005f;
+		batt_ocv_collect_step(&col, &lrn, cells * v_cell, cells * v_cell, false, 0.0f, 0.0f, 0.5f, true, false);
+		drift_reset = col.rest_time_s == 0.0f && !col.rest_qualified;
+	}
+	ASSERT_TRUE(drift_reset);
+	ASSERT_NEAR(col.rest_time_s, 0.0f, 0.0f);
+	ASSERT_TRUE(!col.rest_qualified);
+
+	int stable_steps = 0;
+	bool requalified = false;
+	for (int k = 0; k < 400 && !requalified; k++) {
+		batt_ocv_collect_step(&col, &lrn, cells * v_cell, cells * v_cell, false, 0.0f, 0.0f, 0.5f, true, false);
+		if (col.rest_time_s == 0.0f) {
+			stable_steps = 0;
+		} else {
+			stable_steps++;
+	}
+		if (col.rest_qualified) {
+			ASSERT_TRUE(stable_steps >= (int)(BATT_OCV_REST_DWELL_S / 0.5f));
+			requalified = true;
+		}
+	}
+	ASSERT_TRUE(requalified);
+}
+
+static void test_ocv_learning_collector_and_eeprom(void) {
+	const int cells = 15;
+	const float ah_cfg = 6.0f;
+	batt_ocv_state_t lrn;
+	batt_ocv_collect_t col;
+	ASSERT_TRUE(batt_ocv_init(&lrn, BATTERY_TYPE_LIION_3_0__4_2, cells, ah_cfg));
+	batt_ocv_collect_reset(&col);
+
+	// Rest at 4.10 V/cell, discharge, and rest at 3.80 V/cell emits a learned update.
+	for (int k = 0; k < 200; k++) {
+		batt_ocv_collect_step(&col, &lrn, cells * 4.10f, cells * 4.10f, false, 0.0f, 0.0f, 0.5f, true, false);
+	}
+	ASSERT_TRUE(col.rest_qualified && col.has_anchor);
+	for (int k = 0; k < 720; k++) {
+		batt_ocv_collect_step(&col, &lrn, cells * 3.70f, cells * 3.70f, false, 18.0f,
+				(18.0f * 0.5f) / 3600.0f, 0.5f, true, false);
+	}
+	for (int k = 0; k < 260; k++) {
+		batt_ocv_collect_step(&col, &lrn, cells * 3.80f, cells * 3.80f, false, 0.0f, 0.0f, 0.5f, true, false);
+	}
+	ASSERT_TRUE(lrn.update_count == 1U);
+	test_ocv_rest_drift_direction(1.0f);
+	test_ocv_rest_drift_direction(-1.0f);
+
+	// Observe intervals across the pack span to activate a curve with useful coverage.
+	ASSERT_TRUE(batt_ocv_observe(&lrn, 4.14f, 4.00f, 0.8f));
+	ASSERT_TRUE(batt_ocv_observe(&lrn, 4.00f, 3.84f, 0.9f));
+	ASSERT_TRUE(batt_ocv_observe(&lrn, 3.84f, 3.68f, 1.0f));
+	ASSERT_TRUE(batt_ocv_observe(&lrn, 3.68f, 3.50f, 1.0f));
+	ASSERT_TRUE(batt_ocv_observe(&lrn, 3.50f, 3.30f, 0.7f));
+	ASSERT_TRUE(batt_ocv_observe(&lrn, 3.45f, 3.22f, 0.55f));
+	ASSERT_TRUE(!batt_ocv_observe(&lrn, 3.45f, 3.22f, 5.0f));
+	ASSERT_TRUE(batt_ocv_observe(&lrn, 4.22f, 4.02f, 1.0f));
+	batt_ocv_curve_t curve;
+	const float cov = batt_ocv_export(&lrn, true, &curve);
+	ASSERT_TRUE(curve.valid && cov >= BATT_OCV_ACTIVE_MIN_COV);
+	ASSERT_TRUE(curve.q_cum[BATT_OCV_BINS - 1] == 65535U);
+	ASSERT_TRUE(curve.wh_cum[BATT_OCV_BINS - 1] == 65535U);
+
+	float soc = 0.0f, wl = 0.0f, wr = 0.0f;
+	ASSERT_TRUE(batt_ocv_eval_v(&curve, BATTERY_TYPE_LIION_3_0__4_2, cells,
+			3.20f, &soc, &wl, &wr));
+	ASSERT_NEAR(soc, 0.0f, 1e-6f);
+	ASSERT_NEAR(wl, 0.0f, 1e-6f);
+	ASSERT_NEAR(wr, 0.0f, 1e-6f);
+	ASSERT_TRUE(batt_ocv_eval_v(&curve, BATTERY_TYPE_LIION_3_0__4_2, cells,
+			4.20f, &soc, &wl, &wr));
+	ASSERT_NEAR(soc, 1.0f, 1e-6f);
+	ASSERT_NEAR(wl, 1.0f, 1e-6f);
+	ASSERT_NEAR(wr, batt_ocv_curve_wh_total(&curve), 0.01f);
+	ASSERT_TRUE(batt_ocv_eval_soc(&curve, BATTERY_TYPE_LIION_3_0__4_2, cells,
+			0.0f, 0.0f, &wl, &wr));
+	ASSERT_NEAR(wl, 0.0f, 1e-6f);
+	ASSERT_NEAR(wr, 0.0f, 1e-6f);
+	ASSERT_TRUE(batt_ocv_eval_soc(&curve, BATTERY_TYPE_LIION_3_0__4_2, cells,
+			1.0f, batt_ocv_curve_q_total(&curve), &wl, &wr));
+	ASSERT_NEAR(wl, 1.0f, 1e-6f);
+	ASSERT_NEAR(wr, batt_ocv_curve_wh_total(&curve), 0.01f);
+	for (int boundary = 2; boundary < BATT_OCV_BINS - 1; boundary += 4) {
+		const float q_scaled = (float)curve.q_cum[boundary] + 0.25f;
+		const float point_soc = q_scaled * (1.0f / 65535.0f);
+		int expected_i = 0;
+		const uint32_t q_ceil = (uint32_t)q_scaled + 1U;
+		while (expected_i < BATT_OCV_BINS - 1 &&
+				(uint32_t)curve.q_cum[expected_i] < q_ceil) expected_i++;
+		const uint16_t q_lo = expected_i > 0 ? curve.q_cum[expected_i - 1] : 0U;
+		const uint16_t wh_lo = expected_i > 0 ? curve.wh_cum[expected_i - 1] : 0U;
+		const uint16_t dq = curve.q_cum[expected_i] > q_lo ?
+				(uint16_t)(curve.q_cum[expected_i] - q_lo) : 0U;
+		const float frac = dq > 0U ? (q_scaled - (float)q_lo) / (float)dq : 0.0f;
+		float expected_wh = ((float)wh_lo + frac * (float)(curve.wh_cum[expected_i] - wh_lo)) /
+				65535.0f;
+		utils_truncate_number(&expected_wh, 0.0f, 1.0f);
+		ASSERT_TRUE(batt_ocv_eval_soc(&curve, BATTERY_TYPE_LIION_3_0__4_2, cells,
+				point_soc, -1.0f, &wl, NULL));
+		ASSERT_NEAR(wl, expected_wh, 1e-6f);
+	}
+
+	// Invalid total energy rejects both evaluators without changing any output.
+	batt_ocv_curve_t invalid_curve = curve;
+	invalid_curve.wh_cum[BATT_OCV_BINS - 1] = 0U;
+	float out_a = 11.0f, out_l = 22.0f, out_r = 33.0f;
+	ASSERT_TRUE(!batt_ocv_eval_v(&invalid_curve, BATTERY_TYPE_LIION_3_0__4_2,
+			cells, 3.80f, &out_a, &out_l, &out_r));
+	ASSERT_NEAR(out_a, 11.0f, 0.0f);
+	ASSERT_NEAR(out_l, 22.0f, 0.0f);
+	ASSERT_NEAR(out_r, 33.0f, 0.0f);
+	invalid_curve = curve;
+	invalid_curve.wh_total = 0.0f;
+	ASSERT_TRUE(!batt_ocv_eval_v(&invalid_curve, BATTERY_TYPE_LIION_3_0__4_2,
+			cells, 3.80f, NULL, NULL, NULL));
+	ASSERT_TRUE(!batt_ocv_eval_soc(&invalid_curve, BATTERY_TYPE_LIION_3_0__4_2,
+			cells, 0.5f, 1.0f, &out_l, &out_r));
+	ASSERT_NEAR(out_l, 22.0f, 0.0f);
+	ASSERT_NEAR(out_r, 33.0f, 0.0f);
+
+	ASSERT_TRUE(batt_ocv_eval_v(&curve, BATTERY_TYPE_LIION_3_0__4_2, cells,
+			3.85f, &soc, &wl, &wr));
+	float il = 0.0f, iw = 0.0f;
+	ASSERT_TRUE(batt_ocv_eval_soc(&curve, BATTERY_TYPE_LIION_3_0__4_2, cells,
+			soc, soc * batt_ocv_curve_q_total(&curve), &il, &iw));
+	ASSERT_NEAR(il, wl, 0.01f);
+	ASSERT_NEAR(iw, wr, 1.0f);
+	float full_wh = 0.0f;
+	ASSERT_TRUE(batt_ocv_eval_v(&curve, BATTERY_TYPE_LIION_3_0__4_2, cells,
+			4.20f, NULL, NULL, &full_wh));
+	float big_l = 0.0f, big_w = 0.0f;
+	ASSERT_TRUE(batt_ocv_eval_soc(&curve, BATTERY_TYPE_LIION_3_0__4_2, cells,
+			0.5f, 100.0f, &big_l, &big_w));
+	ASSERT_NEAR(big_l, 1.0f, 1e-4f);
+	ASSERT_NEAR(big_w, full_wh, 1.0f);
+
+	// A learned curve seeds and corrects the Coulomb estimate and level.
+	batt_ocv_curve_t shifted = curve;
+	float q_cum = 0.0f, wh_cum = 0.0f;
+	for (int i = 0; i < BATT_OCV_BINS; i++) {
+		const float q_eff = (i < 10) ? 0.1f : 0.6f;
+		const float b0 = BATT_OCV_LIION_VMIN + (float)i *
+				((BATT_OCV_LIION_VMAX - BATT_OCV_LIION_VMIN) / (float)BATT_OCV_BINS);
+		const float v_mid = (b0 + 0.5f *
+				((BATT_OCV_LIION_VMAX - BATT_OCV_LIION_VMIN) / (float)BATT_OCV_BINS)) *
+				(float)cells;
+		q_cum += q_eff;
+		wh_cum += q_eff * v_mid;
+		shifted.q_cum[i] = (uint16_t)lroundf((q_cum / 7.0f) * 65535.0f);
+		shifted.wh_cum[i] = (uint16_t)lroundf((wh_cum / (7.0f * cells * 3.7f)) * 65535.0f);
+	}
+	shifted.q_total = 7.0f;
+	shifted.wh_total = 7.0f * cells * 3.7f;
+	shifted.q_cum[BATT_OCV_BINS - 1] = 65535U;
+	shifted.wh_cum[BATT_OCV_BINS - 1] = 65535U;
+	const float v_test_cell = 3.70f;
+	float shift_soc = 0.0f, shift_vl = 0.0f, shift_vw = 0.0f;
+	ASSERT_TRUE(batt_ocv_eval_v(&shifted, BATTERY_TYPE_LIION_3_0__4_2, cells,
+			v_test_cell, &shift_soc, &shift_vl, &shift_vw));
+	const float stock_soc = batt_soc_ocv_to_soc(BATTERY_TYPE_LIION_3_0__4_2, v_test_cell);
+	ASSERT_TRUE(fabsf(shift_soc - stock_soc) > 0.15f);
+	batt_soc_state_t cs;
+	batt_soc_init(&cs);
+	for (int k = 0; k < 40; k++) {
+		batt_soc_step_curve(&cs, &shifted, BATTERY_TYPE_LIION_3_0__4_2,
+				cells, ah_cfg, cells * v_test_cell, 0.0f, 0.0f, 0.1f);
+	}
+	ASSERT_TRUE(cs.initialized);
+	ASSERT_NEAR(cs.soc, shift_soc, 0.01f);
+	batt_soc_set_soc(&cs, stock_soc);
+	for (int k = 0; k < 2000; k++) {
+		batt_soc_step_curve(&cs, &shifted, BATTERY_TYPE_LIION_3_0__4_2,
+				cells, ah_cfg, cells * v_test_cell, 0.0f, 0.0f, 0.1f);
+	}
+	ASSERT_NEAR(cs.soc, shift_soc, 0.02f);
+	float c_wh = 0.0f, v_wh = 0.0f;
+	const float c_lvl = batt_soc_get_level_curve(&shifted, &cs,
+			BATTERY_TYPE_LIION_3_0__4_2, cells, ah_cfg, cells * v_test_cell, &c_wh);
+	const float v_lvl = batt_soc_voltage_level_curve(&shifted,
+			BATTERY_TYPE_LIION_3_0__4_2, cells, ah_cfg, cells * v_test_cell, &v_wh);
+	ASSERT_NEAR(c_lvl, v_lvl, 0.03f);
+	ASSERT_NEAR(c_wh, v_wh, 8.0f);
+
+	// Mismatched curve and state arguments select the legacy voltage paths.
+	batt_ocv_curve_t mismatched = shifted;
+	mismatched.cells = (int16_t)(cells - 1);
+	batt_soc_state_t stock_state, mismatch_state;
+	batt_soc_init(&stock_state);
+	batt_soc_init(&mismatch_state);
+	for (int k = 0; k < 40; k++) {
+		batt_soc_step(&stock_state, BATTERY_TYPE_LIION_3_0__4_2, cells,
+				ah_cfg, cells * v_test_cell, 0.0f, 0.0f, 0.1f);
+		batt_soc_step_curve(&mismatch_state, &mismatched,
+				BATTERY_TYPE_LIION_3_0__4_2, cells, ah_cfg,
+				cells * v_test_cell, 0.0f, 0.0f, 0.1f);
+	}
+	ASSERT_NEAR(mismatch_state.soc, stock_state.soc, 1e-6f);
+	ASSERT_NEAR(mismatch_state.ah_left, stock_state.ah_left, 1e-6f);
+	float stock_v_wh = 0.0f, mismatch_v_wh = 0.0f;
+	const float stock_v_level = batt_soc_voltage_level(BATTERY_TYPE_LIION_3_0__4_2,
+			cells, ah_cfg, cells * v_test_cell, &stock_v_wh);
+	const float mismatch_v_level = batt_soc_voltage_level_curve(&mismatched,
+			BATTERY_TYPE_LIION_3_0__4_2, cells, ah_cfg,
+			cells * v_test_cell, &mismatch_v_wh);
+	ASSERT_NEAR(mismatch_v_level, stock_v_level, 1e-6f);
+	ASSERT_NEAR(mismatch_v_wh, stock_v_wh, 1e-4f);
+	batt_soc_state_t wrong_pack_state = cs;
+	wrong_pack_state.cells = (int16_t)(cells + 1);
+	float legacy_wh = 0.0f, mismatch_state_wh = 0.0f;
+	const float legacy_level = batt_soc_get_level(&wrong_pack_state,
+			BATTERY_TYPE_LIION_3_0__4_2, cells, ah_cfg, cells * v_test_cell, &legacy_wh);
+	const float mismatch_state_level = batt_soc_get_level_curve(NULL, &wrong_pack_state,
+			BATTERY_TYPE_LIION_3_0__4_2, cells, ah_cfg,
+			cells * v_test_cell, &mismatch_state_wh);
+	ASSERT_NEAR(mismatch_state_level, legacy_level, 1e-6f);
+	ASSERT_NEAR(mismatch_state_wh, legacy_wh, 1e-4f);
+
+	// Pure CRC32 encode/decode, enabled toggles, malformed records, and pack mismatches.
+	uint16_t words[BATT_OCV_EE_SLOTS];
+	ASSERT_TRUE(batt_ocv_encode(&lrn, true, words));
+	batt_ocv_state_t dst;
+	bool enabled = false;
+	ASSERT_TRUE(batt_ocv_decode(words, BATTERY_TYPE_LIION_3_0__4_2,
+			cells, ah_cfg, &dst, &enabled) == BATT_OCV_EE_LOAD_OK);
+	ASSERT_TRUE(enabled && dst.update_count == lrn.update_count);
+	for (int i = 0; i < BATT_OCV_BINS; i++) {
+		ASSERT_NEAR(dst.q[i], lrn.q[i], 0.5f * lrn.q_usable / 1023.0f + 1e-6f);
+		ASSERT_NEAR((float)dst.p[i] / 65535.0f, (float)lrn.p[i] / 65535.0f,
+				(1.0f - BATT_OCV_PMIN) / 63.0f + 1e-6f);
+	}
+	ASSERT_TRUE(batt_ocv_decode(words, BATTERY_TYPE_LIIRON_2_6__3_6,
+			cells, ah_cfg, &dst, &enabled) == BATT_OCV_EE_LOAD_MISMATCH);
+	ASSERT_TRUE(batt_ocv_decode(words, BATTERY_TYPE_LIION_3_0__4_2,
+			12, ah_cfg, &dst, &enabled) == BATT_OCV_EE_LOAD_MISMATCH);
+	ASSERT_TRUE(batt_ocv_decode(words, BATTERY_TYPE_LIION_3_0__4_2,
+			cells, ah_cfg + 0.5f, &dst, &enabled) == BATT_OCV_EE_LOAD_MISMATCH);
+
+	batt_ocv_set_encoded_enabled(words, false);
+	ASSERT_TRUE(batt_ocv_decode(words, BATTERY_TYPE_LIION_3_0__4_2,
+			cells, ah_cfg, &dst, &enabled) == BATT_OCV_EE_LOAD_OK);
+	ASSERT_TRUE(!enabled && dst.update_count == lrn.update_count);
+	batt_ocv_set_encoded_enabled(words, true);
+	ASSERT_TRUE(batt_ocv_decode(words, BATTERY_TYPE_LIION_3_0__4_2,
+			cells, ah_cfg, &dst, &enabled) == BATT_OCV_EE_LOAD_OK);
+	ASSERT_TRUE(enabled && dst.update_count == lrn.update_count);
+
+	words[0] ^= 0x0002U;
+	words[25] = (uint16_t)(crc32_with_init((const uint8_t *)words, 25U * sizeof(words[0]), 0U) & 0xFFFFU);
+	words[26] = (uint16_t)(crc32_with_init((const uint8_t *)words, 25U * sizeof(words[0]), 0U) >> 16);
+	ASSERT_TRUE(batt_ocv_decode(words, BATTERY_TYPE_LIION_3_0__4_2,
+			cells, ah_cfg, &dst, &enabled) == BATT_OCV_EE_LOAD_EMPTY);
+	ASSERT_TRUE(batt_ocv_encode(&lrn, true, words));
+	words[5] ^= 0x0001U;
+	ASSERT_TRUE(batt_ocv_decode(words, BATTERY_TYPE_LIION_3_0__4_2,
+			cells, ah_cfg, &dst, &enabled) == BATT_OCV_EE_LOAD_EMPTY);
+	ASSERT_TRUE(batt_ocv_encode(&lrn, true, words));
+	words[0] &= (uint16_t)~1U;
+	ASSERT_TRUE(batt_ocv_decode(words, BATTERY_TYPE_LIION_3_0__4_2,
+			cells, ah_cfg, &dst, &enabled) == BATT_OCV_EE_LOAD_EMPTY);
+	words[0] = 0U;
+	ASSERT_TRUE(batt_ocv_decode(words, BATTERY_TYPE_LIION_3_0__4_2,
+			cells, ah_cfg, &dst, &enabled) == BATT_OCV_EE_LOAD_EMPTY);
+
+	ASSERT_TRUE(batt_ocv_encode_prior(BATTERY_TYPE_LIION_3_0__4_2,
+			cells, ah_cfg, true, words));
+	ASSERT_TRUE(batt_ocv_decode(words, BATTERY_TYPE_LIION_3_0__4_2,
+			cells, ah_cfg, &dst, &enabled) == BATT_OCV_EE_LOAD_OK);
+	ASSERT_TRUE(enabled && dst.update_count == 0U);
+	words[1] = (uint16_t)(((uint16_t)BATTERY_TYPE_LIIRON_2_6__3_6 << 8) | (uint16_t)cells);
+	const uint32_t crc = crc32_with_init((const uint8_t *)words, 25U * sizeof(words[0]), 0U);
+	words[25] = (uint16_t)crc;
+	words[26] = (uint16_t)(crc >> 16);
+	ASSERT_TRUE(batt_ocv_decode(words, BATTERY_TYPE_LIION_3_0__4_2,
+			cells, ah_cfg, &dst, &enabled) == BATT_OCV_EE_LOAD_EMPTY);
+	ASSERT_TRUE(!batt_ocv_encode_prior(BATTERY_TYPE_LIIRON_2_6__3_6,
+			cells, ah_cfg, true, words));
+	ASSERT_TRUE(!batt_ocv_pack_supported(BATTERY_TYPE_LIION_3_0__4_2, 256, ah_cfg));
+}
+
+static void test_ocv_steady_load_weighting_and_standby(void) {
+	const BATTERY_TYPE type = BATTERY_TYPE_LIION_3_0__4_2;
+	const int cells = 12;
+	batt_ocv_state_t full, low;
+	ASSERT_TRUE(batt_ocv_init(&full, type, cells, 20.0f));
+	ASSERT_TRUE(batt_ocv_init(&low, type, cells, 20.0f));
+	float initial[BATT_OCV_BINS];
+	memcpy(initial, full.q, sizeof(initial));
+	const float segment_ah = 0.30f * full.q_usable;
+	ASSERT_TRUE(batt_ocv_observe(&full, 4.10f, 3.80f, segment_ah));
+	ASSERT_TRUE(batt_ocv_observe_weighted(&low, 4.10f, 3.80f, segment_ah, 0.20f));
+	float full_change = 0.0f, low_change = 0.0f;
+	for (int i = 0; i < BATT_OCV_BINS; i++) {
+		full_change += fabsf(full.q[i] - initial[i]);
+		low_change += fabsf(low.q[i] - initial[i]);
+	}
+	ASSERT_TRUE(low_change < 0.25f * full_change);
+	ASSERT_TRUE(!batt_ocv_observe_weighted(&low, 4.10f, 3.80f, segment_ah, 0.0f));
+	ASSERT_TRUE(!batt_ocv_observe_weighted(&low, 4.10f, 3.80f, segment_ah, -0.1f));
+	ASSERT_TRUE(!batt_ocv_observe_weighted(&low, 4.10f, 3.80f, segment_ah, 1.01f));
+	ASSERT_TRUE(!batt_ocv_observe_weighted(&low, 4.10f, 3.80f, segment_ah, NAN));
+
+	batt_ocv_collect_t col;
+	batt_ocv_state_t lrn;
+	ASSERT_TRUE(batt_ocv_init(&lrn, type, cells, 20.0f));
+	batt_ocv_collect_reset(&col);
+	for (int i = 0; i < 100; i++) {
+		batt_ocv_collect_step(&col, &lrn, cells * 4.10f, cells * 4.10f, false,
+				0.0f, 0.0f, 1.0f, true, false);
+	}
+	ASSERT_TRUE(col.has_anchor);
+	float discharged_ah = 0.0f;
+	bool emitted = false;
+	for (int i = 0; i < 1400 && !emitted; i++) {
+		const float dah = 5.0f / 3600.0f;
+		discharged_ah += dah;
+		const float vcomp = cells * (4.10f - 0.08f * discharged_ah);
+		emitted = batt_ocv_collect_step(&col, &lrn, vcomp - 0.5f, vcomp, true,
+				5.0f, dah, 1.0f, true, false);
+	}
+	ASSERT_TRUE(emitted && lrn.update_count == 1U);
+	ASSERT_NEAR(col.load_ah, 0.0f, 1e-6f);
+	ASSERT_NEAR(col.trip_ah, 0.0f, 1e-6f);
+	ASSERT_NEAR(col.trip_weight, BATT_OCV_LOAD_REST_WEIGHT, 1e-6f);
+	for (int i = 0; i < 100; i++) {
+		batt_ocv_collect_step(&col, &lrn, cells * 3.80f, cells * 3.80f, false,
+				0.0f, 0.0f, 1.0f, true, false);
+	}
+	ASSERT_TRUE(lrn.update_count == 1U);
+
+	// Invalid compensation and current reversals must not train from the load path.
+	batt_ocv_collect_reset(&col);
+	col.load_anchor_valid = true;
+	for (int i = 0; i < 100; i++) {
+		ASSERT_TRUE(!batt_ocv_collect_step(&col, &lrn, cells * 3.80f, cells * 3.80f, false,
+				5.0f, 5.0f / 3600.0f, 1.0f, true, false));
+	}
+	ASSERT_TRUE(lrn.update_count == 1U);
+	col.load_anchor_valid = true;
+	ASSERT_TRUE(!batt_ocv_collect_step(&col, &lrn, cells * 3.80f, cells * 3.80f, true,
+			0.0f, -0.001f, 1.0f, true, false));
+	ASSERT_TRUE(!col.load_anchor_valid);
+	col.load_anchor_valid = true;
+	ASSERT_TRUE(!batt_ocv_collect_step(&col, &lrn, cells * 3.80f, cells * 3.80f, true,
+			-1.0f, 0.0f, 1.0f, true, false));
+	ASSERT_TRUE(!col.load_anchor_valid);
+
+	// Oscillating current resets the stability dwell on every sample.
+	batt_ocv_collect_reset(&col);
+	col.load_anchor_valid = true;
+	for (int i = 0; i < 400; i++) {
+		const float amps = (i & 1) ? 7.0f : 3.0f;
+		ASSERT_TRUE(!batt_ocv_collect_step(&col, &lrn, cells * 3.80f, cells * 3.80f, true,
+				amps, amps / 3600.0f, 1.0f, true, false));
+	}
+	ASSERT_TRUE(col.load_stable_s < BATT_OCV_LOAD_SETTLE_S && lrn.update_count == 1U);
+
+	batt_ocv_state_t standby_lrn;
+	const int standby_cells = 15;
+	const float standby_ah = 6.0f;
+	ASSERT_TRUE(batt_ocv_init(&standby_lrn, type, standby_cells, standby_ah));
+	ASSERT_TRUE(batt_ocv_observe(&standby_lrn, 4.14f, 4.00f, 0.8f));
+	ASSERT_TRUE(batt_ocv_observe(&standby_lrn, 4.00f, 3.84f, 0.9f));
+	ASSERT_TRUE(batt_ocv_observe(&standby_lrn, 3.84f, 3.68f, 1.0f));
+	ASSERT_TRUE(batt_ocv_observe(&standby_lrn, 3.68f, 3.50f, 1.0f));
+	ASSERT_TRUE(batt_ocv_observe(&standby_lrn, 3.50f, 3.30f, 0.7f));
+	ASSERT_TRUE(batt_ocv_observe(&standby_lrn, 3.45f, 3.22f, 0.55f));
+	batt_ocv_curve_t curve;
+	ASSERT_TRUE(batt_ocv_export(&standby_lrn, true, &curve) >= BATT_OCV_ACTIVE_MIN_COV);
+	batt_soc_state_t soc;
+	batt_soc_init(&soc);
+	soc.initialized = true;
+	soc.type = type;
+	soc.cells = standby_cells;
+	soc.ah_usable = standby_lrn.q_usable;
+	batt_soc_set_soc(&soc, 0.85f);
+	soc.v_filt_valid = true;
+	soc.v_cell_filt = 3.85f;
+	const float ah_before = soc.ah_left;
+	float ocv_soc = 0.0f;
+	ASSERT_TRUE(batt_ocv_eval_v(&curve, type, standby_cells, 3.68f, &ocv_soc, NULL, NULL));
+	for (int i = 0; i < 6000; i++) {
+		batt_soc_step_curve(&soc, &curve, type, standby_cells, standby_ah, standby_cells * 3.68f,
+				0.0f, 0.0f, 0.1f);
+	}
+	ASSERT_TRUE(soc.ah_left < ah_before);
+	ASSERT_NEAR(soc.soc, ocv_soc, 0.08f);
+	ASSERT_NEAR(soc.ah_comp, 0.0f, 1e-6f);
+}
+
 int main(void) {
 	test_instantaneous_resistive_sag_and_regen();
 	test_thevenin_first_and_second_order_polarization();
@@ -779,6 +1185,8 @@ int main(void) {
 		ASSERT_TRUE(chg_noisy.soc > 0.45f);
 	}
 
+	test_ocv_learning_collector_and_eeprom();
+	test_ocv_steady_load_weighting_and_standby();
 	if (g_failures > 0) {
 		fprintf(stderr, "batt_soc tests FAILED (%d failures)\n", g_failures);
 		return 1;

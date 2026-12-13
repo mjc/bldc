@@ -56,6 +56,9 @@
 #define EEPROM_BASE_BACKUP		6000
 #define EEPROM_BASE_BATT_SOC	6900
 #define EEPROM_BATT_SOC_MAGIC	0xB500U
+#define EEPROM_BASE_BATT_OCV	7000
+
+_Static_assert(EEPROM_VARS_BATT_OCV == BATT_OCV_EE_SLOTS, "EEPROM OCV slot count mismatch");
 
 // Global variables
 uint16_t VirtAddVarTab[NB_OF_VAR];
@@ -101,6 +104,9 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
 
 	VirtAddVarTab[ind++] = EEPROM_BASE_BATT_SOC;
 
+	for (unsigned int i = 0; i < EEPROM_VARS_BATT_OCV; i++) {
+		VirtAddVarTab[ind++] = EEPROM_BASE_BATT_OCV + i;
+	}
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
@@ -564,6 +570,35 @@ bool conf_general_store_eeprom_var_batt_soc_mode(uint8_t mode, bool motors_activ
 	return eeprom_flash_run(write_batt_soc_mode_cb, &mode, motors_active_check);
 }
 
+bool conf_general_read_eeprom_batt_ocv(uint16_t slots[BATT_OCV_EE_SLOTS]) {
+	if (!slots || EE_ReadVariable(EEPROM_BASE_BATT_OCV, &slots[0]) != 0 ||
+			(slots[0] & (uint16_t)~1U) != BATT_OCV_EE_MAGIC) {
+		return false;
+	}
+	for (uint16_t i = 1U; i < BATT_OCV_EE_SLOTS; i++) {
+		if (EE_ReadVariable((uint16_t)(EEPROM_BASE_BATT_OCV + i), &slots[i]) != 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool write_batt_ocv_cb(void *ctx) {
+	const uint16_t *slots = (const uint16_t *)ctx;
+	if (!slots) {
+		return EE_WriteVariable(EEPROM_BASE_BATT_OCV, 0U) == FLASH_COMPLETE;
+	}
+	for (uint16_t i = 1U; i < BATT_OCV_EE_SLOTS; i++) {
+		if (EE_WriteVariable((uint16_t)(EEPROM_BASE_BATT_OCV + i), slots[i]) != FLASH_COMPLETE) {
+			return false;
+		}
+	}
+	return EE_WriteVariable(EEPROM_BASE_BATT_OCV, slots[0]) == FLASH_COMPLETE;
+}
+
+bool conf_general_store_eeprom_batt_ocv(const uint16_t *slots, bool motors_active_check) {
+	return eeprom_flash_run(write_batt_ocv_cb, (void *)slots, motors_active_check);
+}
 __attribute__((section(".text2"))) bool conf_general_detect_motor_param(float current, float min_rpm, float low_duty,
 		float *int_limit, float *bemf_coupling_k, int8_t *hall_table, int *hall_res) {
 
