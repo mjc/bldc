@@ -34,6 +34,8 @@
 #define MPU_ADDR1				0x68
 #define MPU_ADDR2				0x69
 #define MPU_MAG_ADDR			0x0C // AK8975 magnetometer, reached over the i2c bypass
+#define MPU_SPI_CONFIG_HZ		1000000
+#define MPU_USER_CTRL_I2C_IF_DIS (1 << MPU9150_USERCTRL_I2C_IF_DIS_BIT)
 
 typedef struct {
 	int16_t prev_raw[6];   // previous accel+gyro sample, to detect a stuck sensor
@@ -88,16 +90,28 @@ static bool get_raw_mag(imu_device_t *dev, int16_t *mag) {
 	return write_reg(dev, MPU_MAG_ADDR, MPU9150_CNTL, 0x01);
 }
 
-static void reset_init_mpu(imu_device_t *dev) {
+static bool reset_init_mpu_regs(imu_device_t *dev) {
 	mpu_state_t *st = dev->priv;
+	bool is_spi = transport_is_spi(dev->transport);
 
 	transport_recover(dev->transport);
 
-	// Set clock source to gyro x; if that address doesn't answer, try the other one.
-	if (!write_reg(dev, dev->dev_addr, MPU9150_PWR_MGMT_1, 0x01)) {
-		dev->dev_addr = (dev->dev_addr == MPU_ADDR1) ? MPU_ADDR2 : MPU_ADDR1;
+	if (is_spi) {
+		// Disable the I2C slave interface first so subsequent SPI traffic cannot be
+		// misinterpreted as an I2C transaction.
+		if (!write_reg(dev, dev->dev_addr, MPU9150_USER_CTRL, MPU_USER_CTRL_I2C_IF_DIS)) {
+			return false;
+		}
 		if (!write_reg(dev, dev->dev_addr, MPU9150_PWR_MGMT_1, 0x01)) {
-			return;
+			return false;
+		}
+	} else {
+		// Set clock source to gyro x; if that address doesn't answer, try the other one.
+		if (!write_reg(dev, dev->dev_addr, MPU9150_PWR_MGMT_1, 0x01)) {
+			dev->dev_addr = (dev->dev_addr == MPU_ADDR1) ? MPU_ADDR2 : MPU_ADDR1;
+			if (!write_reg(dev, dev->dev_addr, MPU9150_PWR_MGMT_1, 0x01)) {
+				return false;
+			}
 		}
 	}
 
@@ -109,25 +123,42 @@ static void reset_init_mpu(imu_device_t *dev) {
 		// Low pass filter to 256Hz (1ms delay)
 		write_reg(dev, dev->dev_addr, MPU9150_CONFIG, MPU9150_DLPF_BW_256);
 
-	// Enable the i2c bypass so the magnetometer can be accessed directly
-	if (ok && st->use_magnetometer) {
-		write_reg(dev, dev->dev_addr, MPU9150_INT_PIN_CFG, 0x02);
+	// Enable the i2c bypass so the magnetometer can be accessed directly (I2C only:
+	// on SPI, MPU_MAG_ADDR is ignored and would hit main-die registers 0x03..0x0A).
+	if (ok && st->use_magnetometer && !is_spi) {
+		ok = write_reg(dev, dev->dev_addr, MPU9150_INT_PIN_CFG, 0x02);
 	}
+
+	return ok;
+}
+
+static void reset_init_mpu(imu_device_t *dev) {
+	transport_cap_speed(dev->transport, MPU_SPI_CONFIG_HZ);
+	reset_init_mpu_regs(dev);
+	transport_cap_speed(dev->transport, 0);
 }
 
 static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	(void)filter;
 
 	mpu_state_t *st = dev->priv;
+	bool is_spi = transport_is_spi(dev->transport);
 	memset(st, 0, sizeof(*st));
-	st->use_magnetometer = use_mag;
+	st->use_magnetometer = use_mag && !is_spi;
 	st->mag_cnt = MAG_DIV; // read the magnetometer on the first sample
 
-	dev->dev_addr = MPU_ADDR1;
-	reset_init_mpu(dev);
+	dev->dev_addr = is_spi ? 0 : MPU_ADDR1;
 
+	transport_cap_speed(dev->transport, MPU_SPI_CONFIG_HZ);
+	bool init_ok = reset_init_mpu_regs(dev);
 	uint8_t who = 0;
-	read_reg(dev, dev->dev_addr, MPU9150_WHO_AM_I, &who, 1);
+	bool who_ok = init_ok && read_reg(dev, dev->dev_addr, MPU9150_WHO_AM_I, &who, 1);
+	transport_cap_speed(dev->transport, 0);
+
+	if (!who_ok) {
+		return false;
+	}
+
 	switch (who) {
 	case 0x68: dev->variant = "9150"; return true; // shared with the MPU-6050 die
 	case 0x71: dev->variant = "9250"; return true;
