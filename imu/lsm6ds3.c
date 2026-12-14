@@ -244,6 +244,10 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 		regv |= LSM6DS3_ACC_GYRO_DRDY_MASK;
 	}
 	ok = ok && write_reg(dev, LSM6DS3_ACC_GYRO_CTRL4_C, regv);
+	if (is_trc && dev->use_drdy) {
+		ok = ok && write_reg(dev, LSM6DS3TRC_ACC_GYRO_DRDY_PULSE_CFG_G,
+				LSM6DS3TRC_ACC_GYRO_DRDY_PULSED_ENABLED);
+	}
 
 	// Configure block update and register auto-increment
 	regv = LSM6DS3_ACC_GYRO_BDU_BLOCK_UPDATE | LSM6DS3_ACC_GYRO_IF_INC_ENABLED;
