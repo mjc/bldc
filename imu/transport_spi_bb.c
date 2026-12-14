@@ -18,6 +18,7 @@
 	*/
 
 #include "transport_spi_bb.h"
+#include <string.h>
 
 // SPI read sets bit 7 of the register address, write clears it. This is a SPI-bus
 // concern, kept here so drivers pass a clean register number.
@@ -66,6 +67,10 @@ static uint16_t max_sample_rate(transport_t *t) {
 	return 2500;
 }
 
+static void deinit(transport_t *t) {
+	spi_bb_deinit(bus_of(t));
+}
+
 static const transport_interface_t spi_bb_interface = {
 	.name = "spi-bb",
 	.cpu_bound = true,
@@ -73,7 +78,7 @@ static const transport_interface_t spi_bb_interface = {
 	.read_reg = read_reg,
 	.write_reg = write_reg,
 	.recover = NULL,
-	.deinit = NULL,
+	.deinit = deinit,
 };
 
 void transport_spi_bb_init(transport_t *t, stm32_gpio_t *nss_gpio, uint8_t nss_pin,
@@ -82,6 +87,7 @@ void transport_spi_bb_init(transport_t *t, stm32_gpio_t *nss_gpio, uint8_t nss_p
 	t->interface = &spi_bb_interface;
 
 	spi_bb_state *s = &t->bus.spi_bb;
+	memset(s, 0, sizeof(*s));
 	s->nss_gpio = nss_gpio;
 	s->nss_pin = nss_pin;
 	s->sck_gpio = sck_gpio;
