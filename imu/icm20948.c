@@ -22,6 +22,8 @@
 #include "ch.h"
 
 #define ICM20948_I2C_ADDR1	0x68
+#define ICM20948_I2C_ADDR2	0x69
+#define ICM20948_SPI_MAX_HZ	7000000
 
 static bool read_reg(imu_device_t *dev, uint8_t reg, uint8_t *rx, size_t len) {
 	return transport_read_reg(dev->transport, dev->dev_addr, reg, rx, len);
@@ -36,36 +38,78 @@ static bool reset_init_icm(imu_device_t *dev) {
 
 	chThdSleep(1);
 
-	// TODO: Check for errors
+	// Select Bank 0; on SPI, keep the I2C slave interface disabled before init writes.
+	bool ok = write_reg(dev, ICM20948_BANK_SEL, 0 << 4);
+	if (ok && transport_is_spi(dev->transport)) {
+		ok = write_reg(dev, ICM20948_USER_CTRL, ICM20948_USER_CTRL_I2C_IF_DIS);
+	}
 
 	// Set clock source to auto
-	write_reg(dev, ICM20948_BANK_SEL, 0 << 4);
-	write_reg(dev, ICM20948_PWR_MGMT_1, 1);
+	ok = ok && write_reg(dev, ICM20948_PWR_MGMT_1, 1);
 
 	// Set accelerometer to +-16 G and disable lp filter
-	write_reg(dev, ICM20948_BANK_SEL, 2 << 4);
-	write_reg(dev, ICM20948_ACCEL_CONFIG, 0b00000110);
+	ok = ok && write_reg(dev, ICM20948_BANK_SEL, 2 << 4);
+	ok = ok && write_reg(dev, ICM20948_ACCEL_CONFIG, 0b00000110);
 
 	// Set gyro to +-2000 dps and disable lp filter
-	write_reg(dev, ICM20948_BANK_SEL, 2 << 4);
-	write_reg(dev, ICM20948_GYRO_CONFIG_1, 0b00000110);
-
-	// I2C bypass to access magnetometer directly
-//	write_reg(dev, ICM20948_BANK_SEL, 0);
-//	write_reg(dev, ICM20948_PIN_CFG, 2);
+	ok = ok && write_reg(dev, ICM20948_GYRO_CONFIG_1, 0b00000110);
 
 	// Select bank0 so that data can be polled.
-	write_reg(dev, ICM20948_BANK_SEL, 0 << 4);
+	ok = ok && write_reg(dev, ICM20948_BANK_SEL, 0 << 4);
 
-	return true;
+	return ok;
+}
+
+static bool probe_i2c_addr(imu_device_t *dev, uint8_t addr) {
+	dev->dev_addr = addr;
+	uint8_t who = 0;
+	if (!read_reg(dev, ICM20948_WHO_AM_I, &who, 1)) {
+		return false;
+	}
+	if (who == ICM20948_WHO_AM_I_VAL) {
+		return true;
+	}
+	// If the IMU was left on a non-zero bank across an MCU reboot, switch to Bank 0 and retry.
+	if (!write_reg(dev, ICM20948_BANK_SEL, 0 << 4) ||
+			!read_reg(dev, ICM20948_WHO_AM_I, &who, 1)) {
+		return false;
+	}
+	return who == ICM20948_WHO_AM_I_VAL;
 }
 
 static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	(void)filter;
 	(void)use_mag;
 
-	dev->dev_addr = ICM20948_I2C_ADDR1;
-	return reset_init_icm(dev);
+	if (transport_is_spi(dev->transport)) {
+		dev->dev_addr = 0;
+		transport_cap_speed(dev->transport, ICM20948_SPI_MAX_HZ);
+		if (!write_reg(dev, ICM20948_BANK_SEL, 0 << 4) ||
+				!write_reg(dev, ICM20948_USER_CTRL, ICM20948_USER_CTRL_I2C_IF_DIS)) {
+			transport_cap_speed(dev->transport, 0);
+			return false;
+		}
+		uint8_t who = 0;
+		if (!read_reg(dev, ICM20948_WHO_AM_I, &who, 1) || who != ICM20948_WHO_AM_I_VAL) {
+			transport_cap_speed(dev->transport, 0);
+			return false;
+		}
+	} else {
+		transport_recover(dev->transport);
+		if (!probe_i2c_addr(dev, ICM20948_I2C_ADDR1) &&
+				!probe_i2c_addr(dev, ICM20948_I2C_ADDR2)) {
+			return false;
+		}
+	}
+
+	if (!reset_init_icm(dev)) {
+		if (transport_is_spi(dev->transport)) {
+			transport_cap_speed(dev->transport, 0);
+		}
+		return false;
+	}
+
+	return true;
 }
 
 static bool read_sample(imu_device_t *dev, float accel[3], float gyro[3], float mag[3]) {
