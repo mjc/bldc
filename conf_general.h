@@ -250,4 +250,8 @@ int conf_general_detect_apply_all_foc_can(bool detect_can, float max_power_loss,
 bool conf_general_read_eeprom_var_batt_soc_mode(uint8_t *mode_out);
 bool conf_general_store_eeprom_var_batt_soc_mode(uint8_t mode, bool motors_active_check);
 
+#include "batt_ocv.h"
+bool conf_general_read_eeprom_batt_ocv(uint16_t slots[BATT_OCV_EE_SLOTS]);
+bool conf_general_store_eeprom_batt_ocv(const uint16_t *slots, bool motors_active_check);
+
 #endif /* CONF_GENERAL_H_ */

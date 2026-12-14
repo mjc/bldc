@@ -2360,6 +2360,20 @@ static lbm_value ext_batt_soc_set(lbm_value *args, lbm_uint argn) {
 	return mc_interface_batt_soc_set_soc(soc) ? ENC_SYM_TRUE : ENC_SYM_EERROR;
 }
 
+static lbm_value ext_set_batt_ocv_enable(lbm_value *args, lbm_uint argn) {
+	LBM_CHECK_ARGN_NUMBER(1);
+	if (!mc_interface_batt_ocv_set_enabled(lbm_dec_as_i32(args[0]) != 0)) {
+		return ENC_SYM_EERROR;
+	}
+	(void)mc_interface_batt_ocv_save();
+	return ENC_SYM_TRUE;
+}
+
+static lbm_value ext_get_batt_ocv_enable(lbm_value *args, lbm_uint argn) {
+	(void)args;
+	return (argn == 0) ? lbm_enc_i(mc_interface_batt_ocv_get_enabled() ? 1 : 0) : ENC_SYM_EERROR;
+}
+
 static lbm_value ext_get_fault(lbm_value *args, lbm_uint argn) {
 	(void)args; (void)argn;
 	return lbm_enc_i(mc_interface_get_fault());
@@ -6644,6 +6658,8 @@ void lispif_load_vesc_extensions(bool main_found) {
 		lbm_add_extension("get-batt-soc-mode", ext_get_batt_soc_mode);
 		lbm_add_extension("batt-soc-reset", ext_batt_soc_reset);
 		lbm_add_extension("batt-soc-set", ext_batt_soc_set);
+		lbm_add_extension("set-batt-ocv-enable", ext_set_batt_ocv_enable);
+		lbm_add_extension("get-batt-ocv-enable", ext_get_batt_ocv_enable);
 		lbm_add_extension("get-fault", ext_get_fault);
 		lbm_add_extension("get-ah", ext_get_ah);
 		lbm_add_extension("get-wh", ext_get_wh);
