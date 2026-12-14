@@ -56,6 +56,7 @@ void drdy_init(drdy_t *drdy) {
 	RCC_APB2PeriphClockCmd(RCC_APB2Periph_SYSCFG, ENABLE);
 	// GPIO ports are 0x400 apart starting from GPIOA, making the EXTI port source their index
 	SYSCFG_EXTILineConfig(((uint32_t)drdy->gpio - GPIOA_BASE) / 0x400, drdy->pin);
+	EXTI_ClearITPendingBit(drdy->exti_line);
 
 	// Enable only the data-ready line, the shared EXTI vector is enabled at boot
 	EXTI_InitTypeDef exti;
