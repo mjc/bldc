@@ -72,10 +72,23 @@ static void user_delay_ms(uint32_t ms) {
 	chThdSleepMilliseconds(ms);
 }
 
-static bool reset_init_bmi(struct bmi160_dev *sensor, uint16_t rate_hz, IMU_FILTER filter) {
+static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
+	(void)use_mag;
+
+	struct bmi160_dev *sensor = dev->priv;
+	uint16_t rate_hz = dev->sample_rate_hz;
+	m_transport = dev->transport;
+
+	// The bus is encoded in dev_addr by the factory: an I2C slave address, or 0 for SPI.
+	sensor->interface = dev->dev_addr ? BMI160_I2C_INTF : BMI160_SPI_INTF;
+	sensor->id = dev->dev_addr;
+	sensor->read = bmi_read;
+	sensor->write = bmi_write;
 	sensor->delay_ms = user_delay_ms;
 
-	bmi160_init(sensor);
+	if (bmi160_init(sensor) != BMI160_OK) {
+		return false;
+	}
 
 	sensor->accel_cfg.range = BMI160_ACCEL_RANGE_16G;
 	sensor->accel_cfg.power = BMI160_ACCEL_NORMAL_MODE;
@@ -113,21 +126,6 @@ static bool reset_init_bmi(struct bmi160_dev *sensor, uint16_t rate_hz, IMU_FILT
 	chThdSleepMilliseconds(50);
 
 	return res == BMI160_OK;
-}
-
-static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
-	(void)use_mag;
-
-	struct bmi160_dev *sensor = dev->priv;
-	m_transport = dev->transport;
-
-	// The bus is encoded in dev_addr by the factory: an I2C slave address, or 0 for SPI.
-	sensor->interface = dev->dev_addr ? BMI160_I2C_INTF : BMI160_SPI_INTF;
-	sensor->id = dev->dev_addr;
-	sensor->read = bmi_read;
-	sensor->write = bmi_write;
-
-	return reset_init_bmi(sensor, dev->sample_rate_hz, filter);
 }
 
 static bool read_sample(imu_device_t *dev, float accel[3], float gyro[3], float mag[3]) {
