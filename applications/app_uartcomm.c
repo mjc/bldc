@@ -147,9 +147,8 @@ void app_uartcomm_start(UART_PORT port_number) {
 	// bus that boards route to its pins), so the header's UART can't run
 	// alongside one. IMU Type doesn't default to an external one, but the app
 	// defaults to UART. Only init the UART if IMU is not external.
-	IMU_TYPE imu_type = app_get_configuration()->imu_conf.type;
 	if (port_number == UART_PORT_COMM_HEADER &&
-			imu_type != IMU_TYPE_OFF && imu_type != IMU_TYPE_INTERNAL) {
+			app_imu_is_external(app_get_configuration()->imu_conf.type)) {
 		return;
 	}
 
