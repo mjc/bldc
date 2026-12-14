@@ -268,6 +268,9 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	if (dev->use_drdy) {
 		regv |= LSM6DS3_ACC_GYRO_DRDY_MASK;
 	}
+	if (transport_is_spi(dev->transport)) {
+		regv |= LSM6DS3_ACC_GYRO_I2C_DISABLE_SPI_ONLY;
+	}
 	ok = ok && write_reg(dev, LSM6DS3_ACC_GYRO_CTRL4_C, regv);
 
 	// Configure block update and register auto-increment

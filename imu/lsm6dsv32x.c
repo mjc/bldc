@@ -45,6 +45,7 @@
 #define LSM6DSV32X_ADDR_A		0x6A // SA0 = 0
 #define LSM6DSV32X_ADDR_B		0x6B // SA0 = 1
 
+#define REG_IF_CFG				0x03
 #define REG_INT1_CTRL			0x0D
 #define REG_WHO_AM_I			0x0F
 #define REG_CTRL1				0x10 // accel operating mode + ODR
@@ -59,6 +60,7 @@
 
 #define WHO_AM_I_VAL			0x70
 
+#define IF_CFG_I2C_I3C_DISABLE	(1 << 0)
 #define CTRL3_SW_RESET			(1 << 0)
 #define CTRL3_BDU				(1 << 6)
 #define CTRL3_IF_INC			(1 << 2)
@@ -155,6 +157,10 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	}
 	uint16_t odr_hz = odr_ladder[odr_idx].hz;
 	uint8_t odr = odr_ladder[odr_idx].code;
+
+	if (transport_is_spi(dev->transport)) {
+		ok = ok && write_reg(dev, REG_IF_CFG, IF_CFG_I2C_I3C_DISABLE);
+	}
 
 	// Accel LPF2 low-pass anti-alias, choosing the widest cutoff <= target:
 	// ODR/2 needs LPF2 disabled, ODR/{4,10,20,45,100,200,400,800} need it
