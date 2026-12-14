@@ -124,25 +124,63 @@ static uint16_t dummyrx;
 /*===========================================================================*/
 
 /**
+ * @brief   Clears SPI overrun and residual RX data flags (DR then SR read).
+ *
+ * @param[in] spip      pointer to the @p SPIDriver object
+ */
+static void spi_lld_clear_ovr(SPIDriver *spip) {
+  if ((spip->spi->SR & (SPI_SR_OVR | SPI_SR_RXNE)) != 0U) {
+    (void)spip->spi->DR;
+    (void)spip->spi->SR;
+  }
+}
+
+/**
+ * @brief   Stops DMA streams, clears SPI overrun state, notifies error hook,
+ *          and completes the active SPI transfer.
+ *
+ * @param[in] spip      pointer to the @p SPIDriver object
+ */
+static void spi_lld_handle_dma_error(SPIDriver *spip) {
+  dmaStreamDisable(spip->dmatx);
+  dmaStreamDisable(spip->dmarx);
+
+  /* Wait briefly for any in-flight shift-register byte before draining DR/OVR. */
+  for (uint32_t spins = 0;
+       spins < 100000U && (spip->spi->SR & SPI_SR_BSY) != 0U;
+       spins++) {
+  }
+  spi_lld_clear_ovr(spip);
+
+#if defined(STM32_SPI_DMA_ERROR_HOOK)
+  STM32_SPI_DMA_ERROR_HOOK(spip);
+#endif
+
+  _spi_isr_code(spip);
+}
+
+/**
  * @brief   Shared end-of-rx service routine.
  *
  * @param[in] spip      pointer to the @p SPIDriver object
  * @param[in] flags     pre-shifted content of the ISR register
  */
 static void spi_lld_serve_rx_interrupt(SPIDriver *spip, uint32_t flags) {
+  if (spip->state != SPI_ACTIVE ||
+      (flags & (STM32_DMA_ISR_TCIF | STM32_DMA_ISR_TEIF | STM32_DMA_ISR_DMEIF)) == 0U) {
+    return;
+  }
 
   /* DMA errors handling.*/
-#if defined(STM32_SPI_DMA_ERROR_HOOK)
-  if ((flags & (STM32_DMA_ISR_TEIF | STM32_DMA_ISR_DMEIF)) != 0) {
-    STM32_SPI_DMA_ERROR_HOOK(spip);
+  if ((flags & (STM32_DMA_ISR_TEIF | STM32_DMA_ISR_DMEIF)) != 0U) {
+    spi_lld_handle_dma_error(spip);
+    return;
   }
-#else
-  (void)flags;
-#endif
 
   /* Stop everything.*/
   dmaStreamDisable(spip->dmatx);
   dmaStreamDisable(spip->dmarx);
+  spi_lld_clear_ovr(spip);
 
   /* Portable SPI ISR code defined in the high level driver, note, it is
      a macro.*/
@@ -156,17 +194,14 @@ static void spi_lld_serve_rx_interrupt(SPIDriver *spip, uint32_t flags) {
  * @param[in] flags     pre-shifted content of the ISR register
  */
 static void spi_lld_serve_tx_interrupt(SPIDriver *spip, uint32_t flags) {
+  if (spip->state != SPI_ACTIVE) {
+    return;
+  }
 
   /* DMA errors handling.*/
-#if defined(STM32_SPI_DMA_ERROR_HOOK)
-  (void)spip;
-  if ((flags & (STM32_DMA_ISR_TEIF | STM32_DMA_ISR_DMEIF)) != 0) {
-    STM32_SPI_DMA_ERROR_HOOK(spip);
+  if ((flags & (STM32_DMA_ISR_TEIF | STM32_DMA_ISR_DMEIF)) != 0U) {
+    spi_lld_handle_dma_error(spip);
   }
-#else
-  (void)spip;
-  (void)flags;
-#endif
 }
 
 /*===========================================================================*/
