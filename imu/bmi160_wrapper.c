@@ -75,7 +75,9 @@ static void user_delay_ms(uint32_t ms) {
 static bool reset_init_bmi(struct bmi160_dev *sensor, uint16_t rate_hz, IMU_FILTER filter) {
 	sensor->delay_ms = user_delay_ms;
 
-	bmi160_init(sensor);
+	if (bmi160_init(sensor) != BMI160_OK) {
+		return false;
+	}
 
 	sensor->accel_cfg.range = BMI160_ACCEL_RANGE_16G;
 	sensor->accel_cfg.power = BMI160_ACCEL_NORMAL_MODE;
