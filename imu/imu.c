@@ -147,16 +147,20 @@ static void configure_biquads(float rate_hz) {
 		return;
 	}
 	if (m_settings.accel_lowpass_filter_x > 0) {
-		biquad_config(&acc_x_biquad, BQ_LOWPASS, m_settings.accel_lowpass_filter_x / rate_hz);
+		float fc = m_settings.accel_lowpass_filter_x / rate_hz;
+		biquad_config(&acc_x_biquad, BQ_LOWPASS, MIN(fc, 0.45f));
 	}
 	if (m_settings.accel_lowpass_filter_y > 0) {
-		biquad_config(&acc_y_biquad, BQ_LOWPASS, m_settings.accel_lowpass_filter_y / rate_hz);
+		float fc = m_settings.accel_lowpass_filter_y / rate_hz;
+		biquad_config(&acc_y_biquad, BQ_LOWPASS, MIN(fc, 0.45f));
 	}
 	if (m_settings.accel_lowpass_filter_z > 0) {
-		biquad_config(&acc_z_biquad, BQ_LOWPASS, m_settings.accel_lowpass_filter_z / rate_hz);
+		float fc = m_settings.accel_lowpass_filter_z / rate_hz;
+		biquad_config(&acc_z_biquad, BQ_LOWPASS, MIN(fc, 0.45f));
 	}
 	if (m_settings.gyro_lowpass_filter > 0) {
 		float fc = m_settings.gyro_lowpass_filter / rate_hz;
+		fc = MIN(fc, 0.45f);
 		biquad_config(&gyro_x_biquad, BQ_LOWPASS, fc);
 		biquad_config(&gyro_y_biquad, BQ_LOWPASS, fc);
 		biquad_config(&gyro_z_biquad, BQ_LOWPASS, fc);
