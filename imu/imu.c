@@ -266,7 +266,9 @@ void imu_init(imu_config *set) {
 
 		if (configured) {
 			configure_biquads(m_dev.sample_rate_hz);
-			chThdSleepMilliseconds(IMU_SETTLE_MS);
+			if (!m_dev.use_drdy) {
+				chThdSleepMilliseconds(IMU_SETTLE_MS);
+			}
 			imu_thread_start(imu_read_callback);
 		}
 	}
