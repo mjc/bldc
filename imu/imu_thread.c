@@ -42,11 +42,13 @@
 static THD_FUNCTION(thread_func, arg);
 
 static stkalign_t m_wa[THD_WORKING_AREA_SIZE(1024) / sizeof(stkalign_t)];
+static MUTEX_DECL(m_dev_mtx);
 static thread_t *m_thd = NULL;
-static imu_device_t *m_dev;
-static drdy_t *m_drdy;
-static volatile uint32_t m_read_fails;
-static volatile uint32_t m_frozen_streak;
+static imu_device_t *m_dev = NULL;
+static bool m_dev_ready = false;
+static drdy_t *m_drdy = NULL;
+static uint32_t m_read_fails;
+static uint32_t m_frozen_streak;
 static float m_prev_sample[6];
 static bool m_drdy_active = false;
 static void (*m_cb)(float *accel, float *gyro, float *mag, float dt);
@@ -58,11 +60,6 @@ static void terminal_read_reg(int argc, const char **argv) {
 		return;
 	}
 
-	if (!m_dev) {
-		commands_printf("No active IMU.");
-		return;
-	}
-
 	int reg = -1;
 	sscanf(argv[1], "%i", &reg); // %i auto-detects base: 0x.. hex, else decimal
 	if (reg < 0 || reg > 0xFF) {
@@ -71,7 +68,22 @@ static void terminal_read_reg(int argc, const char **argv) {
 	}
 
 	uint8_t val = 0;
-	if (transport_read_reg(m_dev->transport, m_dev->dev_addr, reg, &val, 1)) {
+	bool active = false;
+	bool ok = false;
+
+	chMtxLock(&m_dev_mtx);
+	if (m_dev && m_dev_ready) {
+		active = true;
+		ok = transport_read_reg(m_dev->transport, m_dev->dev_addr, reg, &val, 1);
+	}
+	chMtxUnlock(&m_dev_mtx);
+
+	if (!active) {
+		commands_printf("No active IMU.");
+		return;
+	}
+
+	if (ok) {
 		char bl[9];
 		utils_byte_to_binary(val, bl);
 		commands_printf("Reg 0x%02x: 0x%02x (0b%s)", reg, val, bl);
@@ -84,18 +96,31 @@ static void terminal_status(int argc, const char **argv) {
 	(void)argc;
 	(void)argv;
 
-	if (!m_dev) {
+	chMtxLock(&m_dev_mtx);
+	if (!m_dev || !m_dev_ready) {
+		chMtxUnlock(&m_dev_mtx);
 		commands_printf("No active IMU.");
 		return;
 	}
 
-	commands_printf("Model         : %s", m_dev->interface->name);
-	if (m_dev->variant) {
-		commands_printf("Variant       : %s", m_dev->variant);
-	}
+	const char *model = m_dev->interface->name;
+	const char *variant = m_dev->variant;
+	const char *transport_name = m_dev->transport->interface->name;
+	uint16_t sample_rate_hz = m_dev->sample_rate_hz;
+	uint32_t read_fails = m_read_fails;
+	bool drdy_active = m_drdy_active && m_drdy != NULL;
+	uint32_t drdy_ints = drdy_active ? drdy_interrupt_count(m_drdy) : 0;
+	uint32_t drdy_timeouts = drdy_active ? drdy_timeout_count(m_drdy) : 0;
+
 	const char *running = m_thd ? "yes" : "no";
 	if (m_thd && m_frozen_streak >= FROZEN_SAMPLES_LIMIT) {
 		running = "frozen";
+	}
+	chMtxUnlock(&m_dev_mtx);
+
+	commands_printf("Model         : %s", model);
+	if (variant) {
+		commands_printf("Variant       : %s", variant);
 	}
 
 	commands_printf(
@@ -103,17 +128,17 @@ static void terminal_status(int argc, const char **argv) {
 			"Running       : %s\n"
 			"Sample Rate   : %d Hz\n"
 			"Read fails    : %u",
-			m_dev->transport->interface->name,
+			transport_name,
 			running,
-			m_dev->sample_rate_hz,
-			m_read_fails);
+			sample_rate_hz,
+			read_fails);
 
-	if (m_drdy_active) {
+	if (drdy_active) {
 		commands_printf(
 				"DRDY ints     : %u\n"
 				"DRDY timeouts : %u\n",
-				drdy_interrupt_count(m_drdy),
-				drdy_timeout_count(m_drdy));
+				drdy_ints,
+				drdy_timeouts);
 	}
 }
 
@@ -123,7 +148,9 @@ static systime_t loop_interval(uint16_t rate_hz) {
 }
 
 void imu_thread_set_device(imu_device_t *dev, uint16_t rate_hz, drdy_t *drdy) {
+	chMtxLock(&m_dev_mtx);
 	m_dev = dev;
+	m_dev_ready = false;
 	m_drdy = drdy;
 	m_read_fails = 0;
 	m_frozen_streak = 0;
@@ -150,9 +177,11 @@ void imu_thread_set_device(imu_device_t *dev, uint16_t rate_hz, drdy_t *drdy) {
 				terminal_status);
 		m_cmds_registered = true;
 	}
+	chMtxUnlock(&m_dev_mtx);
 }
 
 void imu_thread_start(void (*cb)(float *accel, float *gyro, float *mag, float dt)) {
+	chMtxLock(&m_dev_mtx);
 	m_cb = cb;
 
 	m_drdy_active = m_dev->use_drdy;
@@ -164,27 +193,56 @@ void imu_thread_start(void (*cb)(float *accel, float *gyro, float *mag, float dt
 	// Run above NORMALPRIO threads and the CAN read thread (NORMALPRIO + 1) when the
 	// transport allows it (is not CPU-heavy).
 	tprio_t prio = m_dev->transport->interface->cpu_bound ? NORMALPRIO : NORMALPRIO + 2;
-	m_thd = chThdCreateStatic(m_wa, sizeof(m_wa), prio, thread_func, NULL);
+	m_dev_ready = true;
+	thread_t *thd = chThdCreateStatic(m_wa, sizeof(m_wa), prio, thread_func, NULL);
+	chSysLock();
+	m_thd = thd;
+	chSysUnlock();
+	chMtxUnlock(&m_dev_mtx);
+}
+
+bool imu_thread_is_current(void) {
+	syssts_t sts = chSysGetStatusAndLockX();
+	bool is_cur = (m_thd != NULL && m_thd == chThdGetSelfX());
+	chSysRestoreStatusX(sts);
+	return is_cur;
 }
 
 void imu_thread_stop(void) {
-	if (m_thd) {
-		chThdTerminate(m_thd);
+	chMtxLock(&m_dev_mtx);
+	m_dev_ready = false;
+	chSysLock();
+	thread_t *thd = m_thd;
+	if (thd == chThdGetSelfX()) {
+		chSysUnlock();
+		chMtxUnlock(&m_dev_mtx);
+		return;
+	}
+	m_thd = NULL;
+	chSysUnlock();
+	if (thd) {
+		chThdTerminate(thd);
 		if (m_drdy_active) {
 			drdy_signal(m_drdy); // unblock a DRDY wait so the thread sees the terminate flag
 		}
-		chThdWait(m_thd);
-		m_thd = NULL;
+	}
+	chMtxUnlock(&m_dev_mtx);
+
+	if (thd) {
+		chThdWait(thd);
 	}
 
+	chMtxLock(&m_dev_mtx);
 	if (m_dev && m_drdy_active) {
 		m_dev->interface->enable_drdy_output(m_dev, false);
 		drdy_deinit(m_drdy);
 	}
 
 	m_dev = NULL;
+	m_dev_ready = false;
 	m_drdy = NULL;
 	m_drdy_active = false;
+	chMtxUnlock(&m_dev_mtx);
 }
 
 static THD_FUNCTION(thread_func, arg) {
@@ -210,11 +268,34 @@ static THD_FUNCTION(thread_func, arg) {
 		uint32_t ts = drdy ? drdy_timestamp(m_drdy) : timer_time_now();
 
 		float accel[3], gyro[3], mag[3];
-		if (!m_dev->interface->read_sample(m_dev, accel, gyro, mag)) {
+		bool read_ok = false;
+		bool frozen = false;
+
+		chMtxLock(&m_dev_mtx);
+		read_ok = m_dev->interface->read_sample(m_dev, accel, gyro, mag);
+		if (!read_ok) {
 			m_read_fails++;
 			if (m_dev->interface->on_read_fail) {
 				m_dev->interface->on_read_fail(m_dev);
 			}
+		} else {
+			// Detect a dead bus by a run of bit-identical samples and skip calling the
+			// callback until it changes again (mag is left out of the comparison).
+			if (memcmp(m_prev_sample, accel, sizeof(accel)) == 0 &&
+					memcmp(m_prev_sample + 3, gyro, sizeof(gyro)) == 0) {
+				if (m_frozen_streak < FROZEN_SAMPLES_LIMIT) {
+					m_frozen_streak++;
+				}
+			} else {
+				m_frozen_streak = 0;
+				memcpy(m_prev_sample, accel, sizeof(accel));
+				memcpy(m_prev_sample + 3, gyro, sizeof(gyro));
+			}
+			frozen = m_frozen_streak >= FROZEN_SAMPLES_LIMIT;
+		}
+		chMtxUnlock(&m_dev_mtx);
+
+		if (!read_ok) {
 			// Always yield at least a tick so a lightweight on_read_fail can't busy-spin.
 			chThdSleep(1);
 			if (!m_drdy_active) {
@@ -222,20 +303,6 @@ static THD_FUNCTION(thread_func, arg) {
 			}
 			continue;
 		}
-
-		// Detect a dead bus by a run of bit-identical samples and stop calling the
-		// callback until it changes again (mag is left out of the comparison).
-		if (memcmp(m_prev_sample, accel, sizeof(accel)) == 0 &&
-				memcmp(m_prev_sample + 3, gyro, sizeof(gyro)) == 0) {
-			if (m_frozen_streak < FROZEN_SAMPLES_LIMIT) {
-				m_frozen_streak++;
-			}
-		} else {
-			m_frozen_streak = 0;
-			memcpy(m_prev_sample, accel, sizeof(accel));
-			memcpy(m_prev_sample + 3, gyro, sizeof(gyro));
-		}
-		bool frozen = m_frozen_streak >= FROZEN_SAMPLES_LIMIT;
 
 		// An edge stamp can be older than the previous iteration's timeout-fallback stamp
 		// (edge fired right after the timeout expired), keep dt from wrapping to negative.

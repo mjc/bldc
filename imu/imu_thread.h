@@ -36,4 +36,7 @@ void imu_thread_start(void (*cb)(float *accel, float *gyro, float *mag, float dt
 // Stop the IMU thread and wait for it to exit.
 void imu_thread_stop(void);
 
+// True if the caller is executing on the active IMU worker thread.
+bool imu_thread_is_current(void);
+
 #endif /* IMU_THREAD_H_ */
