@@ -175,6 +175,12 @@ static TERM_BATT_OPT_SIZE __attribute__((noinline)) void cmd_batt_soc(int argc, 
 		commands_printf("Level raw  : %.1f %%", (double)(st.raw_level * 100.0f));
 		commands_printf("Level comp : %.1f %% (%.1f Wh left)\n",
 				(double)(st.level * 100.0f), (double)st.wh_left);
+		commands_printf("");
+		commands_printf("CAN peers  : %d active", st.can_active_peers);
+		for (int i = 0; i < st.can_active_peers && i < (int)sizeof(st.can_peer_ids); i++) {
+			commands_printf("  CAN peer ID %u", (unsigned)st.can_peer_ids[i]);
+		}
+		commands_printf("");
 	} else if (argc >= 3 && strcmp(argv[1], "esr") == 0) {
 		if (argc == 3 && strcmp(argv[2], "reset") == 0) {
 			mc_interface_batt_esr_reset();
