@@ -93,6 +93,7 @@ static inline void transport_deinit(transport_t *t) {
 	if (t->interface && t->interface->deinit) {
 		t->interface->deinit(t);
 	}
+	t->interface = NULL;
 }
 
 static inline uint16_t transport_max_sample_rate(transport_t *t) {
