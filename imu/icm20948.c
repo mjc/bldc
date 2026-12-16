@@ -22,6 +22,7 @@
 #include "ch.h"
 
 #define ICM20948_I2C_ADDR1	0x68
+#define ICM20948_I2C_ADDR2	0x69
 
 static bool m_configured;
 
@@ -70,8 +71,22 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	(void)filter;
 	(void)use_mag;
 
+	m_configured = false;
+
 	dev->dev_addr = ICM20948_I2C_ADDR1;
-	return reset_init_icm(dev);
+	reset_init_icm(dev);
+
+	uint8_t who = 0;
+	if (!read_reg(dev, ICM20948_WHO_AM_I, &who, 1) || who != ICM20948_WHO_AM_I_VAL) {
+		dev->dev_addr = ICM20948_I2C_ADDR2;
+		reset_init_icm(dev);
+		if (!read_reg(dev, ICM20948_WHO_AM_I, &who, 1) || who != ICM20948_WHO_AM_I_VAL) {
+			m_configured = false;
+			return false;
+		}
+	}
+
+	return true;
 }
 
 static bool read_sample(imu_device_t *dev, float accel[3], float gyro[3], float mag[3]) {
