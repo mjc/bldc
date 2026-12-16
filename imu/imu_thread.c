@@ -208,6 +208,9 @@ static THD_FUNCTION(thread_func, arg) {
 		}
 
 		uint32_t ts = drdy ? drdy_timestamp(m_drdy) : timer_time_now();
+		if (first_sample && !m_drdy_active) {
+			deadline = chVTGetSystemTimeX();
+		}
 
 		float accel[3], gyro[3], mag[3];
 		if (!m_dev->interface->read_sample(m_dev, accel, gyro, mag)) {
@@ -215,12 +218,13 @@ static THD_FUNCTION(thread_func, arg) {
 			if (m_dev->interface->on_read_fail) {
 				m_dev->interface->on_read_fail(m_dev);
 			}
+			first_sample = true;
 			// Always yield at least a tick so a lightweight on_read_fail can't busy-spin.
 			chThdSleep(1);
 			continue;
 		}
 
-		// Detect a dead bus by a run of bit-identical samples and calling the
+		// Detect a dead bus by a run of bit-identical samples and stop calling the
 		// callback until it changes again (mag is left out of the comparison).
 		if (memcmp(m_prev_sample, accel, sizeof(accel)) == 0 &&
 				memcmp(m_prev_sample + 3, gyro, sizeof(gyro)) == 0) {
@@ -234,18 +238,22 @@ static THD_FUNCTION(thread_func, arg) {
 		}
 		bool frozen = m_frozen_streak >= FROZEN_SAMPLES_LIMIT;
 
-		// An edge stamp can be older than the previous iteration's timeout-fallback stamp
-		// (edge fired right after the timeout expired), keep dt from wrapping to negative.
-		if ((int32_t)(ts - last_ts) <= 0) {
-			ts = timer_time_now();
-		}
+		if (frozen) {
+			first_sample = true;
+		} else {
+			// An edge stamp can be older than the previous iteration's timeout-fallback stamp
+			// (edge fired right after the timeout expired), keep dt from wrapping to negative.
+			if (!first_sample && (int32_t)(ts - last_ts) <= 0) {
+				ts = timer_time_now();
+			}
 
-		if (m_cb && !frozen) {
-			float dt = first_sample ? 1.0f / m_dev->sample_rate_hz : timer_calc_diff(last_ts, ts);
-			m_cb(accel, gyro, mag, dt);
+			if (m_cb) {
+				float dt = first_sample ? 1.0f / m_dev->sample_rate_hz : timer_calc_diff(last_ts, ts);
+				m_cb(accel, gyro, mag, dt);
+			}
+			first_sample = false;
+			last_ts = ts;
 		}
-		first_sample = false;
-		last_ts = ts;
 
 		// In DRDY mode the next edge wakes the loop, we only sleep in timed mode
 		if (!m_drdy_active) {
