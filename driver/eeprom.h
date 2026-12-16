@@ -70,8 +70,16 @@
 #define PAGE_FULL             ((uint8_t)0x80)
 
 /* Variables' number */
-#define NB_OF_VAR             ((uint16_t)((2 * sizeof(mc_configuration) + sizeof(app_configuration) + 1) / 2) + \
-                              EEPROM_VARS_HW * 2 + EEPROM_VARS_CUSTOM * 2 + (sizeof(backup_data) + 1) / 2)
+#ifdef HW_HAS_DUAL_MOTORS
+#define EEPROM_MC_CONF_COUNT  2
+#else
+#define EEPROM_MC_CONF_COUNT  1
+#endif
+#define EEPROM_VARS_BATT_SOC  1
+#define EEPROM_VARS_BATT_OCV  27
+#define NB_OF_VAR             ((uint16_t)((EEPROM_MC_CONF_COUNT * sizeof(mc_configuration) + sizeof(app_configuration) + 1) / 2) + \
+                              EEPROM_VARS_HW * 2 + EEPROM_VARS_CUSTOM * 2 + (sizeof(backup_data) + 1) / 2 + \
+                              EEPROM_VARS_BATT_SOC + EEPROM_VARS_BATT_OCV)
 
 /* Exported types ------------------------------------------------------------*/
 /* Exported macro ------------------------------------------------------------*/

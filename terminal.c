@@ -39,6 +39,7 @@
 #include "crc.h"
 #include "firmware_metadata.h"
 #include "main.h"
+#include "batt_esr.h"
 
 #include <string.h>
 #include <ctype.h>
@@ -133,6 +134,151 @@ static void crash_diag(void) {
 	}
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+#define TERM_BATT_OPT_SIZE __attribute__((optimize("Os")))
+#else
+#define TERM_BATT_OPT_SIZE
+#endif
+
+static const char *batt_soc_mode_name(mc_batt_soc_mode_t mode) {
+	return (mode == MC_BATT_SOC_MODE_VOLTAGE) ? "voltage" :
+			(mode == MC_BATT_SOC_MODE_COULOMB) ? "coulomb" : "esr";
+}
+
+static TERM_BATT_OPT_SIZE bool parse_float_strict(const char *s, float min_val,
+		float max_val, float *out) {
+	float value;
+	char extra;
+	if (sscanf(s, "%f %c", &value, &extra) != 1 || !isfinite(value) ||
+			value < min_val || value > max_val) {
+		return false;
+	}
+	*out = value;
+	return true;
+}
+
+// Private functions
+static TERM_BATT_OPT_SIZE void print_ocv_status(const mc_batt_soc_status_t *st) {
+	commands_printf("OCV:%s(%s %.0f%% #%lu %.2fAh%s%s)",
+			st->ocv_enabled ? "on" : "off",
+			st->ocv_active ? "act" : "pri",
+			(double)(st->ocv_coverage * 100.0f),
+			(unsigned long)st->ocv_updates,
+			(double)st->ocv_q_total_ah,
+			st->ocv_rest_qualified ? ",rest" : (st->ocv_collecting ? ",trip" : ""),
+			st->ocv_unsaved ? ",dirty" : "");
+}
+
+static TERM_BATT_OPT_SIZE __attribute__((noinline)) void cmd_batt_soc_help(void) {
+	commands_printf("batt_soc [mode <voltage|esr|coulomb>|reset|set <0..100>|esr reset|auto|set <mohm>|ocv status|enable|disable|reset|save]");
+}
+
+static TERM_BATT_OPT_SIZE __attribute__((noinline)) void cmd_batt_soc(int argc, char **argv) {
+	if (argc == 1) {
+		mc_batt_soc_status_t st;
+		mc_interface_get_batt_soc_status(&st);
+		commands_printf("Mode:%s V:%.2f(f:%.2f%s) C:%.2f(o:%.2f%s,%s) I:%.2fA%s",
+				batt_soc_mode_name(st.mode), (double)st.v_in, (double)st.v_term_filt,
+				st.v_valid ? "" : "!", (double)st.v_comp, (double)st.v_ocv_est,
+				st.ocv_valid ? "" : " raw", st.compensated ? "c" : "r",
+				(double)st.i_batt_tot, st.i_valid ? "" : "!");
+		if (st.esr_override) {
+			commands_printf("R_ovr:%.1fmO", (double)(st.r_selected_ohm * 1e3f));
+		}
+		commands_printf("R:%.1f+-%.1fmO(%s R2=%.2f %.1fs #%lu) F:0x%03lx%s%s%s",
+				(double)(st.r_learned_ohm * 1e3f),
+				(double)(st.r_uncertainty_proxy_ohm * 1e3f),
+				st.est_valid ? "valid" : "learning",
+				(double)st.r_sq, (double)st.time_since_fit_s,
+				(unsigned long)st.esr_updates,
+				(unsigned long)st.status_flags,
+				st.compensated ? " C" : " U",
+				(st.status_flags & BATT_ESR_STATUS_COMP_CLAMPED) ? " CL" : "",
+				(st.status_flags & BATT_ESR_STATUS_POOR_FIT) ? " PF" : "");
+		commands_printf("Ah:%s %.3f/%.3f %.1f%% %.1f%%Wh %.1fWh\nLvl:raw %.1f%% act %.1f%% (%.1fWh)",
+				st.coulomb_initialized ? "on" : "init",
+				(double)st.coulomb_ah_left, (double)st.coulomb_ah_usable,
+				(double)(st.coulomb_soc * 100.0f),
+				(double)(st.coulomb_level * 100.0f), (double)st.coulomb_wh_left,
+				(double)(st.raw_level * 100.0f),
+				(double)(st.level * 100.0f), (double)st.wh_left);
+		print_ocv_status(&st);
+		commands_printf("CAN:%d", st.can_active_peers);
+		for (int i = 0; i < st.can_active_peers && i < (int)sizeof(st.can_peer_ids); i++) {
+			commands_printf(" id %u", (unsigned)st.can_peer_ids[i]);
+		}
+		commands_printf("\n");
+	} else if (argc == 3 && strcmp(argv[1], "mode") == 0) {
+		for (int m = MC_BATT_SOC_MODE_VOLTAGE; m <= MC_BATT_SOC_MODE_COULOMB; m++) {
+			if (strcmp(argv[2], batt_soc_mode_name((mc_batt_soc_mode_t)m)) == 0) {
+				mc_interface_batt_soc_set_mode((mc_batt_soc_mode_t)m);
+				commands_printf("Mode:%s\n", argv[2]);
+				return;
+			}
+		}
+		cmd_batt_soc_help();
+	} else if (argc == 2 && strcmp(argv[1], "reset") == 0) {
+		mc_interface_batt_esr_reset();
+		mc_interface_batt_soc_reset();
+		commands_printf("Reset OK\n");
+	} else if (argc == 3 && strcmp(argv[1], "set") == 0) {
+		float pct;
+		if (parse_float_strict(argv[2], 0.0f, 100.0f, &pct)) {
+			commands_printf("SoC %s\n", mc_interface_batt_soc_set_soc(pct * 0.01f) ?
+					"set" : "err");
+		} else {
+			cmd_batt_soc_help();
+		}
+	} else if (argc >= 3 && strcmp(argv[1], "esr") == 0) {
+		if (argc == 3 && strcmp(argv[2], "reset") == 0) {
+			mc_interface_batt_esr_reset();
+			commands_printf("ESR:%s\n", "reset");
+		} else if (argc == 3 && strcmp(argv[2], "auto") == 0) {
+			mc_interface_batt_esr_set_override(false, 0.0f);
+			commands_printf("ESR:%s\n", "auto");
+		} else if (argc == 4 && strcmp(argv[2], "set") == 0) {
+			float r_mohm;
+			if (parse_float_strict(argv[3], 0.0f, INFINITY, &r_mohm)) {
+				const float applied_ohm = mc_interface_batt_esr_set_override(true, r_mohm * 1e-3f);
+				commands_printf("ESR ovr:%.1fmO\n", (double)(applied_ohm * 1e3f));
+			} else {
+				cmd_batt_soc_help();
+			}
+		} else {
+			cmd_batt_soc_help();
+		}
+	} else if (argc >= 2 && argc <= 3 && strcmp(argv[1], "ocv") == 0) {
+		if (argc == 2 || strcmp(argv[2], "status") == 0) {
+			mc_batt_soc_status_t st;
+			mc_interface_get_batt_soc_status(&st);
+			print_ocv_status(&st);
+			commands_printf("\n");
+		} else if (strcmp(argv[2], "enable") == 0 || strcmp(argv[2], "disable") == 0) {
+			if (!mc_interface_batt_ocv_set_enabled(argv[2][0] == 'e')) {
+				commands_printf("OCV unsupported\n");
+			} else {
+				commands_printf("OCV %s (%d)\n", argv[2], (int)mc_interface_batt_ocv_save());
+			}
+		} else if (strcmp(argv[2], "reset") == 0) {
+			mc_interface_batt_ocv_reset();
+			commands_printf("OCV %s (%d)\n", argv[2], (int)mc_interface_batt_ocv_save());
+		} else if (strcmp(argv[2], "save") == 0) {
+			commands_printf("OCV save=%d\n", (int)mc_interface_batt_ocv_save());
+		} else {
+			cmd_batt_soc_help();
+		}
+	} else {
+		cmd_batt_soc_help();
+	}
+}
+
+static __attribute__((noinline)) bool cmd_batt_soc_dispatch(int argc, char **argv) {
+	if (strcmp(argv[0], "batt_soc") != 0) {
+		return false;
+	}
+	cmd_batt_soc(argc, argv);
+	return true;
+}
 __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 	// Echo command so user can see what they previously ran
 	commands_printf("-> %s \n", str);
@@ -1341,6 +1487,8 @@ __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 		commands_printf("uptime");
 		commands_printf("  Prints how many seconds have passed since boot.");
 
+		cmd_batt_soc_help();
+
 		commands_printf("hall_analyze [current]");
 		commands_printf("  Rotate motor in open loop and analyze hall sensors.");
 
@@ -1381,7 +1529,7 @@ __attribute__((section(".text2"))) void terminal_process_string(char *str) {
 		}
 
 		commands_printf(" ");
-	} else {
+	} else if (!cmd_batt_soc_dispatch(argc, argv)) {
 		commands_printf("Invalid command: %s\n"
 				"type help to list all available commands\n", argv[0]);
 	}

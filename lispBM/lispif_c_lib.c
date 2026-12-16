@@ -77,6 +77,11 @@ __attribute__((section(".databuf"))) static volatile struct {
 	size_t length;
 } databuf;
 
+_Static_assert(sizeof(vesc_c_if) <= sizeof(cif.pad),
+		"vesc_c_if exceeds 2048-byte .libif region");
+_Static_assert(offsetof(vesc_c_if, store_eeprom_vars) ==
+		offsetof(vesc_c_if, foc_set_fw_override) + sizeof(((vesc_c_if *)0)->foc_set_fw_override),
+		"store_eeprom_vars must be appended at the end of vesc_c_if");
 static thread_t* lib_running_threads[20];
 static size_t lib_running_threads_cnt = 0;
 
@@ -524,6 +529,9 @@ static int lib_get_cfg_int(CFG_PARAM p) {
 
 static bool lib_set_cfg_float(CFG_PARAM p, float value) {
 	bool res = false;
+	if (p == CFG_PARAM_si_battery_ah && !mc_interface_batt_conf_is_owner()) {
+		return false;
+	}
 
 	mc_configuration *mcconf = (mc_configuration*)mc_interface_get_configuration();
 	int changed_mc = 0;
@@ -585,6 +593,7 @@ static bool lib_set_cfg_float(CFG_PARAM p, float value) {
 
 	if (changed_mc > 0) {
 		commands_apply_mcconf_hw_limits(mcconf);
+		mc_interface_refresh_batt_conf();
 	}
 
 	if (changed_app > 0) {
@@ -599,6 +608,10 @@ static bool lib_set_cfg_float(CFG_PARAM p, float value) {
 
 static bool lib_set_cfg_int(CFG_PARAM p, int value) {
 	bool res = false;
+	if ((p == CFG_PARAM_si_battery_type || p == CFG_PARAM_si_battery_cells) &&
+			!mc_interface_batt_conf_is_owner()) {
+		return false;
+	}
 
 	mc_configuration *mcconf = (mc_configuration*)mc_interface_get_configuration();
 	int changed_mc = 0;
@@ -622,6 +635,7 @@ static bool lib_set_cfg_int(CFG_PARAM p, int value) {
 
 	if (changed_mc > 0) {
 		commands_apply_mcconf_hw_limits(mcconf);
+		mc_interface_refresh_batt_conf();
 	}
 
 	if (changed_app > 0) {
@@ -1083,6 +1097,9 @@ lbm_value ext_load_native_lib(lbm_value *args, lbm_uint argn) {
 
 		// 7.00
 		cif.cif.foc_set_fw_override = mcpwm_foc_set_fw_override;
+
+		// Bulk custom EEPROM extension
+		cif.cif.store_eeprom_vars = conf_general_store_eeprom_vars_custom;
 
 		lib_init_done = true;
 
