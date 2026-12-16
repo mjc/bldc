@@ -24,7 +24,8 @@
 
 // Initialise t as a hardware SPI transport (SPI mode 3): configure the pins for alternate
 // function af, start spid at the fastest prescaler not exceeding bus_hz (0 = default), and run
-// over spid.
+// over spid. The configured clock is stored as max_bus_hz and can be capped temporarily via
+// transport_cap_speed().
 void transport_spi_hw_init(transport_t *t, SPIDriver *spid, uint32_t af,
 		stm32_gpio_t *nss_gpio, uint8_t nss_pin, stm32_gpio_t *sck_gpio, uint8_t sck_pin,
 		stm32_gpio_t *mosi_gpio, uint8_t mosi_pin, stm32_gpio_t *miso_gpio, uint8_t miso_pin,
