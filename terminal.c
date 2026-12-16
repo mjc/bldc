@@ -158,8 +158,19 @@ static TERM_BATT_OPT_SIZE bool parse_float_strict(const char *s, float min_val,
 }
 
 // Private functions
+static TERM_BATT_OPT_SIZE void print_ocv_status(const mc_batt_soc_status_t *st) {
+	commands_printf("OCV:%s(%s %.0f%% #%lu %.2fAh%s%s)",
+			st->ocv_enabled ? "on" : "off",
+			st->ocv_active ? "act" : "pri",
+			(double)(st->ocv_coverage * 100.0f),
+			(unsigned long)st->ocv_updates,
+			(double)st->ocv_q_total_ah,
+			st->ocv_rest_qualified ? ",rest" : (st->ocv_collecting ? ",trip" : ""),
+			st->ocv_unsaved ? ",dirty" : "");
+}
+
 static TERM_BATT_OPT_SIZE __attribute__((noinline)) void cmd_batt_soc_help(void) {
-	commands_printf("batt_soc [mode <voltage|esr|coulomb>|reset|set <0..100>|esr reset|auto|set <mohm>]");
+	commands_printf("batt_soc [mode <voltage|esr|coulomb>|reset|set <0..100>|esr reset|auto|set <mohm>|ocv status|enable|disable|reset|save]");
 }
 
 static TERM_BATT_OPT_SIZE __attribute__((noinline)) void cmd_batt_soc(int argc, char **argv) {
@@ -191,6 +202,7 @@ static TERM_BATT_OPT_SIZE __attribute__((noinline)) void cmd_batt_soc(int argc, 
 				(double)(st.coulomb_level * 100.0f), (double)st.coulomb_wh_left,
 				(double)(st.raw_level * 100.0f),
 				(double)(st.level * 100.0f), (double)st.wh_left);
+		print_ocv_status(&st);
 		commands_printf("CAN:%d", st.can_active_peers);
 		for (int i = 0; i < st.can_active_peers && i < (int)sizeof(st.can_peer_ids); i++) {
 			commands_printf(" id %u", (unsigned)st.can_peer_ids[i]);
@@ -232,6 +244,26 @@ static TERM_BATT_OPT_SIZE __attribute__((noinline)) void cmd_batt_soc(int argc, 
 			} else {
 				cmd_batt_soc_help();
 			}
+		} else {
+			cmd_batt_soc_help();
+		}
+	} else if (argc >= 2 && argc <= 3 && strcmp(argv[1], "ocv") == 0) {
+		if (argc == 2 || strcmp(argv[2], "status") == 0) {
+			mc_batt_soc_status_t st;
+			mc_interface_get_batt_soc_status(&st);
+			print_ocv_status(&st);
+			commands_printf("\n");
+		} else if (strcmp(argv[2], "enable") == 0 || strcmp(argv[2], "disable") == 0) {
+			if (!mc_interface_batt_ocv_set_enabled(argv[2][0] == 'e')) {
+				commands_printf("OCV unsupported\n");
+			} else {
+				commands_printf("OCV %s (%d)\n", argv[2], (int)mc_interface_batt_ocv_save());
+			}
+		} else if (strcmp(argv[2], "reset") == 0) {
+			mc_interface_batt_ocv_reset();
+			commands_printf("OCV %s (%d)\n", argv[2], (int)mc_interface_batt_ocv_save());
+		} else if (strcmp(argv[2], "save") == 0) {
+			commands_printf("OCV save=%d\n", (int)mc_interface_batt_ocv_save());
 		} else {
 			cmd_batt_soc_help();
 		}
