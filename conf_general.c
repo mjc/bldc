@@ -409,8 +409,8 @@ static bool eeprom_maintenance_begin(void) {
 	}
 
 	mc_interface_ignore_input_both(EEPROM_IGNORE_INPUT_MS);
-	utils_sys_lock_cnt();
 	timeout_configure_IWDT_slowest();
+	utils_sys_lock_cnt();
 
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
@@ -423,9 +423,9 @@ static bool eeprom_maintenance_begin(void) {
 static void eeprom_maintenance_end(void) {
 	eeprom_dcache_resume();
 	FLASH_Lock();
-	timeout_configure_IWDT();
 	mc_interface_ignore_input_both(100);
 	utils_sys_unlock_cnt();
+	timeout_configure_IWDT();
 	chMtxUnlock(&eeprom_mtx);
 }
 
@@ -625,13 +625,14 @@ CONF_TEXT2 bool conf_general_store_mc_configuration(mc_configuration *conf, bool
 
 static bool eeprom_flash_run(bool (*fn)(void *), void *ctx, bool motors_active_check) {
 	chMtxLock(&eeprom_mtx);
+	timeout_configure_IWDT_slowest();
 	utils_sys_lock_cnt();
 	if (motors_active_check && (!main_init_done() || !mc_interface_is_motor_idle_for_flash())) {
 		utils_sys_unlock_cnt();
+		timeout_configure_IWDT();
 		chMtxUnlock(&eeprom_mtx);
 		return false;
 	}
-	timeout_configure_IWDT_slowest();
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
@@ -639,8 +640,8 @@ static bool eeprom_flash_run(bool (*fn)(void *), void *ctx, bool motors_active_c
 	const bool is_ok = fn(ctx);
 	eeprom_dcache_resume();
 	FLASH_Lock();
-	timeout_configure_IWDT();
 	utils_sys_unlock_cnt();
+	timeout_configure_IWDT();
 	chMtxUnlock(&eeprom_mtx);
 	return is_ok;
 }
