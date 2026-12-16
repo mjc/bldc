@@ -90,3 +90,10 @@ void transport_i2c_bb_init(transport_t *t, stm32_gpio_t *sda_gpio, uint8_t sda_p
 	s->rate = hz_to_rate(bus_hz);
 	i2c_bb_init(s);
 }
+
+i2c_bb_state *transport_i2c_bb_state(transport_t *t) {
+	if (t && t->interface == &i2c_bb_interface) {
+		return &t->bus.i2c_bb;
+	}
+	return NULL;
+}
