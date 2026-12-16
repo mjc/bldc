@@ -650,6 +650,10 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 	case COMM_SET_MCCONF: {
 #ifndef	HW_MCCONF_READ_ONLY
 		mc_configuration *mcconf = mempools_alloc_mcconf();
+		if (!mcconf) {
+			commands_printf("Warning: Could not set mcconf due to memory pool exhaustion");
+			break;
+		}
 		volatile const mc_configuration *mcconf_old = mc_interface_get_configuration();
 		*mcconf = *mcconf_old;
 
@@ -701,6 +705,9 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 	case COMM_GET_MCCONF:
 	case COMM_GET_MCCONF_DEFAULT: {
 		mc_configuration *mcconf = mempools_alloc_mcconf();
+		if (!mcconf) {
+			break;
+		}
 
 		if (packet_id == COMM_GET_MCCONF) {
 			*mcconf = *mc_interface_get_configuration();
@@ -728,6 +735,10 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 	case COMM_SET_APPCONF_NO_STORE: {
 #ifndef	HW_APPCONF_READ_ONLY
 		app_configuration *appconf = mempools_alloc_appconf();
+		if (!appconf) {
+			commands_printf("Warning: Could not set appconf due to memory pool exhaustion");
+			break;
+		}
 		*appconf = *app_get_configuration();
 
 		if (confgenerator_deserialize_appconf(data, appconf)) {
@@ -766,6 +777,9 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 	case COMM_GET_APPCONF:
 	case COMM_GET_APPCONF_DEFAULT: {
 		app_configuration *appconf = mempools_alloc_appconf();
+		if (!appconf) {
+			break;
+		}
 
 		if (packet_id == COMM_GET_APPCONF) {
 			*appconf = *app_get_configuration();
@@ -1134,6 +1148,9 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 	case COMM_GET_MCCONF_TEMP: {
 		mc_configuration *mcconf = mempools_alloc_mcconf();
+		if (!mcconf) {
+			break;
+		}
 		*mcconf = *mc_interface_get_configuration();
 		int32_t ind = 0;
 		uint8_t send_buffer[60];
@@ -1446,6 +1463,9 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		int mode = data[ind++];
 
 		app_configuration *appconf = mempools_alloc_appconf();
+		if (!appconf) {
+			break;
+		}
 		*appconf = *app_get_configuration();
 		appconf->can_mode = mode;
 
@@ -2345,8 +2365,13 @@ static THD_FUNCTION(blocking_thread, arg) {
 
 		case COMM_DETECT_MOTOR_R_L: {
 			mc_configuration *mcconf = mempools_alloc_mcconf();
-			*mcconf = *mc_interface_get_configuration();
 			mc_configuration *mcconf_old = mempools_alloc_mcconf();
+			if (!mcconf || !mcconf_old) {
+				mempools_free_mcconf(mcconf);
+				mempools_free_mcconf(mcconf_old);
+				break;
+			}
+			*mcconf = *mc_interface_get_configuration();
 			*mcconf_old = *mcconf;
 
 			mcconf->motor_type = MOTOR_TYPE_FOC;
@@ -2403,8 +2428,13 @@ static THD_FUNCTION(blocking_thread, arg) {
 		case COMM_DETECT_ENCODER: {
 			if (encoder_is_configured()) {
 				mc_configuration *mcconf = mempools_alloc_mcconf();
-				*mcconf = *mc_interface_get_configuration();
 				mc_configuration *mcconf_old = mempools_alloc_mcconf();
+				if (!mcconf || !mcconf_old) {
+					mempools_free_mcconf(mcconf);
+					mempools_free_mcconf(mcconf_old);
+					break;
+				}
+				*mcconf = *mc_interface_get_configuration();
 				*mcconf_old = *mcconf;
 
 				int32_t ind = 0;
@@ -2447,10 +2477,17 @@ static THD_FUNCTION(blocking_thread, arg) {
 
 		case COMM_DETECT_HALL_FOC: {
 			mc_configuration *mcconf = mempools_alloc_mcconf();
+			if (!mcconf) {
+				break;
+			}
 			*mcconf = *mc_interface_get_configuration();
 
 			if (mcconf->m_sensor_port_mode == SENSOR_PORT_MODE_HALL) {
 				mc_configuration *mcconf_old = mempools_alloc_mcconf();
+				if (!mcconf_old) {
+					mempools_free_mcconf(mcconf);
+					break;
+				}
 				*mcconf_old = *mcconf;
 
 				int32_t ind = 0;
