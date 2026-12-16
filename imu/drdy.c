@@ -123,12 +123,24 @@ void drdy_deinit(drdy_t *drdy) {
 	chSysUnlock();
 }
 
-bool drdy_wait(drdy_t *drdy, systime_t timeout) {
-	if (chBSemWaitTimeout(&drdy->sem, timeout) == MSG_TIMEOUT) {
-		drdy->timeout_count++;
-		return false;
+bool drdy_wait(drdy_t *drdy, systime_t timeout, uint32_t *ts_out) {
+	chSysLock();
+	msg_t msg = chBSemWaitTimeoutS(&drdy->sem, timeout);
+	if (msg == MSG_OK) {
+		if (ts_out) {
+			*ts_out = drdy->timestamp;
+		}
+		// Drain any extra edge that arrived while this thread was becoming
+		// runnable so the next wait cannot return this same timestamp twice.
+		chBSemResetI(&drdy->sem, true);
+		chSysUnlock();
+		return true;
 	}
-	return true;
+	if (msg == MSG_TIMEOUT) {
+		drdy->timeout_count++;
+	}
+	chSysUnlock();
+	return false;
 }
 
 void drdy_signal(drdy_t *drdy) {
@@ -154,10 +166,6 @@ void drdy_exti_dispatch(void) {
 			chSysUnlockFromISR();
 		}
 	}
-}
-
-uint32_t drdy_timestamp(const drdy_t *drdy) {
-	return drdy->timestamp;
 }
 
 uint32_t drdy_interrupt_count(const drdy_t *drdy) {
