@@ -62,6 +62,7 @@ static transport_t m_transport;
 #if defined(IMU_DRDY_GPIO) || defined(IMU_EXT_DRDY_GPIO)
 static drdy_t m_drdy;
 #endif
+static MUTEX_DECL(m_lifecycle_mtx);
 static imu_device_t m_dev;
 static imu_config m_settings;
 static systime_t init_time;
@@ -71,10 +72,12 @@ static uint32_t m_att_gen;
 static bool m_fusion_reinit_pending;
 static bool m_fusion_yaw_pending;
 static float m_fusion_yaw_deg;
+static bool m_biquads_dirty;
 static Biquad acc_x_biquad, acc_y_biquad, acc_z_biquad, gyro_x_biquad, gyro_y_biquad, gyro_z_biquad;
 
 // Private functions
 static void imu_read_callback(float *accel, float *gyro, float *mag, float dt);
+static void imu_stop_locked(void);
 
 static void imu_read_att(ATTITUDE_INFO *att) {
 	syssts_t sts = chSysGetStatusAndLockX();
@@ -173,24 +176,24 @@ static void imu_ext_transport_init(void) {
 
 // (Re)configure the software low-pass biquads, normalizing the cutoffs to the
 // actual sample rate. A non-positive rate (no active device) leaves them untouched.
-static void configure_biquads(float rate_hz) {
+static void configure_biquads(const imu_config *cfg, float rate_hz) {
 	if (rate_hz <= 0) {
 		return;
 	}
-	if (m_settings.accel_lowpass_filter_x > 0) {
-		float fc = m_settings.accel_lowpass_filter_x / rate_hz;
+	if (cfg->accel_lowpass_filter_x > 0) {
+		float fc = cfg->accel_lowpass_filter_x / rate_hz;
 		biquad_config(&acc_x_biquad, BQ_LOWPASS, MIN(fc, 0.45f));
 	}
-	if (m_settings.accel_lowpass_filter_y > 0) {
-		float fc = m_settings.accel_lowpass_filter_y / rate_hz;
+	if (cfg->accel_lowpass_filter_y > 0) {
+		float fc = cfg->accel_lowpass_filter_y / rate_hz;
 		biquad_config(&acc_y_biquad, BQ_LOWPASS, MIN(fc, 0.45f));
 	}
-	if (m_settings.accel_lowpass_filter_z > 0) {
-		float fc = m_settings.accel_lowpass_filter_z / rate_hz;
+	if (cfg->accel_lowpass_filter_z > 0) {
+		float fc = cfg->accel_lowpass_filter_z / rate_hz;
 		biquad_config(&acc_z_biquad, BQ_LOWPASS, MIN(fc, 0.45f));
 	}
-	if (m_settings.gyro_lowpass_filter > 0) {
-		float fc = m_settings.gyro_lowpass_filter / rate_hz;
+	if (cfg->gyro_lowpass_filter > 0) {
+		float fc = cfg->gyro_lowpass_filter / rate_hz;
 		fc = MIN(fc, 0.45f);
 		biquad_config(&gyro_x_biquad, BQ_LOWPASS, fc);
 		biquad_config(&gyro_y_biquad, BQ_LOWPASS, fc);
@@ -199,23 +202,47 @@ static void configure_biquads(float rate_hz) {
 }
 
 void imu_init(imu_config *set) {
-	bool imu_changed = set->sample_rate_hz != m_settings.sample_rate_hz ||
-		set->type != m_settings.type || set->filter != m_settings.filter ||
-		set->use_magnetometer != m_settings.use_magnetometer;
-
-	m_settings = *set;
-
-	if (!imu_changed) {
-		// The device is unchanged, only the biquad cutoffs may have changed.
-		configure_biquads(m_dev.sample_rate_hz);
+	if (imu_thread_is_current()) {
+		// Cannot stop/join the IMU worker from itself; allow only in-place settings updates.
+		chSysLock();
+		bool imu_changed = set->sample_rate_hz != m_settings.sample_rate_hz ||
+			set->type != m_settings.type || set->filter != m_settings.filter ||
+			set->use_magnetometer != m_settings.use_magnetometer;
+		if (!imu_changed) {
+			m_settings = *set;
+			m_biquads_dirty = true;
+		}
+		chSysUnlock();
 		return;
 	}
 
-	imu_stop();
+	chMtxLock(&m_lifecycle_mtx);
+
+	bool imu_changed = set->sample_rate_hz != m_settings.sample_rate_hz ||
+		set->type != m_settings.type || set->filter != m_settings.filter ||
+		set->use_magnetometer != m_settings.use_magnetometer ||
+		(set->sample_rate_hz > 0 && m_dev.interface == NULL);
+
+	if (!imu_changed) {
+		// The device is unchanged; publish the new settings atomically against
+		// imu_thread and let imu_thread apply the biquad coefficients before filtering.
+		chSysLock();
+		m_settings = *set;
+		m_biquads_dirty = true;
+		chSysUnlock();
+		chMtxUnlock(&m_lifecycle_mtx);
+		return;
+	}
+
+	imu_stop_locked();
 	imu_reset_orientation();
+	chSysLock();
+	m_settings = *set;
+	chSysUnlock();
 
 	if (m_settings.sample_rate_hz <= 0) {
 		// Leave the IMU off
+		chMtxUnlock(&m_lifecycle_mtx);
 		return;
 	}
 
@@ -284,7 +311,7 @@ void imu_init(imu_config *set) {
 		bool configured = m_dev.interface->configure(&m_dev, m_settings.filter, m_settings.use_magnetometer);
 
 #ifdef IMU_FALLBACK_COM
-		if (!configured) {
+		if (!configured && set->type == IMU_TYPE_INTERNAL) {
 			// No response on the primary bus. Some hardware revisions wire the
 			// same IMU to a different bus, so re-bind to the fallback transport
 			// and try once more.
@@ -301,13 +328,17 @@ void imu_init(imu_config *set) {
 #endif
 
 		if (configured) {
-			configure_biquads(m_dev.sample_rate_hz);
+			configure_biquads(&m_settings, m_dev.sample_rate_hz);
 			if (!m_dev.use_drdy) {
 				chThdSleepMilliseconds(IMU_SETTLE_MS);
 			}
 			imu_thread_start(imu_read_callback);
+		} else {
+			imu_stop_locked();
 		}
 	}
+
+	chMtxUnlock(&m_lifecycle_mtx);
 }
 
 void imu_reset_orientation(void) {
@@ -327,12 +358,25 @@ void imu_reset_orientation(void) {
 }
 
 i2c_bb_state *imu_get_i2c(void) {
-	return &m_transport.bus.i2c_bb;
+	return transport_i2c_bb_state(&m_transport);
+}
+
+static void imu_stop_locked(void) {
+	imu_thread_stop();
+	transport_deinit(&m_transport);
+	m_dev = (imu_device_t){0};
+	chSysLock();
+	m_biquads_dirty = false;
+	chSysUnlock();
 }
 
 void imu_stop(void) {
-	imu_thread_stop();
-	transport_deinit(&m_transport);
+	if (imu_thread_is_current()) {
+		return;
+	}
+	chMtxLock(&m_lifecycle_mtx);
+	imu_stop_locked();
+	chMtxUnlock(&m_lifecycle_mtx);
 }
 
 bool imu_startup_done(void) {
@@ -431,6 +475,10 @@ void imu_get_quaternions(float *q) {
 }
 
 void imu_get_calibration(float yaw, float *imu_cal) {
+	if (imu_thread_is_current()) {
+		return;
+	}
+	chMtxLock(&m_lifecycle_mtx);
 	// Backup current settings
 	imu_config backup = m_settings;
 
@@ -535,6 +583,7 @@ void imu_get_calibration(float yaw, float *imu_cal) {
 	m_att_gen++;
 	m_fusion_reinit_pending = true;
 	chSysUnlock();
+	chMtxUnlock(&m_lifecycle_mtx);
 }
 
 /*
@@ -560,6 +609,8 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	bool seeded = m_att_seeded;
 	systime_t start_time = init_time;
 	imu_config settings = m_settings;
+	bool biquads_dirty = m_biquads_dirty;
+	m_biquads_dirty = false;
 	bool fusion_reinit = m_fusion_reinit_pending;
 	m_fusion_reinit_pending = false;
 	bool fusion_yaw = m_fusion_yaw_pending;
@@ -572,6 +623,9 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	bool mark_ready = false;
 	bool seeded_now = false;
 
+	if (biquads_dirty) {
+		configure_biquads(&settings, m_dev.sample_rate_hz);
+	}
 	if (fusion_reinit) {
 		if (!ready) {
 			FusionAhrsInitialise(&m_fusionAhrs, 10.0, 1.0);
