@@ -44,18 +44,21 @@ typedef struct transport transport_t;
 typedef struct {
 	// Human-readable transport name for diagnostics, e.g. "i2c-bb".
 	const char *name;
-	// True when this transport uses SPI rather than I2C.
-	bool is_spi;
 	// True when a transfer occupies the CPU for its whole duration (bit-banged
 	// buses) and takes long to complete. Decides whether the IMU thread can
 	// run above NORMALPRIO.
 	bool cpu_bound;
+	// True for SPI transports (where dev_addr is ignored and dual-bus IMUs
+	// must disable their I2C slave interface).
+	bool is_spi;
 	// Highest sample rate (Hz) this bus may be driven at. Setting too high
 	// sample rate has caused rare unexplained MCU resets, probably due to CPU
 	// saturation. Each bus should set a safe maximum.
 	uint16_t (*max_sample_rate)(transport_t *t);
 	bool (*read_reg)(transport_t *t, uint8_t dev_addr, uint8_t reg, uint8_t *rx, size_t len);
 	bool (*write_reg)(transport_t *t, uint8_t dev_addr, uint8_t reg, const uint8_t *tx, size_t len);
+	// Cap the bus clock at max_hz (0 restores the configured bus clock). NULL if unsupported.
+	void (*cap_speed)(transport_t *t, uint32_t max_hz);
 	// Recover a stuck bus (e.g. an I2C slave still holding the data line low). NULL if unsupported.
 	void (*recover)(transport_t *t);
 	void (*deinit)(transport_t *t);
@@ -69,6 +72,7 @@ struct transport {
 		struct {
 			SPIDriver *spid;
 			SPIConfig cfg;
+			uint32_t max_bus_hz;
 			// DMA buffers, to guarantee their RAM placement (different callers
 			// can have their stack in CCM ram, which is not supported by DMA).
 			uint8_t txd[1 + IMU_MAX_BURST];
@@ -77,12 +81,22 @@ struct transport {
 	} bus;
 };
 
+static inline bool transport_is_spi(const transport_t *t) {
+	return t && t->interface && t->interface->is_spi;
+}
+
 static inline bool transport_read_reg(transport_t *t, uint8_t dev_addr, uint8_t reg, uint8_t *rx, size_t len) {
 	return t->interface->read_reg(t, dev_addr, reg, rx, len);
 }
 
 static inline bool transport_write_reg(transport_t *t, uint8_t dev_addr, uint8_t reg, const uint8_t *tx, size_t len) {
 	return t->interface->write_reg(t, dev_addr, reg, tx, len);
+}
+
+static inline void transport_cap_speed(transport_t *t, uint32_t max_hz) {
+	if (t->interface && t->interface->cap_speed) {
+		t->interface->cap_speed(t, max_hz);
+	}
 }
 
 static inline void transport_recover(transport_t *t) {
@@ -98,15 +112,10 @@ static inline void transport_deinit(transport_t *t) {
 		}
 		t->interface = NULL;
 	}
-	t->interface = NULL;
 }
 
 static inline uint16_t transport_max_sample_rate(transport_t *t) {
 	return t->interface->max_sample_rate(t);
-}
-
-static inline bool transport_is_spi(const transport_t *t) {
-	return t && t->interface && t->interface->is_spi;
 }
 
 #endif /* IMU_TRANSPORT_H_ */
