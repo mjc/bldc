@@ -341,6 +341,7 @@ static THD_FUNCTION(thread_func, arg) {
 	float max_work_s = 0.0f;
 
 	while (!chThdShouldTerminateX()) {
+		uint32_t ts = 0;
 		bool drdy = false;
 		if (m_drdy_active) {
 			systime_t timeout = DRDY_TIMEOUT_PERIODS * period;
@@ -348,13 +349,15 @@ static THD_FUNCTION(thread_func, arg) {
 				timeout += MS2ST(DRDY_STARTUP_TIMEOUT_MS);
 				first_drdy = false;
 			}
-			drdy = drdy_wait(m_drdy, timeout);
+			drdy = drdy_wait(m_drdy, timeout, &ts);
 			if (chThdShouldTerminateX()) {
 				break;
 			}
 		}
 
-		uint32_t ts = drdy ? drdy_timestamp(m_drdy) : timer_time_now();
+		if (!drdy) {
+			ts = timer_time_now();
+		}
 		uint32_t work_start = drdy ? timer_time_now() : ts;
 		if (first_sample && !m_drdy_active) {
 			deadline = chVTGetSystemTimeX();
