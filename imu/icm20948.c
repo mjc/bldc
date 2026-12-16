@@ -24,6 +24,7 @@
 #define ICM20948_I2C_ADDR1	0x68
 #define ICM20948_I2C_ADDR2	0x69
 
+static bool m_is_spi;
 static bool m_configured;
 
 static bool read_reg(imu_device_t *dev, uint8_t reg, uint8_t *rx, size_t len) {
@@ -44,6 +45,7 @@ static bool reset_init_icm(imu_device_t *dev) {
 	// Set clock source to auto and clear SLEEP before accessing Bank 2.
 	bool ok =
 		write_reg(dev, ICM20948_BANK_SEL, 0 << 4) &&
+		(!m_is_spi || write_reg(dev, ICM20948_USER_CTRL, ICM20948_USER_CTRL_I2C_IF_DIS)) &&
 		write_reg(dev, ICM20948_PWR_MGMT_1, 1);
 
 	if (ok) {
@@ -73,14 +75,20 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 
 	m_configured = false;
 
-	dev->dev_addr = ICM20948_I2C_ADDR1;
+	dev->dev_addr = m_is_spi ? 0 : ICM20948_I2C_ADDR1;
 	reset_init_icm(dev);
 
 	uint8_t who = 0;
 	if (!read_reg(dev, ICM20948_WHO_AM_I, &who, 1) || who != ICM20948_WHO_AM_I_VAL) {
-		dev->dev_addr = ICM20948_I2C_ADDR2;
-		reset_init_icm(dev);
-		if (!read_reg(dev, ICM20948_WHO_AM_I, &who, 1) || who != ICM20948_WHO_AM_I_VAL) {
+		if (!m_is_spi) {
+			dev->dev_addr = ICM20948_I2C_ADDR2;
+			reset_init_icm(dev);
+			who = 0;
+			if (!read_reg(dev, ICM20948_WHO_AM_I, &who, 1) || who != ICM20948_WHO_AM_I_VAL) {
+				m_configured = false;
+				return false;
+			}
+		} else {
 			m_configured = false;
 			return false;
 		}
@@ -128,6 +136,7 @@ static const imu_device_interface_t icm20948_interface = {
 	.on_read_fail = on_read_fail,
 };
 
-imu_device_t icm20948_device(transport_t *transport) {
+imu_device_t icm20948_device(transport_t *transport, bool is_spi) {
+	m_is_spi = is_spi;
 	return (imu_device_t){ .interface = &icm20948_interface, .transport = transport };
 }
