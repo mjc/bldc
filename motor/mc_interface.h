@@ -92,7 +92,22 @@ void mc_interface_sample_print_data(debug_sampling_mode mode, uint16_t len, uint
 		void(*reply_func)(unsigned char *data, unsigned int len));
 float mc_interface_temp_fet_filtered(void);
 float mc_interface_temp_motor_filtered(void);
+typedef enum {
+	MC_BATT_SOC_MODE_VOLTAGE = 0,
+	MC_BATT_SOC_MODE_ESR,
+	MC_BATT_SOC_MODE_COULOMB,
+} mc_batt_soc_mode_t;
+
 typedef struct {
+	bool est_valid;
+	bool esr_override;
+	bool v_valid;
+	bool i_valid;
+	bool meas_valid;
+	// True when v_ocv_est is seeded with valid V+I inputs and active non-zero ESR compensation.
+	bool ocv_valid;
+	bool compensated;
+	bool coulomb_initialized;
 	float v_in;
 	float v_term_filt;
 	float v_comp;
@@ -104,14 +119,6 @@ typedef struct {
 	float r_uncertainty_proxy_ohm;
 	float r_sq;
 	float time_since_fit_s;
-	bool est_valid;
-	bool esr_override;
-	bool v_valid;
-	bool i_valid;
-	bool meas_valid;
-	// True when v_ocv_est is seeded with valid V+I inputs and active non-zero ESR compensation.
-	bool ocv_valid;
-	bool compensated;
 	uint32_t status_flags;
 	uint32_t esr_updates;
 	float raw_level;
@@ -119,6 +126,12 @@ typedef struct {
 	float wh_left;
 	int can_active_peers;
 	uint8_t can_peer_ids[10];
+	mc_batt_soc_mode_t mode;
+	float coulomb_soc;
+	float coulomb_ah_left;
+	float coulomb_ah_usable;
+	float coulomb_level;
+	float coulomb_wh_left;
 } mc_batt_soc_status_t;
 
 float mc_interface_get_battery_level(float *wh_left);
@@ -126,6 +139,12 @@ float mc_interface_get_battery_wh_tot(void);
 void mc_interface_get_batt_soc_status(mc_batt_soc_status_t *out);
 void mc_interface_batt_esr_reset(void);
 float mc_interface_batt_esr_set_override(bool enable, float r_ohm);
+void mc_interface_batt_soc_set_mode(mc_batt_soc_mode_t mode);
+mc_batt_soc_mode_t mc_interface_batt_soc_get_mode(void);
+void mc_interface_batt_soc_reset(void);
+bool mc_interface_batt_soc_set_soc(float soc);
+void mc_interface_batt_poll_persist(void);
+bool mc_interface_is_motor_idle_for_flash(void);
 void mc_interface_refresh_batt_conf(void);
 bool mc_interface_batt_conf_is_owner(void);
 float mc_interface_get_speed(void);
