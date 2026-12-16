@@ -22,7 +22,9 @@
 #include "ch.h"
 
 #define ICM20948_I2C_ADDR1	0x68
+#define ICM20948_I2C_ADDR2	0x69
 
+static bool m_is_spi;
 static bool m_configured;
 
 static bool read_reg(imu_device_t *dev, uint8_t reg, uint8_t *rx, size_t len) {
@@ -43,6 +45,7 @@ static bool reset_init_icm(imu_device_t *dev) {
 	// Set clock source to auto
 	bool ok =
 		write_reg(dev, ICM20948_BANK_SEL, 0 << 4) &&
+		(!m_is_spi || write_reg(dev, ICM20948_USER_CTRL, ICM20948_USER_CTRL_I2C_IF_DIS)) &&
 		write_reg(dev, ICM20948_PWR_MGMT_1, 1) &&
 		// Set accelerometer to +-16 G and disable lp filter
 		write_reg(dev, ICM20948_BANK_SEL, 2 << 4) &&
@@ -59,11 +62,44 @@ static bool reset_init_icm(imu_device_t *dev) {
 	return ok;
 }
 
+static bool probe_i2c_addr(imu_device_t *dev, uint8_t addr) {
+	dev->dev_addr = addr;
+	uint8_t who = 0;
+	if (!read_reg(dev, ICM20948_WHO_AM_I, &who, 1)) {
+		return false;
+	}
+	if (who == ICM20948_WHO_AM_I_VAL) {
+		return true;
+	}
+	// If the IMU was left on a non-zero bank across an MCU reboot, switch to Bank 0 and retry.
+	if (!write_reg(dev, ICM20948_BANK_SEL, 0 << 4) ||
+			!read_reg(dev, ICM20948_WHO_AM_I, &who, 1)) {
+		return false;
+	}
+	return who == ICM20948_WHO_AM_I_VAL;
+}
+
 static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	(void)filter;
 	(void)use_mag;
 
-	dev->dev_addr = ICM20948_I2C_ADDR1;
+	if (m_is_spi) {
+		dev->dev_addr = 0;
+		uint8_t who = 0;
+		if (!write_reg(dev, ICM20948_BANK_SEL, 0 << 4) ||
+				!write_reg(dev, ICM20948_USER_CTRL, ICM20948_USER_CTRL_I2C_IF_DIS) ||
+				!read_reg(dev, ICM20948_WHO_AM_I, &who, 1) ||
+				who != ICM20948_WHO_AM_I_VAL) {
+			return false;
+		}
+	} else {
+		transport_recover(dev->transport);
+		if (!probe_i2c_addr(dev, ICM20948_I2C_ADDR1) &&
+				!probe_i2c_addr(dev, ICM20948_I2C_ADDR2)) {
+			return false;
+		}
+	}
+
 	return reset_init_icm(dev);
 }
 
@@ -106,6 +142,7 @@ static const imu_device_interface_t icm20948_interface = {
 	.on_read_fail = on_read_fail,
 };
 
-imu_device_t icm20948_device(transport_t *transport) {
+imu_device_t icm20948_device(transport_t *transport, bool is_spi) {
+	m_is_spi = is_spi;
 	return (imu_device_t){ .interface = &icm20948_interface, .transport = transport };
 }

@@ -74,7 +74,7 @@ static imu_device_t imu_device_create(uint8_t dev, uint8_t com, transport_t *tra
 	case IMU_DEV_MPU9X50:
 		return mpu9150_device(transport);
 	case IMU_DEV_ICM20948:
-		return icm20948_device(transport);
+		return icm20948_device(transport, com == IMU_COM_SPI_BB || com == IMU_COM_SPI_HW);
 	case IMU_DEV_BMI160:
 		return bmi160_device(transport, (com == IMU_COM_SPI_BB || com == IMU_COM_SPI_HW)
 				? BMI160_SPI_INTF : BMI160_I2C_INTF);
@@ -120,17 +120,25 @@ static void imu_fallback_transport_init(void) {
 }
 #endif
 
+static inline uint32_t spi_bus_speed(uint8_t dev, uint32_t board_hz) {
+	if (dev == IMU_DEV_ICM20948 && (board_hz == 0 || board_hz > ICM20948_SPI_MAX_HZ)) {
+		return ICM20948_SPI_MAX_HZ;
+	}
+	return board_hz;
+}
+
 #ifdef IMU_EXT_COM
 // Bind m_transport to the board's dedicated external IMU bus. A board declares IMU_EXT_COM
 // plus the matching IMU_EXT_* pins when external IMUs attach there instead of the I2C COMM
 // header (see imu/imu_config.h).
-static void imu_ext_transport_init(void) {
+static void imu_ext_transport_init(uint8_t dev) {
 #if IMU_EXT_COM == IMU_COM_SPI_HW
 	transport_spi_hw_init(&m_transport, &IMU_EXT_SPI_DEV, IMU_EXT_SPI_AF,
 			IMU_EXT_SPI_NSS_GPIO, IMU_EXT_SPI_NSS_PIN, IMU_EXT_SPI_SCK_GPIO, IMU_EXT_SPI_SCK_PIN,
 			IMU_EXT_SPI_MOSI_GPIO, IMU_EXT_SPI_MOSI_PIN, IMU_EXT_SPI_MISO_GPIO, IMU_EXT_SPI_MISO_PIN,
-			IMU_EXT_BUS_SPEED_HZ);
+			spi_bus_speed(dev, IMU_EXT_BUS_SPEED_HZ));
 #elif IMU_EXT_COM == IMU_COM_SPI_BB
+	(void)dev;
 	transport_spi_bb_init(&m_transport, IMU_EXT_SPI_NSS_GPIO, IMU_EXT_SPI_NSS_PIN,
 			IMU_EXT_SPI_SCK_GPIO, IMU_EXT_SPI_SCK_PIN, IMU_EXT_SPI_MOSI_GPIO, IMU_EXT_SPI_MOSI_PIN,
 			IMU_EXT_SPI_MISO_GPIO, IMU_EXT_SPI_MISO_PIN);
@@ -211,7 +219,7 @@ void imu_init(imu_config *set) {
 		transport_spi_hw_init(&m_transport, &IMU_SPI_DEV, IMU_SPI_AF,
 				IMU_SPI_NSS_GPIO, IMU_SPI_NSS_PIN, IMU_SPI_SCK_GPIO, IMU_SPI_SCK_PIN,
 				IMU_SPI_MOSI_GPIO, IMU_SPI_MOSI_PIN, IMU_SPI_MISO_GPIO, IMU_SPI_MISO_PIN,
-				IMU_BUS_SPEED_HZ);
+				spi_bus_speed(dev, IMU_BUS_SPEED_HZ));
 #elif IMU_COM == IMU_COM_I2C_BB_SPI
 		// LSM6DS3 wired to the SPI pins but driven as bit-bang I2C: park NSS high and MISO low, then
 		// run I2C with SDA on the MOSI pin and SCL on the SCK pin.
@@ -228,7 +236,7 @@ void imu_init(imu_config *set) {
 		if (dev != IMU_DEV_NONE) {
 #ifdef IMU_EXT_COM
 			com = IMU_EXT_COM;
-			imu_ext_transport_init();
+			imu_ext_transport_init(dev);
 
 #ifdef IMU_EXT_DRDY_GPIO
 			drdy_bind(&m_drdy, IMU_EXT_DRDY_GPIO, IMU_EXT_DRDY_PIN);
