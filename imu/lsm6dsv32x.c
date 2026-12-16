@@ -19,6 +19,7 @@
 
 #include "lsm6dsv32x.h"
 #include "commands.h"
+#include "timer.h"
 
 /*
  * Anti-alias low-pass cutoffs at different IMU_FILTER values:
@@ -44,6 +45,7 @@
 #define LSM6DSV32X_ADDR_A		0x6A // SA0 = 0
 #define LSM6DSV32X_ADDR_B		0x6B // SA0 = 1
 
+#define REG_IF_CFG				0x03
 #define REG_INT1_CTRL			0x0D
 #define REG_WHO_AM_I			0x0F
 #define REG_CTRL1				0x10 // accel operating mode + ODR
@@ -58,6 +60,8 @@
 
 #define WHO_AM_I_VAL			0x70
 
+#define IF_CFG_I2C_I3C_DISABLE	(1 << 0)
+#define CTRL3_SW_RESET			(1 << 0)
 #define CTRL3_BDU				(1 << 6)
 #define CTRL3_IF_INC			(1 << 2)
 #define CTRL4_DRDY_MASK			(1 << 3) // hold DRDY off until the filters settle
@@ -101,6 +105,29 @@ static bool write_reg(imu_device_t *dev, uint8_t reg, uint8_t value) {
 	return transport_write_reg(dev->transport, dev->dev_addr, reg, &value, 1);
 }
 
+static bool reset_device(imu_device_t *dev) {
+	if (!write_reg(dev, REG_CTRL1, 0) || !write_reg(dev, REG_CTRL2, 0)) {
+		return false;
+	}
+	timer_sleep(300e-6f);
+	if (!write_reg(dev, REG_CTRL3, CTRL3_SW_RESET)) {
+		return false;
+	}
+
+	timer_sleep(150e-6f);
+	for (int i = 0; i < 10; i++) {
+		uint8_t ctrl3 = 0;
+		if (!read_reg(dev, REG_CTRL3, &ctrl3)) {
+			return false;
+		}
+		if (!(ctrl3 & CTRL3_SW_RESET)) {
+			return write_reg(dev, REG_INT1_CTRL, 0);
+		}
+		timer_sleep(50e-6f);
+	}
+	return false;
+}
+
 static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	(void)use_mag; // 6-axis part, no magnetometer
 
@@ -116,6 +143,7 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 			return false;
 		}
 	}
+	ok = ok && reset_device(dev);
 
 	// Poll: run at the max ODR so the asynchronous poll always reads the freshest sample
 	// (low, near-constant jitter). DRDY: quantize to the lowest ODR >= the requested rate so
@@ -130,6 +158,10 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	}
 	uint16_t odr_hz = odr_ladder[odr_idx].hz;
 	uint8_t odr = odr_ladder[odr_idx].code;
+
+	if (transport_is_spi(dev->transport)) {
+		ok = ok && write_reg(dev, REG_IF_CFG, IF_CFG_I2C_I3C_DISABLE);
+	}
 
 	// Accel LPF2 low-pass anti-alias, choosing the widest cutoff <= target:
 	// ODR/2 needs LPF2 disabled, ODR/{4,10,20,45,100,200,400,800} need it
