@@ -70,27 +70,29 @@ static bool read_reg(transport_t *t, uint8_t dev_addr, uint8_t reg, uint8_t *rx,
 		return false;
 	}
 	SPIDriver *spid = dev_of(t);
-	uint8_t *txd = t->bus.spi_hw.txd;
-	uint8_t *rxd = t->bus.spi_hw.rxd;
-
-	txd[0] = reg | SPI_READ_BIT;
-	memset(txd + 1, 0, len);
-
 	volatile bool err = false;
+
 	if (!spi_hw_begin(t, &err)) {
 		return false;
+	}
+	uint8_t *txd = t->bus.spi_hw.txd;
+	uint8_t *rxd = t->bus.spi_hw.rxd;
+	txd[0] = reg | SPI_READ_BIT;
+	if (len > 0) {
+		memset(txd + 1, 0, len);
 	}
 	// One full-duplex exchange (address byte + len bytes read back), not a separate
 	// send-then-receive: a single bus acquisition and DMA setup per read instead of
 	// two. The halved per-read overhead matters at the sampling burst rate.
 	spiExchange(spid, 1 + len, txd, rxd);
-	spi_hw_end(spid);
-
-	if (err) {
-		return false;
+	spiUnselect(spid);
+	spid->app_arg = NULL;
+	if (!err && len > 0) {
+		memcpy(rx, rxd + 1, len);
 	}
-	memcpy(rx, rxd + 1, len);
-	return true;
+	spiReleaseBus(spid);
+
+	return !err;
 }
 
 static bool write_reg(transport_t *t, uint8_t dev_addr, uint8_t reg, const uint8_t *tx, size_t len) {
@@ -99,14 +101,15 @@ static bool write_reg(transport_t *t, uint8_t dev_addr, uint8_t reg, const uint8
 		return false;
 	}
 	SPIDriver *spid = dev_of(t);
-	uint8_t *txd = t->bus.spi_hw.txd;
-
-	txd[0] = reg & ~SPI_READ_BIT;
-	memcpy(txd + 1, tx, len);
-
 	volatile bool err = false;
+
 	if (!spi_hw_begin(t, &err)) {
 		return false;
+	}
+	uint8_t *txd = t->bus.spi_hw.txd;
+	txd[0] = reg & ~SPI_READ_BIT;
+	if (len > 0) {
+		memcpy(txd + 1, tx, len);
 	}
 	spiSend(spid, 1 + len, txd);
 	spi_hw_end(spid);
@@ -123,6 +126,7 @@ static void deinit(transport_t *t) {
 	SPIDriver *spid = dev_of(t);
 	spiAcquireBus(spid);
 	spiStop(spid);
+	spid->err_cb = NULL;
 	spid->app_arg = NULL;
 	spiReleaseBus(spid);
 }
@@ -170,6 +174,8 @@ void transport_spi_hw_init(transport_t *t, SPIDriver *spid, uint32_t af,
 	t->interface = &spi_hw_interface;
 	t->bus.spi_hw.spid = spid;
 
+	// Drive NSS high before enabling push-pull output to avoid an active-low CS glitch.
+	palSetPad(nss_gpio, nss_pin);
 	palSetPadMode(nss_gpio, nss_pin,
 			PAL_MODE_OUTPUT_PUSHPULL | PAL_STM32_OSPEED_HIGHEST);
 	palSetPadMode(sck_gpio, sck_pin,
