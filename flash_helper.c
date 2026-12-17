@@ -86,6 +86,7 @@ typedef struct {
 const crc_info_t __attribute__((section (".crcinfo"))) crc_info = {0xFFFFFFFF, 0xFFFFFFFF};
 
 // Private functions
+static void flash_flush_caches(void);
 static uint16_t erase_sector(uint32_t sector);
 static uint16_t write_data(uint32_t base, uint8_t *data, uint32_t len);
 static void qmlui_check(int ind);
@@ -154,6 +155,7 @@ uint16_t flash_helper_erase_new_app(uint32_t new_app_size) {
 		if (new_app_size > flash_addr[NEW_APP_BASE + i]) {
 			uint16_t res = FLASH_EraseSector(flash_sector[NEW_APP_BASE + i], ERASE_VOLTAGE_RANGE);
 			if (res != FLASH_COMPLETE) {
+				flash_flush_caches();
 				FLASH_Lock();
 				timeout_configure_IWDT();
 				mc_interface_ignore_input_both(5000);
@@ -165,6 +167,7 @@ uint16_t flash_helper_erase_new_app(uint32_t new_app_size) {
 		}
 	}
 
+	flash_flush_caches();
 	FLASH_Lock();
 	timeout_configure_IWDT();
 	mc_interface_ignore_input_both(100);
@@ -411,6 +414,20 @@ uint32_t flash_helper_app_crc(void) {
 	return *APP_CRC_ADDRESS;
 }
 
+static void flash_flush_caches(void) {
+	uint32_t acr = FLASH->ACR;
+	uint32_t enabled = acr & (FLASH_ACR_ICEN | FLASH_ACR_DCEN);
+	if (enabled) {
+		uint32_t disabled = acr & ~enabled;
+		FLASH->ACR = disabled;
+		FLASH->ACR = disabled | FLASH_ACR_ICRST | FLASH_ACR_DCRST;
+		FLASH->ACR = disabled;
+		FLASH->ACR = acr;
+		__DSB();
+		__ISB();
+	}
+}
+
 static uint16_t erase_sector(uint32_t sector) {
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
@@ -428,6 +445,7 @@ static uint16_t erase_sector(uint32_t sector) {
 
 	uint16_t res = FLASH_EraseSector(sector, ERASE_VOLTAGE_RANGE);
 
+	flash_flush_caches();
 	FLASH_Lock();
 	timeout_configure_IWDT();
 	mc_interface_ignore_input_both(100);
