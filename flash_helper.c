@@ -251,11 +251,66 @@ uint16_t flash_helper_code_flags(int ind) {
 	}
 }
 
+static bool valid_vectors(uint32_t msp, uint32_t reset, uint32_t lo, uint32_t max_addr) {
+	bool msp_ok = (((msp > 0x20000000U && msp <= 0x20020000U) ||
+			(msp > 0x10000000U && msp <= 0x10010000U)) && (msp & 3U) == 0U);
+	uint32_t reset_addr = reset & ~1U;
+	return msp_ok && (reset & 1U) != 0U && reset_addr >= lo && reset_addr <= max_addr;
+}
+
+static bool new_app_ready_for_bootloader(uint32_t *bl_msp, uint32_t *bl_reset) {
+	const volatile uint32_t *bl = (const volatile uint32_t *)ADDR_FLASH_SECTOR_11;
+	uint32_t msp = bl[0];
+	uint32_t reset = bl[1];
+	if (!valid_vectors(msp, reset, ADDR_FLASH_SECTOR_11 + 8U,
+			ADDR_FLASH_SECTOR_11 + (1024U * 128U) - 2U)) {
+		return false;
+	}
+
+	const uint8_t *staged = (const uint8_t *)ADDR_FLASH_SECTOR_8;
+	int32_t ind = 0;
+	uint32_t raw = buffer_get_uint32(staged, &ind);
+	uint16_t crc = buffer_get_uint16(staged, &ind);
+	uint8_t tag = (uint8_t)(raw >> 24);
+	uint32_t sz = raw & 0x00FFFFFFU;
+	if ((tag != 0U && tag != 0xCCU) || sz == 0U ||
+			sz > (NEW_APP_SECTORS * 1024U * 128U - 6U)) {
+		return false;
+	}
+
+	if (tag == 0U) {
+		uint32_t app_msp, app_reset;
+		if (sz < 10U) {
+			return false;
+		}
+		memcpy(&app_msp, staged + 6U, sizeof(app_msp));
+		memcpy(&app_reset, staged + 10U, sizeof(app_reset));
+		if (!valid_vectors(app_msp, app_reset, ADDR_FLASH_SECTOR_0 + 8U,
+				ADDR_FLASH_SECTOR_0 + sz - 2U)) {
+			return false;
+		}
+	}
+
+	if (crc16((unsigned char *)(staged + 6U), sz) != crc) {
+		return false;
+	}
+
+	*bl_msp = msp;
+	*bl_reset = reset;
+	return true;
+}
+
 /**
  * Stop the system and jump to the bootloader.
  */
 void flash_helper_jump_to_bootloader(void) {
 	typedef void (*pFunction)(void);
+
+	uint32_t bl_msp = 0U;
+	uint32_t bl_reset = 0U;
+	if (!new_app_ready_for_bootloader(&bl_msp, &bl_reset)) {
+		return;
+	}
 
 	mc_interface_release_motor_override();
 	usbDisconnectBus(&USBD1);
@@ -270,17 +325,13 @@ void flash_helper_jump_to_bootloader(void) {
 
 	chSysDisable();
 
-	pFunction jump_to_bootloader;
+	// Re-validate with interrupts disabled so concurrent writers during teardown
+	// cannot alter Sector 11 or Sectors 8-10 before jumping.
+	if (!new_app_ready_for_bootloader(&bl_msp, &bl_reset)) {
+		NVIC_SystemReset();
+	}
 
-	// Variable that will be loaded with the start address of the application
-	volatile uint32_t* jump_address;
-	const volatile uint32_t* bootloader_address = (volatile uint32_t*)0x080E0000;
-
-	// Get jump address from application vector table
-	jump_address = (volatile uint32_t*) bootloader_address[1];
-
-	// Load this address into function pointer
-	jump_to_bootloader = (pFunction) jump_address;
+	pFunction jump_to_bootloader = (pFunction)bl_reset;
 
 	// Clear pending interrupts
 	SCB->ICSR = SCB_ICSR_PENDSVCLR_Msk;
@@ -291,7 +342,7 @@ void flash_helper_jump_to_bootloader(void) {
 	}
 
 	// Set stack pointer
-	__set_MSP((uint32_t) (bootloader_address[0]));
+	__set_MSP(bl_msp);
 
 	// Jump to the bootloader
 	jump_to_bootloader();
