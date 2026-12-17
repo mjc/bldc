@@ -43,6 +43,7 @@
 #define APP_BASE								0
 #define NEW_APP_BASE							8
 #define NEW_APP_SECTORS							3
+#define NEW_APP_MAX_SIZE						(NEW_APP_SECTORS * 1024U * 128U)
 #define APP_MAX_SIZE							(1024 * 128 * 4 - 8) // Note that the bootloader needs 8 extra bytes
 #define QMLUI_BASE								9
 #define LISP_BASE								10
@@ -134,10 +135,13 @@ uint16_t flash_helper_erase_new_app(uint32_t new_app_size) {
 	lispif_stop();
 #endif
 
-	FLASH_Unlock();
-	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
-
+	if (new_app_size > 0U) {
+		if (new_app_size > NEW_APP_MAX_SIZE - 6U) {
+			new_app_size = NEW_APP_MAX_SIZE;
+		} else {
+			new_app_size += 6U;
+		}
+	}
 	new_app_size += flash_addr[NEW_APP_BASE];
 
 	mc_interface_ignore_input_both(5000);
@@ -149,6 +153,10 @@ uint16_t flash_helper_erase_new_app(uint32_t new_app_size) {
 
 	utils_sys_lock_cnt();
 	timeout_configure_IWDT_slowest();
+
+	FLASH_Unlock();
+	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
+			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 
 	for (int i = 0;i < NEW_APP_SECTORS;i++) {
 		if (new_app_size > flash_addr[NEW_APP_BASE + i]) {
