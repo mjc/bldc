@@ -335,6 +335,9 @@ static THD_FUNCTION(thread_func, arg) {
 
 		if (!drdy) {
 			ts = timer_time_now();
+			if (first_sample) {
+				deadline = chVTGetSystemTimeX();
+			}
 		}
 		uint32_t work_start = drdy ? timer_time_now() : ts;
 
@@ -383,7 +386,7 @@ static THD_FUNCTION(thread_func, arg) {
 		} else {
 			// An edge stamp can be older than the previous iteration's timeout-fallback stamp
 			// (edge fired right after the timeout expired), keep dt from wrapping to negative.
-			if ((int32_t)(ts - last_ts) <= 0) {
+			if (!first_sample && (int32_t)(ts - last_ts) <= 0) {
 				ts = timer_time_now();
 			}
 
