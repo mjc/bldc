@@ -61,6 +61,7 @@
 #define CTRL3_BDU				(1 << 6)
 #define CTRL3_IF_INC			(1 << 2)
 #define CTRL4_DRDY_MASK			(1 << 3) // hold DRDY off until the filters settle
+#define CTRL4_DRDY_PULSED		(1 << 1) // 65 us pulsed DRDY instead of latched
 #define CTRL7_LPF1_G_EN			(1 << 0)
 #define CTRL8_MUST_SET			(1 << 2) // CTRL8 bit 2 must be written as 1
 #define CTRL9_LPF2_XL_EN		(1 << 3) // low-pass path (HP_SLOPE_XL_EN left at 0)
@@ -175,7 +176,7 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	ok = ok && write_reg(dev, REG_CTRL7, lpf1_en ? CTRL7_LPF1_G_EN : 0);
 
 	// In DRDY mode mask the data-ready signal until the filters have settled.
-	ok = ok && write_reg(dev, REG_CTRL4, dev->use_drdy ? CTRL4_DRDY_MASK : 0);
+	ok = ok && write_reg(dev, REG_CTRL4, dev->use_drdy ? (CTRL4_DRDY_MASK | CTRL4_DRDY_PULSED) : 0);
 
 	// Enable the sensors last (writing the ODR powers them up in high-performance mode,
 	// OP_MODE_XL/OP_MODE_G = 0).
