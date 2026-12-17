@@ -29,7 +29,8 @@ typedef enum {
 	I2C_BB_RATE_100K = 0,
 	I2C_BB_RATE_200K,
 	I2C_BB_RATE_400K,
-	I2C_BB_RATE_700K
+	I2C_BB_RATE_700K,
+	I2C_BB_RATE_1000K
 } I2C_BB_RATE;
 
 typedef struct {

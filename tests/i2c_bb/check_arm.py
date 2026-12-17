@@ -51,7 +51,8 @@ EXPECTED_TIMING = {
     0: (ns_to_cyc(4700), ns_to_cyc(4000), ns_to_cyc(10000), ns_to_cyc(250)),
     1: (ns_to_cyc(2500), ns_to_cyc(2000), ns_to_cyc(5000), ns_to_cyc(250)),
     2: (ns_to_cyc(1300), ns_to_cyc(600), ns_to_cyc(2500), ns_to_cyc(150)),
-    3: (ns_to_cyc(1300), ns_to_cyc(600), ns_to_cyc(1900), ns_to_cyc(150)),
+    3: (ns_to_cyc(700), ns_to_cyc(400), ns_to_cyc(1250), ns_to_cyc(100)),
+    4: (ns_to_cyc(500), ns_to_cyc(300), ns_to_cyc(1000), ns_to_cyc(100)),
     255: (ns_to_cyc(2500), ns_to_cyc(2000), ns_to_cyc(5000), ns_to_cyc(250)),
 }
 
@@ -81,6 +82,7 @@ def check(
     rate,
     stretch=0,
     step=1,
+    rise_reads=0,
     probe=False,
     nack_edge=None,
     stuck_sda_stop=False,
@@ -176,7 +178,13 @@ def check(
             return (0xFFFFFFF0 + (timer_reads - 1) * step) & 0xFFFFFFFF
         if address == GPIOA + 16:
             scl_reads += 1
-            if stretch and edge == stretch and scl_reads <= hold_reads:
+            if stretch and edge == stretch:
+                # Hold SCL low past the 1 us DWT rise-poll window and until
+                # wait_for_scl_slow() has performed hold_reads TIM5 samples.
+                if timer_reads < hold_reads:
+                    return 0
+            elif rise_reads and scl and scl_reads <= rise_reads:
+                # Model STM32F4 2-HCLK IDR synchronizer + open-drain RC rise.
                 return 0
             if scl and last_scl_obs_high is None:
                 last_scl_obs_high = dwt
@@ -267,13 +275,17 @@ if __name__ == "__main__":
         if len(fields) == 3:
             symbols[fields[2]] = int(fields[0], 16)
 
-    for rate in (0, 1, 2, 3, 255):
+    for rate in (0, 1, 2, 3, 4, 255):
         check(image, symbols, rate)
+    # Short open-drain SCL rise (3 low IDR reads on every rising edge) must
+    # stay inside the DWT rise-poll fast path with zero TIM5 reads.
+    check(image, symbols, 4, rise_reads=3)
+    check(image, symbols, 3, rise_reads=3)
     for edge in (1, 19, 29, 137):  # Write, repeated START, read, STOP.
-        check(image, symbols, 3, stretch=edge, step=20)
+        check(image, symbols, 4, stretch=edge, step=20)
     for step in (2800, 2801, 140001):
-        check(image, symbols, 3, stretch=29, step=step)
-    check(image, symbols, 3, probe=True)
+        check(image, symbols, 4, stretch=29, step=step)
+    check(image, symbols, 4, probe=True)
     check(image, symbols, 2, nack_edge=9)   # Address NACK in tx_rx returns false.
     check(image, symbols, 2, nack_edge=18)  # Data NACK in tx_rx returns false.
     check(image, symbols, 2, stuck_sda_stop=True, stuck_sda_reading=True)

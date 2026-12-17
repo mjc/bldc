@@ -68,6 +68,9 @@ static I2C_BB_RATE hz_to_rate(uint32_t bus_hz) {
 	if (bus_hz == 0) {
 		return I2C_BB_RATE_400K; // default
 	}
+	if (bus_hz >= 1000000) {
+		return I2C_BB_RATE_1000K;
+	}
 	if (bus_hz >= 700000) {
 		return I2C_BB_RATE_700K;
 	}

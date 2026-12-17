@@ -22,7 +22,7 @@
 
 // This is based on https://en.wikipedia.org/wiki/I%C2%B2C
 
-// Macros
+// Macros (used by init, bus recovery, and slow clock-stretch paths)
 #define SDA_LOW()				palClearPad(s->sda_gpio, s->sda_pin)
 #define SDA_HIGH()				palSetPad(s->sda_gpio, s->sda_pin)
 #define SCL_LOW()				palClearPad(s->scl_gpio, s->scl_pin)
@@ -32,6 +32,10 @@
 
 // Round up so integer cycle counts never undercut the minimum nanosecond spec.
 #define NS_TO_CYC(ns) ((uint32_t)(((uint64_t)STM32_HCLK * (ns) + 999999999ULL) / 1000000000ULL))
+
+// Bounded DWT rise-time poll before entering out-of-line TIM5 clock stretching.
+// Covers STM32F4's 2-HCLK GPIO IDR synchronizer plus open-drain RC rise time.
+#define SCL_RISE_POLL_CYC NS_TO_CYC(1000)
 
 typedef struct {
 	uint16_t low;		// t_LOW: min SCL low duration (SCL_LOW -> SCL_HIGH)
@@ -44,6 +48,10 @@ typedef struct {
 
 typedef struct {
 	const i2c_timing *t;
+	stm32_gpio_t *sda_gpio;
+	stm32_gpio_t *scl_gpio;
+	uint16_t sda_mask;
+	uint16_t scl_mask;
 	uint32_t scl_low_ts;
 } i2c_ctx;
 
@@ -87,42 +95,91 @@ static inline const i2c_timing *timing_for_rate(I2C_BB_RATE rate) {
 			.setup_sta = NS_TO_CYC(1300),
 			.buf = NS_TO_CYC(1300),
 		},
-		// BMI160 Table 28 Fast-mode phase minima without 2.5us period cap (<=526 kHz).
+		// <=800 kHz deterministic timing matching legacy timer_sleep(0.0) 700K
+		// bus speed across existing 700 kHz boards without further overclocking.
 		[I2C_BB_RATE_700K] = {
-			.low = NS_TO_CYC(1300),
-			.high = NS_TO_CYC(600),
-			.period = NS_TO_CYC(1900),
-			.setup_dat = NS_TO_CYC(150),
+			.low = NS_TO_CYC(700),
+			.high = NS_TO_CYC(400),
+			.period = NS_TO_CYC(1250),
+			.setup_dat = NS_TO_CYC(100),
 			.setup_sta = NS_TO_CYC(600),
 			.buf = NS_TO_CYC(1300),
 		},
+		// Fast-mode Plus (<=1 MHz) for 1 MHz-capable IMUs with stiff pull-ups
+		// (e.g. BMI160 with 1 kOhm pull-ups).
+		[I2C_BB_RATE_1000K] = {
+			.low = NS_TO_CYC(500),
+			.high = NS_TO_CYC(300),
+			.period = NS_TO_CYC(1000),
+			.setup_dat = NS_TO_CYC(100),
+			.setup_sta = NS_TO_CYC(500),
+			.buf = NS_TO_CYC(1000),
+		},
 	};
 
-	return &timings[(unsigned)rate <= I2C_BB_RATE_700K ? rate : I2C_BB_RATE_200K];
+	return &timings[(unsigned)rate <= I2C_BB_RATE_1000K ? rate : I2C_BB_RATE_200K];
 }
 
 static inline uint32_t dwt_now(void) {
 	return chSysGetRealtimeCounterX();
 }
 
-static inline void dwt_wait_since(uint32_t start, uint32_t cycles) {
-	while ((uint32_t)(dwt_now() - start) < cycles) {
-	}
+static inline uint32_t dwt_wait_since(uint32_t start, uint32_t cycles) {
+	uint32_t now;
+	do {
+		now = dwt_now();
+	} while ((uint32_t)(now - start) < cycles);
+	return now;
+}
+
+static inline void ctx_sda_low(const i2c_ctx *ctx) {
+	ctx->sda_gpio->BSRR.H.clear = ctx->sda_mask;
+}
+
+static inline void ctx_sda_high(const i2c_ctx *ctx) {
+	ctx->sda_gpio->BSRR.H.set = ctx->sda_mask;
+}
+
+static inline void ctx_scl_low(const i2c_ctx *ctx) {
+	ctx->scl_gpio->BSRR.H.clear = ctx->scl_mask;
+}
+
+static inline void ctx_scl_high(const i2c_ctx *ctx) {
+	ctx->scl_gpio->BSRR.H.set = ctx->scl_mask;
+}
+
+static inline bool ctx_read_sda(const i2c_ctx *ctx) {
+	return (ctx->sda_gpio->IDR & ctx->sda_mask) != 0U;
+}
+
+static inline bool ctx_read_scl(const i2c_ctx *ctx) {
+	return (ctx->scl_gpio->IDR & ctx->scl_mask) != 0U;
 }
 
 static inline i2c_ctx ctx_init(const i2c_bb_state *s) {
 	return (i2c_ctx){
 		.t = timing_for_rate(s->rate),
+		.sda_gpio = s->sda_gpio,
+		.scl_gpio = s->scl_gpio,
+		.sda_mask = (uint16_t)(1U << s->sda_pin),
+		.scl_mask = (uint16_t)(1U << s->scl_pin),
 		.scl_low_ts = dwt_now(),
 	};
 }
 
-static inline bool scl_release(i2c_bb_state *s) {
-	SCL_HIGH();
-	if (READ_SCL()) {
-		return true;
+static inline bool scl_release(i2c_bb_state *s, const i2c_ctx *ctx, uint32_t *high_ts) {
+	ctx_scl_high(ctx);
+	uint32_t rise_ts = dwt_now();
+	while (!ctx_read_scl(ctx)) {
+		if ((uint32_t)(dwt_now() - rise_ts) >= SCL_RISE_POLL_CYC) {
+			if (!wait_for_scl_slow(s)) {
+				return false;
+			}
+			break;
+		}
 	}
-	return wait_for_scl_slow(s);
+	*high_ts = dwt_now();
+	return true;
 }
 
 void i2c_bb_init(i2c_bb_state *s) {
@@ -289,55 +346,61 @@ static void i2c_start_cond(i2c_bb_state *s, i2c_ctx *ctx) {
 
 	if (s->has_started) {
 		// Repeated START: release SDA while SCL is low and satisfy t_LOW + t_SU;DAT.
-		SDA_HIGH();
+		ctx_sda_high(ctx);
 		uint32_t sda_ts = dwt_now();
-		dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
-		dwt_wait_since(sda_ts, ctx->t->setup_dat);
+		uint32_t now = dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
+		if ((uint32_t)(now - sda_ts) < ctx->t->setup_dat) {
+			dwt_wait_since(sda_ts, ctx->t->setup_dat);
+		}
 	}
 
 	// SCL can still be held low after a timed-out STOP.
-	if (!scl_release(s)) {
+	uint32_t scl_high_ts;
+	if (!scl_release(s, ctx, &scl_high_ts)) {
 		return;
 	}
-	uint32_t scl_high_ts = dwt_now();
 	dwt_wait_since(scl_high_ts, ctx->t->setup_sta);
 
-	if (READ_SDA() == 0) {
+	if (!ctx_read_sda(ctx)) {
 //		arbitration_lost();
 		s->has_error = true;
 		return;
 	}
 
 	// SCL is high, set SDA from 1 to 0 and satisfy START hold (t_HD;STA).
-	SDA_LOW();
+	ctx_sda_low(ctx);
 	uint32_t sda_ts = dwt_now();
 	dwt_wait_since(sda_ts, ctx->t->setup_sta);
 
-	SCL_LOW();
+	ctx_scl_low(ctx);
 	ctx->scl_low_ts = dwt_now();
 	s->has_started = true;
 }
 
 static void i2c_stop_cond(i2c_bb_state *s, i2c_ctx *ctx) {
-	SDA_LOW();
+	ctx_sda_low(ctx);
 	uint32_t sda_ts = dwt_now();
-	dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
-	dwt_wait_since(sda_ts, ctx->t->setup_dat);
+	uint32_t now = dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
+	if ((uint32_t)(now - sda_ts) < ctx->t->setup_dat) {
+		dwt_wait_since(sda_ts, ctx->t->setup_dat);
+	}
 
-	if (!scl_release(s)) {
-		SDA_HIGH();
+	uint32_t scl_high_ts;
+	if (!scl_release(s, ctx, &scl_high_ts)) {
+		ctx_sda_high(ctx);
 		s->has_started = false;
 		return;
 	}
-	uint32_t scl_high_ts = dwt_now();
-	dwt_wait_since(scl_high_ts, ctx->t->setup_sta);
-	dwt_wait_since(ctx->scl_low_ts, ctx->t->period);
+	now = dwt_wait_since(scl_high_ts, ctx->t->setup_sta);
+	if ((uint32_t)(now - ctx->scl_low_ts) < ctx->t->period) {
+		dwt_wait_since(ctx->scl_low_ts, ctx->t->period);
+	}
 
-	SDA_HIGH();
+	ctx_sda_high(ctx);
 	uint32_t stop_ts = dwt_now();
 	dwt_wait_since(stop_ts, ctx->t->buf);
 
-	if (READ_SDA() == 0) {
+	if (!ctx_read_sda(ctx)) {
 		i2c_stop_recover_sda(s, ctx);
 		return;
 	}
@@ -351,33 +414,39 @@ static __attribute__((noinline)) void i2c_stop_recover_sda(i2c_bb_state *s, i2c_
 	// A receiver holding ACK would treat nine more clocks as a write of 0xff.
 	s->has_error = true;
 	for (int i = 0; s->reading && i < 9; i++) {
-		SCL_LOW();
+		ctx_scl_low(ctx);
 		ctx->scl_low_ts = dwt_now();
 		dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
-		if (!scl_release(s)) {
+		uint32_t hi_ts;
+		if (!scl_release(s, ctx, &hi_ts)) {
 			s->has_started = false;
 			return;
 		}
-		uint32_t hi_ts = dwt_now();
-		dwt_wait_since(hi_ts, ctx->t->high);
-		dwt_wait_since(ctx->scl_low_ts, ctx->t->period);
+		uint32_t now = dwt_wait_since(hi_ts, ctx->t->high);
+		if ((uint32_t)(now - ctx->scl_low_ts) < ctx->t->period) {
+			dwt_wait_since(ctx->scl_low_ts, ctx->t->period);
+		}
 	}
 	// The falling edge also lets a receiver release its ACK before STOP.
-	SCL_LOW();
+	ctx_scl_low(ctx);
 	ctx->scl_low_ts = dwt_now();
-	SDA_LOW();
+	ctx_sda_low(ctx);
 	uint32_t r_sda_ts = dwt_now();
-	dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
-	dwt_wait_since(r_sda_ts, ctx->t->setup_dat);
-	if (!scl_release(s)) {
-		SDA_HIGH();
+	uint32_t now = dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
+	if ((uint32_t)(now - r_sda_ts) < ctx->t->setup_dat) {
+		dwt_wait_since(r_sda_ts, ctx->t->setup_dat);
+	}
+	uint32_t r_hi_ts;
+	if (!scl_release(s, ctx, &r_hi_ts)) {
+		ctx_sda_high(ctx);
 		s->has_started = false;
 		return;
 	}
-	uint32_t r_hi_ts = dwt_now();
-	dwt_wait_since(r_hi_ts, ctx->t->setup_sta);
-	dwt_wait_since(ctx->scl_low_ts, ctx->t->period);
-	SDA_HIGH();
+	now = dwt_wait_since(r_hi_ts, ctx->t->setup_sta);
+	if ((uint32_t)(now - ctx->scl_low_ts) < ctx->t->period) {
+		dwt_wait_since(ctx->scl_low_ts, ctx->t->period);
+	}
+	ctx_sda_high(ctx);
 	uint32_t r_stop_ts = dwt_now();
 	dwt_wait_since(r_stop_ts, ctx->t->buf);
 
@@ -387,60 +456,68 @@ static __attribute__((noinline)) void i2c_stop_recover_sda(i2c_bb_state *s, i2c_
 
 static void i2c_write_bit(i2c_bb_state *s, i2c_ctx *ctx, bool bit) {
 	if (bit) {
-		SDA_HIGH();
+		ctx_sda_high(ctx);
 	} else {
-		SDA_LOW();
+		ctx_sda_low(ctx);
 	}
 	uint32_t sda_ts = dwt_now();
 
 	// Satisfy minimum SCL low time and SDA setup time before raising SCL.
-	dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
-	dwt_wait_since(sda_ts, ctx->t->setup_dat);
+	uint32_t now = dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
+	if ((uint32_t)(now - sda_ts) < ctx->t->setup_dat) {
+		dwt_wait_since(sda_ts, ctx->t->setup_dat);
+	}
 
-	if (!scl_release(s)) {
-		SDA_HIGH();
+	uint32_t scl_high_ts;
+	if (!scl_release(s, ctx, &scl_high_ts)) {
+		ctx_sda_high(ctx);
 		return;
 	}
-	uint32_t scl_high_ts = dwt_now();
 
 	// Satisfy full SCL high time after physical SCL readback and minimum period.
-	dwt_wait_since(scl_high_ts, ctx->t->high);
-	dwt_wait_since(ctx->scl_low_ts, ctx->t->period);
+	now = dwt_wait_since(scl_high_ts, ctx->t->high);
+	if ((uint32_t)(now - ctx->scl_low_ts) < ctx->t->period) {
+		dwt_wait_since(ctx->scl_low_ts, ctx->t->period);
+	}
 
 	// If SDA is high, check that nobody else is driving SDA.
-	if (bit && (READ_SDA() == 0)) {
+	if (bit && !ctx_read_sda(ctx)) {
 //		arbitration_lost();
 		s->has_error = true;
 	}
 
 	// Clear SCL to low in preparation for next change.
-	SCL_LOW();
+	ctx_scl_low(ctx);
 	ctx->scl_low_ts = dwt_now();
 }
 
 static bool i2c_read_bit(i2c_bb_state *s, i2c_ctx *ctx) {
 	// Let the slave drive data.
-	SDA_HIGH();
+	ctx_sda_high(ctx);
 	uint32_t sda_ts = dwt_now();
 
 	// Satisfy minimum SCL low time and SDA release setup before raising SCL.
-	dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
-	dwt_wait_since(sda_ts, ctx->t->setup_dat);
+	uint32_t now = dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
+	if ((uint32_t)(now - sda_ts) < ctx->t->setup_dat) {
+		dwt_wait_since(sda_ts, ctx->t->setup_dat);
+	}
 
-	if (!scl_release(s)) {
+	uint32_t scl_high_ts;
+	if (!scl_release(s, ctx, &scl_high_ts)) {
 		return false;
 	}
-	uint32_t scl_high_ts = dwt_now();
 
 	// Satisfy full SCL high time after physical SCL readback and minimum period.
-	dwt_wait_since(scl_high_ts, ctx->t->high);
-	dwt_wait_since(ctx->scl_low_ts, ctx->t->period);
+	now = dwt_wait_since(scl_high_ts, ctx->t->high);
+	if ((uint32_t)(now - ctx->scl_low_ts) < ctx->t->period) {
+		dwt_wait_since(ctx->scl_low_ts, ctx->t->period);
+	}
 
 	// SCL is high, read out bit.
-	bool bit = READ_SDA();
+	bool bit = ctx_read_sda(ctx);
 
 	// Set SCL low in preparation for next operation.
-	SCL_LOW();
+	ctx_scl_low(ctx);
 	ctx->scl_low_ts = dwt_now();
 
 	return bit;
