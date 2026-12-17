@@ -324,15 +324,18 @@ static THD_FUNCTION(thread_func, arg) {
 	float max_work_s = 0.0f;
 
 	while (!chThdShouldTerminateX()) {
+		uint32_t ts = 0;
 		bool drdy = false;
 		if (m_drdy_active) {
-			drdy = drdy_wait(m_drdy, DRDY_TIMEOUT_PERIODS * period);
+			drdy = drdy_wait(m_drdy, DRDY_TIMEOUT_PERIODS * period, &ts);
 			if (chThdShouldTerminateX()) {
 				break;
 			}
 		}
 
-		uint32_t ts = drdy ? drdy_timestamp(m_drdy) : timer_time_now();
+		if (!drdy) {
+			ts = timer_time_now();
+		}
 		uint32_t work_start = drdy ? timer_time_now() : ts;
 
 		float accel[3], gyro[3], mag[3];
