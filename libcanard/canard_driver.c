@@ -1183,10 +1183,12 @@ static void handle_file_read_response(CanardInstance* ins, CanardRxTransfer* tra
 
 	// Write to flash, skip the first 6 bytes for Size and CRC so need to add 6 always
 	uint16_t flash_res = flash_helper_write_new_app_data(fw_update.ofs+6, buf, len);
+	if (flash_res != FLASH_COMPLETE) {
+		fw_update.node_id = 0;
+		fw_update.last_ms = 0;
+		return;
+	}
 	fw_update.ofs += len;
-	
-	// TODO: Check result and abort on failure.
-	(void)flash_res;
 
 	// If the packet is incomplete that means that was the last packet (might be an issue if the last packet is exactly full)
 	// however Ardupilot seems to be handling this same way, and no issues have been reported so far.
@@ -1221,6 +1223,10 @@ static void handle_file_read_response(CanardInstance* ins, CanardRxTransfer* tra
 		buffer_append_uint16(sizecrc, app_crc, &ind);
 
 		flash_res = flash_helper_write_new_app_data(0, sizecrc, sizeof(sizecrc));
+		if (flash_res != FLASH_COMPLETE) {
+			fw_update.last_ms = 0;
+			return;
+		}
 
 		if (debug_level == 8) {
 			// Print data for debuging
