@@ -149,6 +149,7 @@ uint16_t flash_helper_erase_new_app(uint32_t new_app_size) {
 
 	utils_sys_lock_cnt();
 	timeout_configure_IWDT_slowest();
+	memset(code_checks, 0, sizeof(code_checks));
 
 	for (int i = 0;i < NEW_APP_SECTORS;i++) {
 		if (new_app_size > flash_addr[NEW_APP_BASE + i]) {
@@ -178,6 +179,9 @@ uint16_t flash_helper_erase_bootloader(void) {
 }
 
 uint16_t flash_helper_write_new_app_data(uint32_t offset, uint8_t *data, uint32_t len) {
+	if (len > 0 && offset < (NEW_APP_SECTORS * 1024U * 128U)) {
+		memset(code_checks, 0, sizeof(code_checks));
+	}
 	return write_data(flash_addr[NEW_APP_BASE] + offset, data, len);
 }
 
