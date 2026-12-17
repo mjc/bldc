@@ -140,11 +140,14 @@ void timeout_configure_IWDT_slowest(void) {
 		IWDG_ReloadCounter();
 	}
 
+	// Keep WriteAccess_Enable through SetPrescaler atomic against timeout_thread's IWDG_ReloadCounter().
+	syssts_t sts = chSysGetStatusAndLockX();
 	// Unlock register
 	IWDG_WriteAccessCmd(IWDG_WriteAccess_Enable);
 	// Update configuration
 	IWDG_SetReload(4000);
 	IWDG_SetPrescaler(IWDG_Prescaler_256);
+	chSysRestoreStatusX(sts);
 
 	// Wait for the new configuration to be taken into account
 	while(((IWDG->SR & IWDG_SR_RVU) != 0) || ((IWDG->SR & IWDG_SR_PVU) != 0)) {
@@ -158,24 +161,26 @@ void timeout_configure_IWDT(void) {
 		return;
 	}
 
-	SHUTDOWN_SET_SAMPLING_DISABLED(false);
-
 	while(((IWDG->SR & IWDG_SR_RVU) != 0) || ((IWDG->SR & IWDG_SR_PVU) != 0)) {
 		// Continue to kick the dog
 		IWDG_ReloadCounter();
 	}
 
+	syssts_t sts = chSysGetStatusAndLockX();
 	// Unlock register
 	IWDG_WriteAccessCmd(IWDG_WriteAccess_Enable);
 	// Update configuration
 	IWDG_SetReload(140);
 	IWDG_SetPrescaler(IWDG_Prescaler_4);
+	chSysRestoreStatusX(sts);
 
 	// Wait for the new configuration to be taken into account
 	while(((IWDG->SR & IWDG_SR_RVU) != 0) || ((IWDG->SR & IWDG_SR_PVU) != 0)) {
 		// Continue to kick the dog
 		IWDG_ReloadCounter();
 	}
+
+	SHUTDOWN_SET_SAMPLING_DISABLED(false);
 }
 
 bool timeout_had_IWDG_reset(void) {
