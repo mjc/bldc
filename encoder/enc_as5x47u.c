@@ -84,8 +84,9 @@ enum {
 
 // Private functions
 static void AS5x47U_determinate_if_connected(AS5x47U_config_t *cfg, bool was_last_valid);
-static void AS5x47U_start_spi_exchange_precalc_crc(AS5x47U_config_t *cfg,
+static void AS5x47U_spi_exchange_precalc_crc(AS5x47U_config_t *cfg,
 		uint16_t tx_data, uint8_t tx_crc);
+static bool AS5x47U_process_rx(AS5x47U_config_t *cfg);
 static void AS5x47U_process_pos(AS5x47U_config_t *cfg, uint16_t posData);
 
 static uint8_t enc_as5x47u_crc8(const uint8_t *data, size_t len, const uint8_t inital) {
@@ -117,124 +118,122 @@ static uint8_t enc_as5x47u_crc8(const uint8_t *data, size_t len, const uint8_t i
 	return cksum;
 }
 
-void enc_as5x47u_spi_callback(SPIDriver *pspi) {
-	if (pspi != NULL && pspi->app_arg != NULL) {
-		AS5x47U_config_t *cfg = (AS5x47U_config_t*)pspi->app_arg;
-		spiUnselectI(cfg->spi_dev);
-	
-		// Determine time step for error rate calculation
-		const float alpha = ema_alpha_tau(1.0, timer_seconds_elapsed_since(cfg->state.last_update_time));
-		cfg->state.last_update_time = timer_time_now();
+static bool AS5x47U_process_rx(AS5x47U_config_t *cfg) {
+	bool follow_up_pos = false;
 
-		uint8_t rx_crc = cfg->state.rx_buf[2];
-		uint8_t calc_crc = enc_as5x47u_crc8(cfg->state.rx_buf, 2, 0xC4) ^ 0xFF;
-		uint16_t rx_data = cfg->state.rx_buf[0] << 8 | cfg->state.rx_buf[1];
-		if (calc_crc == rx_crc) {
-			AS5x47U_determinate_if_connected(cfg, true);
-			cfg->state.sensor_diag.is_error =
-				(uint8_t)((rx_data & AS5x47U_SPI_ERROR_FLAG_MASK) != 0);
+	// Determine time step for error rate calculation
+	const float alpha = ema_alpha_tau(1.0, timer_seconds_elapsed_since(cfg->state.last_update_time));
+	cfg->state.last_update_time = timer_time_now();
 
-			if (!cfg->state.sensor_diag.is_error) {
-				ema_step(&cfg->state.spi_error_rate, 0.0, alpha);
+	uint8_t rx_crc = cfg->state.rx_buf[2];
+	uint8_t calc_crc = enc_as5x47u_crc8(cfg->state.rx_buf, 2, 0xC4) ^ 0xFF;
+	uint16_t rx_data = cfg->state.rx_buf[0] << 8 | cfg->state.rx_buf[1];
+	if (calc_crc == rx_crc) {
+		AS5x47U_determinate_if_connected(cfg, true);
+		cfg->state.sensor_diag.is_error =
+			(uint8_t)((rx_data & AS5x47U_SPI_ERROR_FLAG_MASK) != 0);
 
-				switch(cfg->state.spi_seq) {
-				case SPI_SEQ_TX_MAG_RX_POS:
-					// Receive position, then request position while receiving magnitude
-					AS5x47U_process_pos(cfg, rx_data);
-					cfg->state.spi_seq = SPI_SEQ_TX_POS_RX_MAG;
-					AS5x47U_start_spi_exchange_precalc_crc(
-						cfg, AS5x47U_SPI_READ_POS_MSG, AS5x47U_SPI_READ_POS_CRC);
-					break;
+		if (!cfg->state.sensor_diag.is_error) {
+			ema_step(&cfg->state.spi_error_rate, 0.0, alpha);
 
-				case SPI_SEQ_TX_POS_RX_MAG:
-					// Receive magnitude
-					cfg->state.sensor_diag.serial_magnitude = rx_data;
-					cfg->state.sensor_diag.magnitude = rx_data
-						& AS5x47U_SPI_EXCLUDE_PARITY_AND_ERROR_BITMASK;
-					cfg->state.spi_seq = SPI_SEQ_TX_AGC_RX_POS;
-					break;
+			switch(cfg->state.spi_seq) {
+			case SPI_SEQ_TX_MAG_RX_POS:
+				// Receive position, then request position while receiving magnitude
+				AS5x47U_process_pos(cfg, rx_data);
+				cfg->state.spi_seq = SPI_SEQ_TX_POS_RX_MAG;
+				follow_up_pos = true;
+				break;
 
-				case SPI_SEQ_TX_AGC_RX_POS:
-					// Receive position, then request position while receiving AGC
-					AS5x47U_process_pos(cfg, rx_data);
-					cfg->state.spi_seq = SPI_SEQ_TX_POS_RX_AGC;
-					AS5x47U_start_spi_exchange_precalc_crc(
-						cfg, AS5x47U_SPI_READ_POS_MSG, AS5x47U_SPI_READ_POS_CRC);
-					break;
+			case SPI_SEQ_TX_POS_RX_MAG:
+				// Receive magnitude
+				cfg->state.sensor_diag.serial_magnitude = rx_data;
+				cfg->state.sensor_diag.magnitude = rx_data
+					& AS5x47U_SPI_EXCLUDE_PARITY_AND_ERROR_BITMASK;
+				cfg->state.spi_seq = SPI_SEQ_TX_AGC_RX_POS;
+				break;
 
-				case SPI_SEQ_TX_POS_RX_AGC:
-					// Receive AGC
-					cfg->state.sensor_diag.serial_AGC_value = rx_data;
-					cfg->state.sensor_diag.AGC_value = (uint8_t)rx_data;
-					cfg->state.spi_seq = SPI_SEQ_TX_DIAG_RX_POS;
-					break;
-				case SPI_SEQ_TX_DIAG_RX_POS:
-					// Receive position, then request position while requesting diagnostic flags
-					AS5x47U_process_pos(cfg, rx_data);
-					cfg->state.spi_seq = SPI_SEQ_TX_POS_RX_DIAG;
-					AS5x47U_start_spi_exchange_precalc_crc(
-							cfg, AS5x47U_SPI_READ_POS_MSG, AS5x47U_SPI_READ_POS_CRC);
-					break;
+			case SPI_SEQ_TX_AGC_RX_POS:
+				// Receive position, then request position while receiving AGC
+				AS5x47U_process_pos(cfg, rx_data);
+				cfg->state.spi_seq = SPI_SEQ_TX_POS_RX_AGC;
+				follow_up_pos = true;
+				break;
 
-				case SPI_SEQ_TX_POS_RX_DIAG:
-					// Receive diagnostic flags
-					cfg->state.sensor_diag.serial_diag_flgs = rx_data;
-					cfg->state.sensor_diag.is_broken_hall =
-							(rx_data >> AS5x47U_SPI_DIAG_FUSA_ERROR_BIT_POS) & 1;
-					cfg->state.sensor_diag.is_COF =
-							(rx_data >> AS5x47U_SPI_DIAG_COF_BIT_POS) & 1;
-					cfg->state.sensor_diag.is_Comp_low =
-							(rx_data >> AS5x47U_SPI_DIAG_COMP_LOW_BIT_POS) & 1;
-					cfg->state.sensor_diag.is_Comp_high =
-							(rx_data >> AS5x47U_SPI_DIAG_COMP_HIGH_BIT_POS) & 1;
-					cfg->state.spi_seq = SPI_SEQ_TX_ERRFL_RX_POS;
-					break;
+			case SPI_SEQ_TX_POS_RX_AGC:
+				// Receive AGC
+				cfg->state.sensor_diag.serial_AGC_value = rx_data;
+				cfg->state.sensor_diag.AGC_value = (uint8_t)rx_data;
+				cfg->state.spi_seq = SPI_SEQ_TX_DIAG_RX_POS;
+				break;
 
-				case SPI_SEQ_TX_ERRFL_RX_POS:
-					// Receive position, then request pos while receiving error flags
-					AS5x47U_process_pos(cfg, rx_data);
-					cfg->state.spi_seq = SPI_SEQ_TX_POS_RX_ERRFL;
-					AS5x47U_start_spi_exchange_precalc_crc(
-							cfg, AS5x47U_SPI_READ_POS_MSG, AS5x47U_SPI_READ_POS_CRC);
-					break;
-				case SPI_SEQ_TX_POS_RX_ERRFL:
-					// Receive error flags
-					cfg->state.spi_seq = 0;
-					cfg->state.sensor_diag.serial_error_flgs = rx_data;
-					cfg->state.sensor_diag.is_wdtst =
-							(rx_data >> AS5x47U_SPI_ERRFL_WDTST_BIT_POS) & 1;
-					cfg->state.sensor_diag.is_crc_error =
-							(rx_data >> AS5x47U_SPI_ERRFL_CRC_ERROR_BIT_POS) & 1;
-					cfg->state.sensor_diag.is_mag_half =
-							(rx_data >> AS5x47U_SPI_ERRFL_MAG_HALF_BIT_POS) & 1;
-					cfg->state.spi_seq = SPI_SEQ_TX_MAG_RX_POS;
-					break;
-				case SPI_SEQ_PREV_ERR:
-					// Not sure what was just received, but just requested ERRFL, so ignore rx
-					// data and prepare to receive ERRFL next exchange
-					cfg->state.spi_seq = SPI_SEQ_TX_POS_RX_ERRFL;
-					break;
-				default:
-					// Something went wrong, just start the sequence over.
-					cfg->state.spi_seq = SPI_SEQ_TX_MAG_RX_POS;
-					break;
-				}
-			} else {
-				// Error flag is set
-				AS5x47U_determinate_if_connected(cfg, true); // Encoder is connected...
-				ema_step(&cfg->state.spi_error_rate, 1.0, alpha); // But there is an error
-				++cfg->state.spi_error_cnt;
-				// Error flag is set so need to read error register next
-				cfg->state.spi_seq = SPI_SEQ_PREV_ERR;
+			case SPI_SEQ_TX_DIAG_RX_POS:
+				// Receive position, then request position while requesting diagnostic flags
+				AS5x47U_process_pos(cfg, rx_data);
+				cfg->state.spi_seq = SPI_SEQ_TX_POS_RX_DIAG;
+				follow_up_pos = true;
+				break;
+
+			case SPI_SEQ_TX_POS_RX_DIAG:
+				// Receive diagnostic flags
+				cfg->state.sensor_diag.serial_diag_flgs = rx_data;
+				cfg->state.sensor_diag.is_broken_hall =
+						(rx_data >> AS5x47U_SPI_DIAG_FUSA_ERROR_BIT_POS) & 1;
+				cfg->state.sensor_diag.is_COF =
+						(rx_data >> AS5x47U_SPI_DIAG_COF_BIT_POS) & 1;
+				cfg->state.sensor_diag.is_Comp_low =
+						(rx_data >> AS5x47U_SPI_DIAG_COMP_LOW_BIT_POS) & 1;
+				cfg->state.sensor_diag.is_Comp_high =
+						(rx_data >> AS5x47U_SPI_DIAG_COMP_HIGH_BIT_POS) & 1;
+				cfg->state.spi_seq = SPI_SEQ_TX_ERRFL_RX_POS;
+				break;
+
+			case SPI_SEQ_TX_ERRFL_RX_POS:
+				// Receive position, then request pos while receiving error flags
+				AS5x47U_process_pos(cfg, rx_data);
+				cfg->state.spi_seq = SPI_SEQ_TX_POS_RX_ERRFL;
+				follow_up_pos = true;
+				break;
+
+			case SPI_SEQ_TX_POS_RX_ERRFL:
+				// Receive error flags
+				cfg->state.sensor_diag.serial_error_flgs = rx_data;
+				cfg->state.sensor_diag.is_wdtst =
+						(rx_data >> AS5x47U_SPI_ERRFL_WDTST_BIT_POS) & 1;
+				cfg->state.sensor_diag.is_crc_error =
+						(rx_data >> AS5x47U_SPI_ERRFL_CRC_ERROR_BIT_POS) & 1;
+				cfg->state.sensor_diag.is_mag_half =
+						(rx_data >> AS5x47U_SPI_ERRFL_MAG_HALF_BIT_POS) & 1;
+				cfg->state.spi_seq = SPI_SEQ_TX_MAG_RX_POS;
+				break;
+
+			case SPI_SEQ_PREV_ERR:
+				// Not sure what was just received, but just requested ERRFL, so ignore rx
+				// data and prepare to receive ERRFL next exchange
+				cfg->state.spi_seq = SPI_SEQ_TX_POS_RX_ERRFL;
+				break;
+
+			default:
+				// Something went wrong, just start the sequence over.
+				cfg->state.spi_seq = SPI_SEQ_TX_MAG_RX_POS;
+				break;
 			}
 		} else {
-			// CRC error
-			AS5x47U_determinate_if_connected(cfg, false);
-			ema_step(&cfg->state.spi_error_rate, 1.0, alpha);
+			// Error flag is set
+			AS5x47U_determinate_if_connected(cfg, true); // Encoder is connected...
+			ema_step(&cfg->state.spi_error_rate, 1.0, alpha); // But there is an error
 			++cfg->state.spi_error_cnt;
+			// Error flag is set so need to read error register next
 			cfg->state.spi_seq = SPI_SEQ_PREV_ERR;
 		}
+	} else {
+		// CRC error
+		AS5x47U_determinate_if_connected(cfg, false);
+		ema_step(&cfg->state.spi_error_rate, 1.0, alpha);
+		++cfg->state.spi_error_cnt;
+		cfg->state.spi_seq = SPI_SEQ_PREV_ERR;
 	}
+
+	return follow_up_pos;
 }
 
 static void as5x47u_spi_err_callback(SPIDriver *pspi) {
@@ -261,13 +260,15 @@ bool enc_as5x47u_init(AS5x47U_config_t *cfg) {
 	palSetPadMode(cfg->mosi_gpio, cfg->mosi_pin,
 			PAL_MODE_ALTERNATE(cfg->spi_af) | PAL_STM32_OSPEED_HIGHEST);
 
-	cfg->spi_dev->app_arg = (void*)cfg;
+	spiAcquireBus(cfg->spi_dev);
+	cfg->spi_dev->app_arg = NULL;
 	cfg->spi_dev->err_cb = as5x47u_spi_err_callback;
 
-	// Set in encoder_cfg.c, kept here for visability
-	// cfg->spi_dev->config->end_cb = enc_as5x47u_spi_callback;
+	// Set in encoder_cfg.c, kept here for visibility
+	// cfg->spi_dev->config->end_cb = NULL;
 
 	spiStart(cfg->spi_dev, &(cfg->hw_spi_cfg));
+	spiReleaseBus(cfg->spi_dev);
 
 	cfg->state.spi_error_rate = 0.0;
 
@@ -276,12 +277,15 @@ bool enc_as5x47u_init(AS5x47U_config_t *cfg) {
 
 void enc_as5x47u_deinit(AS5x47U_config_t *cfg) {
 	if (cfg->spi_dev != NULL) {
+		spiAcquireBus(cfg->spi_dev);
+		spiStop(cfg->spi_dev);
+		cfg->spi_dev->app_arg = NULL;
+		spiReleaseBus(cfg->spi_dev);
+
 		palSetPadMode(cfg->miso_gpio, cfg->miso_pin, PAL_MODE_INPUT_PULLUP);
 		palSetPadMode(cfg->sck_gpio, cfg->sck_pin, PAL_MODE_INPUT_PULLUP);
 		palSetPadMode(cfg->nss_gpio, cfg->nss_pin, PAL_MODE_INPUT_PULLUP);
 		palSetPadMode(cfg->mosi_gpio, cfg->mosi_pin, PAL_MODE_INPUT_PULLUP);
-
-		spiStop(cfg->spi_dev);
 
 		cfg->state.last_enc_angle = 0.0;
 		cfg->state.spi_error_rate = 0.0;
@@ -289,44 +293,69 @@ void enc_as5x47u_deinit(AS5x47U_config_t *cfg) {
 }
 
 void enc_as5x47u_routine(AS5x47U_config_t *cfg) {
+	if (cfg->spi_dev == NULL) {
+		return;
+	}
+
+	spiAcquireBus(cfg->spi_dev);
+	if (cfg->spi_dev->state != SPI_READY) {
+		spiReleaseBus(cfg->spi_dev);
+		return;
+	}
+
+	if (cfg->spi_dev->config != &(cfg->hw_spi_cfg)) {
+		spiStart(cfg->spi_dev, &(cfg->hw_spi_cfg));
+	}
+	cfg->spi_dev->app_arg = (void*)cfg;
+	cfg->spi_dev->err_cb = as5x47u_spi_err_callback;
+
 	switch(cfg->state.spi_seq) {
 	case SPI_SEQ_TX_MAG_RX_POS:
 		// Request magnitude
-		AS5x47U_start_spi_exchange_precalc_crc(
+		AS5x47U_spi_exchange_precalc_crc(
 			cfg, AS5x47U_SPI_READ_MAGN_MSG, AS5x47U_SPI_READ_MAGN_CRC);
 		break;
 
 	case SPI_SEQ_TX_AGC_RX_POS:
 		// Request AGC
-		AS5x47U_start_spi_exchange_precalc_crc( cfg, AS5x47U_SPI_READ_AGC_MSG,
+		AS5x47U_spi_exchange_precalc_crc(cfg, AS5x47U_SPI_READ_AGC_MSG,
 				AS5x47U_SPI_READ_AGC_CRC);
 		break;
 
 	case SPI_SEQ_TX_DIAG_RX_POS:
 		// Request diagnostic flags
-		AS5x47U_start_spi_exchange_precalc_crc( cfg, AS5x47U_SPI_READ_DIAG_MSG,
+		AS5x47U_spi_exchange_precalc_crc(cfg, AS5x47U_SPI_READ_DIAG_MSG,
 				AS5x47U_SPI_READ_DIAG_CRC);
 		break;
 
 	case SPI_SEQ_TX_ERRFL_RX_POS:
 		// Request error flags
-		AS5x47U_start_spi_exchange_precalc_crc(cfg, AS5x47U_SPI_READ_ERRFL_MSG,
+		AS5x47U_spi_exchange_precalc_crc(cfg, AS5x47U_SPI_READ_ERRFL_MSG,
 				AS5x47U_SPI_READ_ERRFL_CRC);
 		break;
 
 	case SPI_SEQ_TX_POS_RX_ERRFL:
 		// ERRFL was requested after an error, request pos while receiving it
-		AS5x47U_start_spi_exchange_precalc_crc(cfg, AS5x47U_SPI_READ_POS_MSG,
+		AS5x47U_spi_exchange_precalc_crc(cfg, AS5x47U_SPI_READ_POS_MSG,
 				AS5x47U_SPI_READ_POS_CRC);
 		break;
 
 	default:
 	case SPI_SEQ_PREV_ERR:
 		// There was a problem of some sort, request ERRFL
-		AS5x47U_start_spi_exchange_precalc_crc(cfg, AS5x47U_SPI_READ_ERRFL_MSG,
+		AS5x47U_spi_exchange_precalc_crc(cfg, AS5x47U_SPI_READ_ERRFL_MSG,
 				AS5x47U_SPI_READ_ERRFL_CRC);
 		break;
 	}
+
+	if (AS5x47U_process_rx(cfg)) {
+		AS5x47U_spi_exchange_precalc_crc(
+			cfg, AS5x47U_SPI_READ_POS_MSG, AS5x47U_SPI_READ_POS_CRC);
+		AS5x47U_process_rx(cfg);
+	}
+
+	cfg->spi_dev->app_arg = NULL;
+	spiReleaseBus(cfg->spi_dev);
 }
 
 static void AS5x47U_process_pos(AS5x47U_config_t *cfg, uint16_t posData) {
@@ -362,7 +391,7 @@ static void AS5x47U_start_spi_exchange(AS5x47U_config_t *cfg, uint16_t tx_data) 
 }
 */
 
-static void AS5x47U_start_spi_exchange_precalc_crc(AS5x47U_config_t *cfg,
+static void AS5x47U_spi_exchange_precalc_crc(AS5x47U_config_t *cfg,
 		uint16_t tx_data, uint8_t tx_crc) {
 	cfg->state.tx_buf[0] = (tx_data >> 8) & 0xFF;
 	cfg->state.tx_buf[1] = tx_data & 0xFF;
@@ -376,6 +405,7 @@ static void AS5x47U_start_spi_exchange_precalc_crc(AS5x47U_config_t *cfg,
 	volatile uint32_t test = cfg->spi_dev->spi->DR;
 	(void)test; // get rid of unused warning
 
-	spiSelectI(cfg->spi_dev);
-	spiStartExchangeI(cfg->spi_dev, 3, cfg->state.tx_buf, cfg->state.rx_buf);
+	spiSelect(cfg->spi_dev);
+	spiExchange(cfg->spi_dev, 3, cfg->state.tx_buf, cfg->state.rx_buf);
+	spiUnselect(cfg->spi_dev);
 }

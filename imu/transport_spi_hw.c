@@ -42,6 +42,28 @@ static void spi_err_cb(SPIDriver *spip) {
 	}
 }
 
+static bool spi_hw_begin(transport_t *t, volatile bool *err) {
+	SPIDriver *spid = dev_of(t);
+	spiAcquireBus(spid);
+	if (spid->state != SPI_READY) {
+		spiReleaseBus(spid);
+		return false;
+	}
+	if (spid->config != &t->bus.spi_hw.cfg) {
+		spiStart(spid, &t->bus.spi_hw.cfg);
+	}
+	spid->err_cb = spi_err_cb;
+	spid->app_arg = (void *)err;
+	spiSelect(spid);
+	return true;
+}
+
+static void spi_hw_end(SPIDriver *spid) {
+	spiUnselect(spid);
+	spid->app_arg = NULL;
+	spiReleaseBus(spid);
+}
+
 static bool read_reg(transport_t *t, uint8_t dev_addr, uint8_t reg, uint8_t *rx, size_t len) {
 	(void)dev_addr;
 	if (len > IMU_MAX_BURST) {
@@ -55,16 +77,14 @@ static bool read_reg(transport_t *t, uint8_t dev_addr, uint8_t reg, uint8_t *rx,
 	memset(txd + 1, 0, len);
 
 	volatile bool err = false;
-	spiAcquireBus(spid);
-	spid->app_arg = (void *)&err;
-	spiSelect(spid);
+	if (!spi_hw_begin(t, &err)) {
+		return false;
+	}
 	// One full-duplex exchange (address byte + len bytes read back), not a separate
 	// send-then-receive: a single bus acquisition and DMA setup per read instead of
 	// two. The halved per-read overhead matters at the sampling burst rate.
 	spiExchange(spid, 1 + len, txd, rxd);
-	spiUnselect(spid);
-	spid->app_arg = NULL;
-	spiReleaseBus(spid);
+	spi_hw_end(spid);
 
 	if (err) {
 		return false;
@@ -85,13 +105,11 @@ static bool write_reg(transport_t *t, uint8_t dev_addr, uint8_t reg, const uint8
 	memcpy(txd + 1, tx, len);
 
 	volatile bool err = false;
-	spiAcquireBus(spid);
-	spid->app_arg = (void *)&err;
-	spiSelect(spid);
+	if (!spi_hw_begin(t, &err)) {
+		return false;
+	}
 	spiSend(spid, 1 + len, txd);
-	spiUnselect(spid);
-	spid->app_arg = NULL;
-	spiReleaseBus(spid);
+	spi_hw_end(spid);
 
 	return !err;
 }
@@ -102,7 +120,11 @@ static uint16_t max_sample_rate(transport_t *t) {
 }
 
 static void deinit(transport_t *t) {
-	spiStop(dev_of(t));
+	SPIDriver *spid = dev_of(t);
+	spiAcquireBus(spid);
+	spiStop(spid);
+	spid->app_arg = NULL;
+	spiReleaseBus(spid);
 }
 
 static const transport_interface_t spi_hw_interface = {
@@ -161,6 +183,9 @@ void transport_spi_hw_init(transport_t *t, SPIDriver *spid, uint32_t af,
 		NULL, nss_gpio, nss_pin,
 		(uint16_t)((hz_to_cr1br(spid, bus_hz) << 3) | SPI_MODE_3 | SPI_DATASIZE_8BIT)
 	};
+	spiAcquireBus(spid);
+	spid->app_arg = NULL;
 	spid->err_cb = spi_err_cb;
 	spiStart(spid, &t->bus.spi_hw.cfg);
+	spiReleaseBus(spid);
 }
