@@ -78,9 +78,10 @@
 #define EEPROM_MC_CONF_COUNT  1
 #endif
 #define EEPROM_VARS_BATT_SOC  1
+#define EEPROM_VARS_BATT_OCV  27
 #define NB_OF_VAR             ((uint16_t)((EEPROM_MC_CONF_COUNT * sizeof(mc_configuration) + sizeof(app_configuration) + 1) / 2) + \
                               EEPROM_VARS_HW * 2 + EEPROM_VARS_CUSTOM * 2 + (sizeof(backup_data) + 1) / 2 + \
-                              EEPROM_VARS_BATT_SOC)
+                              EEPROM_VARS_BATT_SOC + EEPROM_VARS_BATT_OCV)
 
 /* Total 4-byte record slots per 16 KB page (excluding 4-byte page header) */
 #define EE_TOTAL_SLOTS          ((uint32_t)((PAGE_SIZE - 4U) / 4U))

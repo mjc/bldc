@@ -44,8 +44,6 @@ typedef struct transport transport_t;
 typedef struct {
 	// Human-readable transport name for diagnostics, e.g. "i2c-bb".
 	const char *name;
-	// True when this transport uses SPI rather than I2C.
-	bool is_spi;
 	// True when a transfer occupies the CPU for its whole duration (bit-banged
 	// buses) and takes long to complete. Decides whether the IMU thread can
 	// run above NORMALPRIO.
@@ -119,10 +117,6 @@ static inline void transport_deinit(transport_t *t) {
 
 static inline uint16_t transport_max_sample_rate(transport_t *t) {
 	return t->interface->max_sample_rate(t);
-}
-
-static inline bool transport_is_spi(const transport_t *t) {
-	return t && t->interface && t->interface->is_spi;
 }
 
 #endif /* IMU_TRANSPORT_H_ */
