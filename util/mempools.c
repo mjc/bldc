@@ -48,80 +48,108 @@ void mempools_init(void) {
 }
 
 mc_configuration *mempools_alloc_mcconf(void) {
+	chSysLock();
 	for (int i = 0;i < MEMPOOLS_MCCONF_NUM;i++) {
 		if (i > m_mcconf_highest) {
 			m_mcconf_highest = i;
 		}
 		if (!m_mc_confs[i].is_taken) {
 			m_mc_confs[i].is_taken = true;
+			chSysUnlock();
 			return &m_mc_confs[i].conf;
 		}
 	}
 
 	m_mcconf_highest++;
+	chSysUnlock();
 
 	return 0;
 }
 
 void mempools_free_mcconf(mc_configuration *conf) {
+	if (!conf) {
+		return;
+	}
+
+	chSysLock();
 	for (int i = 0;i < MEMPOOLS_MCCONF_NUM;i++) {
 		if (&m_mc_confs[i].conf == conf) {
 			m_mc_confs[i].is_taken = false;
-			return;
+			break;
 		}
 	}
+	chSysUnlock();
 }
 
 app_configuration *mempools_alloc_appconf(void) {
+	chSysLock();
 	for (int i = 0;i < MEMPOOLS_APPCONF_NUM;i++) {
 		if (i > m_appconf_highest) {
 			m_appconf_highest = i;
 		}
 		if (!m_app_confs[i].is_taken) {
 			m_app_confs[i].is_taken = true;
+			chSysUnlock();
 			return &m_app_confs[i].conf;
 		}
 	}
 
 	m_appconf_highest++;
+	chSysUnlock();
 
 	return 0;
 }
 
 void mempools_free_appconf(app_configuration *conf) {
+	if (!conf) {
+		return;
+	}
+
+	chSysLock();
 	for (int i = 0;i < MEMPOOLS_APPCONF_NUM;i++) {
 		if (&m_app_confs[i].conf == conf) {
 			m_app_confs[i].is_taken = false;
-			return;
+			break;
 		}
 	}
+	chSysUnlock();
 }
 
 int mempools_mcconf_highest(void) {
-	return m_mcconf_highest;
+	chSysLock();
+	int res = m_mcconf_highest;
+	chSysUnlock();
+	return res;
 }
 
 int mempools_appconf_highest(void) {
-	return m_appconf_highest;
+	chSysLock();
+	int res = m_appconf_highest;
+	chSysUnlock();
+	return res;
 }
 
 int mempools_mcconf_allocated_num(void) {
 	int res = 0;
+	chSysLock();
 	for (int i = 0;i < MEMPOOLS_MCCONF_NUM;i++) {
 		if (m_mc_confs[i].is_taken) {
 			res++;
 		}
 	}
+	chSysUnlock();
 	return res;
 }
 
 int mempools_appconf_allocated_num(void) {
 	int res = 0;
+	chSysLock();
 	for (int i = 0;i < MEMPOOLS_APPCONF_NUM;i++) {
 		if (m_app_confs[i].is_taken) {
 			res++;
 		}
 	}
+	chSysUnlock();
 	return res;
 }
 
