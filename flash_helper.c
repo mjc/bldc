@@ -17,9 +17,7 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
     */
 
-#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize ("Os")
-#endif
 
 #include "flash_helper.h"
 #include "ch.h"
@@ -92,11 +90,14 @@ const crc_info_t __attribute__((section (".crcinfo"))) crc_info = {0xFFFFFFFF, 0
 #endif
 
 // Private functions
+static bool flash_maintenance_enter(void);
+static void flash_maintenance_exit(int post_ignore_ms);
 static uint16_t erase_sector(uint32_t sector);
 static uint16_t write_data(uint32_t base, uint8_t *data, uint32_t len);
 static void qmlui_check(int ind);
 
 // Private variables
+static MUTEX_DECL(m_flash_mtx);
 typedef struct {
 	bool check_done;
 	bool ok;
@@ -135,6 +136,37 @@ static const uint16_t flash_sector[FLASH_SECTORS] = {
 		FLASH_Sector_11
 };
 
+static bool flash_maintenance_enter(void) {
+	chMtxLock(&m_flash_mtx);
+
+	if (!mc_interface_maintenance_inhibit_acquire(3.0f)) {
+		chMtxUnlock(&m_flash_mtx);
+		return false;
+	}
+
+	utils_sys_lock_cnt();
+	if (!mc_interface_maintenance_is_safe()) {
+		mc_interface_maintenance_inhibit_release(0);
+		utils_sys_unlock_cnt();
+		chMtxUnlock(&m_flash_mtx);
+		return false;
+	}
+
+	timeout_configure_IWDT_slowest();
+	FLASH_Unlock();
+	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
+			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+	return true;
+}
+
+static void flash_maintenance_exit(int post_ignore_ms) {
+	FLASH_Lock();
+	timeout_configure_IWDT();
+	mc_interface_maintenance_inhibit_release(post_ignore_ms);
+	utils_sys_unlock_cnt();
+	chMtxUnlock(&m_flash_mtx);
+}
+
 uint16_t flash_helper_erase_new_app(uint32_t new_app_size) {
 #ifdef USE_LISPBM
 	lispif_stop();
@@ -142,27 +174,15 @@ uint16_t flash_helper_erase_new_app(uint32_t new_app_size) {
 
 	new_app_size += flash_addr[NEW_APP_BASE];
 
-	mc_interface_ignore_input_both(5000);
-	mc_interface_release_motor_override_both();
-
-	if (!mc_interface_wait_for_motor_release_both(3.0)) {
+	if (!flash_maintenance_enter()) {
 		return 100;
 	}
-
-	timeout_configure_IWDT_slowest();
-	utils_sys_lock_cnt();
-	FLASH_Unlock();
-	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 
 	for (int i = 0;i < NEW_APP_SECTORS;i++) {
 		if (new_app_size > flash_addr[NEW_APP_BASE + i]) {
 			uint16_t res = FLASH_EraseSector(flash_sector[NEW_APP_BASE + i], ERASE_VOLTAGE_RANGE);
 			if (res != FLASH_COMPLETE) {
-				FLASH_Lock();
-				mc_interface_ignore_input_both(5000);
-				utils_sys_unlock_cnt();
-				timeout_configure_IWDT();
+				flash_maintenance_exit(5000);
 				return res;
 			}
 		} else {
@@ -170,10 +190,7 @@ uint16_t flash_helper_erase_new_app(uint32_t new_app_size) {
 		}
 	}
 
-	FLASH_Lock();
-	mc_interface_ignore_input_both(100);
-	utils_sys_unlock_cnt();
-	timeout_configure_IWDT();
+	flash_maintenance_exit(100);
 
 	return FLASH_COMPLETE;
 }
@@ -417,57 +434,30 @@ uint32_t flash_helper_app_crc(void) {
 }
 
 static uint16_t erase_sector(uint32_t sector) {
-	mc_interface_ignore_input_both(5000);
-	mc_interface_release_motor_override_both();
-
-	if (!mc_interface_wait_for_motor_release_both(3.0)) {
+	if (!flash_maintenance_enter()) {
 		return 100;
 	}
 
-	timeout_configure_IWDT_slowest();
-	utils_sys_lock_cnt();
-	FLASH_Unlock();
-	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
-
 	uint16_t res = FLASH_EraseSector(sector, ERASE_VOLTAGE_RANGE);
 
-	FLASH_Lock();
-	mc_interface_ignore_input_both(100);
-	utils_sys_unlock_cnt();
-	timeout_configure_IWDT();
+	flash_maintenance_exit(res == FLASH_COMPLETE ? 100 : 5000);
 	return res;
 }
 
 static uint16_t write_data(uint32_t base, uint8_t *data, uint32_t len) {
-	mc_interface_ignore_input_both(5000);
-	mc_interface_release_motor_override_both();
-
-	if (!mc_interface_wait_for_motor_release_both(3.0)) {
+	if (!flash_maintenance_enter()) {
 		return 100;
 	}
-
-	timeout_configure_IWDT_slowest();
-	utils_sys_lock_cnt();
-	FLASH_Unlock();
-	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 
 	for (uint32_t i = 0;i < len;i++) {
 		uint16_t res = FLASH_ProgramByte(base + i, data[i]);
 		if (res != FLASH_COMPLETE) {
-			FLASH_Lock();
-			mc_interface_ignore_input_both(5000);
-			utils_sys_unlock_cnt();
-			timeout_configure_IWDT();
+			flash_maintenance_exit(5000);
 			return res;
 		}
 	}
 
-	FLASH_Lock();
-	mc_interface_ignore_input_both(100);
-	utils_sys_unlock_cnt();
-	timeout_configure_IWDT();
+	flash_maintenance_exit(100);
 
 	return FLASH_COMPLETE;
 }
