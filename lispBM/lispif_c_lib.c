@@ -744,6 +744,9 @@ static int lib_get_cfg_int(CFG_PARAM p) {
 
 static bool lib_set_cfg_float(CFG_PARAM p, float value) {
 	bool res = false;
+	if (p == CFG_PARAM_si_battery_ah && !mc_interface_batt_conf_is_owner()) {
+		return false;
+	}
 
 	mc_configuration *mcconf = (mc_configuration*)mc_interface_get_configuration();
 	int changed_mc = 0;
@@ -808,6 +811,7 @@ static bool lib_set_cfg_float(CFG_PARAM p, float value) {
 
 	if (changed_mc > 0) {
 		commands_apply_mcconf_hw_limits(mcconf);
+		mc_interface_refresh_batt_conf();
 	}
 
 	if (changed_app > 0) {
@@ -822,6 +826,10 @@ static bool lib_set_cfg_float(CFG_PARAM p, float value) {
 
 static bool lib_set_cfg_int(CFG_PARAM p, int value) {
 	bool res = false;
+	if ((p == CFG_PARAM_si_battery_type || p == CFG_PARAM_si_battery_cells) &&
+			!mc_interface_batt_conf_is_owner()) {
+		return false;
+	}
 
 	mc_configuration *mcconf = (mc_configuration*)mc_interface_get_configuration();
 	int changed_mc = 0;
@@ -848,6 +856,7 @@ static bool lib_set_cfg_int(CFG_PARAM p, int value) {
 
 	if (changed_mc > 0) {
 		commands_apply_mcconf_hw_limits(mcconf);
+		mc_interface_refresh_batt_conf();
 	}
 
 	if (changed_app > 0) {
