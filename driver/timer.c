@@ -22,12 +22,9 @@
 #include "hal.h"
 #include "stm32f4xx_conf.h"
 
-// Settings
-#define TIMER_HZ					1.4e7
-
 void timer_init(void) {
 	RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM5, ENABLE);
-	uint16_t PrescalerValue = (uint16_t) ((SYSTEM_CORE_CLOCK / 2) / TIMER_HZ) - 1;
+	uint16_t PrescalerValue = (uint16_t) ((SYSTEM_CORE_CLOCK / 2) / TIM5_TICK_HZ) - 1;
 
 	TIM_TimeBaseInitTypeDef  TIM_TimeBaseStructure;
 	TIM_TimeBaseStructure.TIM_Period = 0xFFFFFFFF;
@@ -42,12 +39,12 @@ void timer_init(void) {
 
 float timer_seconds_elapsed_since(uint32_t time) {
 	uint32_t diff = TIM5->CNT - time;
-	return (float)diff * (1.0 / (float)TIMER_HZ);
+	return (float)diff * (1.0 / (float)TIM5_TICK_HZ);
 }
 
 float timer_calc_diff(uint32_t start, uint32_t time) {
 	uint32_t diff = time - start;
-	return (float)diff * (1.0 / (float)TIMER_HZ);
+	return (float)diff * (1.0 / (float)TIM5_TICK_HZ);
 }
 
 /**
