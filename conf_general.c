@@ -71,7 +71,6 @@
 uint16_t VirtAddVarTab[NB_OF_VAR];
 bool conf_general_permanent_nrf_found = false;
 CONF_RAM4 volatile backup_data g_backup;
-
 static MUTEX_DECL(m_eeprom_mtx);
 static backup_data m_backup_staging;
 static bool m_dcache_was_enabled = false;
@@ -109,10 +108,8 @@ static void eeprom_dcache_resume(void) {
 }
 
 // Private functions
-static bool eeprom_maintenance_begin(void);
-static void eeprom_maintenance_end(void);
 static bool read_eeprom_var(eeprom_var *v, int address, uint16_t base);
-static bool store_eeprom_vars(const eeprom_var *values, int start_address, size_t count, uint16_t base);
+static bool store_eeprom_var(eeprom_var *v, int address, uint16_t base);
 
 CONF_TEXT2 void conf_general_init(void) {
 	// First, make sure that all relevant virtual addresses are assigned for page swapping.
@@ -221,30 +218,143 @@ CONF_TEXT2 void conf_general_init(void) {
  * a page swap might longer than the capacitors have voltage left, which could make cause the motor and
  * app config to get lost.
  */
-CONF_TEXT2 bool conf_general_store_backup_data(void) {
+static bool eeprom_maintenance_begin(void) {
+	if (!mc_interface_maintenance_inhibit_acquire(3.0f)) {
+		return false;
+	}
+
+	utils_sys_lock_cnt();
+	if (!mc_interface_maintenance_is_safe()) {
+		mc_interface_maintenance_inhibit_release(0);
+		utils_sys_unlock_cnt();
+		return false;
+	}
+
+	timeout_configure_IWDT_slowest();
+	FLASH_Unlock();
+	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
+			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+	eeprom_dcache_suspend();
+	return true;
+}
+
+static void eeprom_maintenance_end(void) {
+	eeprom_dcache_resume();
+	FLASH_Lock();
+	timeout_configure_IWDT();
+	mc_interface_maintenance_inhibit_release(100);
+	utils_sys_unlock_cnt();
+}
+
+static uint32_t count_changed_halfwords(uint16_t base, const uint8_t *bytes, unsigned int num_halfwords) {
+	uint32_t changed = 0;
+	for (unsigned int i = 0; i < num_halfwords; i++) {
+		uint16_t var = ((uint16_t)bytes[2 * i] << 8) | (uint16_t)bytes[2 * i + 1];
+		uint16_t old_val = 0;
+		if (EE_ReadVariable((uint16_t)(base + i), &old_val) != 0 || old_val != var) {
+			changed++;
+		}
+	}
+	return changed;
+}
+
+static bool store_halfwords_transaction_locked(uint16_t base, const uint8_t *bytes,
+		unsigned int num_halfwords) {
+	if (num_halfwords == 0U) {
+		return true;
+	}
+	if (bytes == NULL) {
+		return false;
+	}
+
+	// Read-only preflight: skip motor release, scheduler lock, IWDG slow mode,
+	// and flash unlock completely only when no transfer is pending and every
+	// stored halfword is already identical.
+	bool pending_transfer = EE_HasPendingTransfer();
+	uint32_t needed = pending_transfer ? num_halfwords :
+			count_changed_halfwords(base, bytes, num_halfwords);
+	if (needed == 0U) {
+		return true;
+	}
+
 	if (!eeprom_maintenance_begin()) {
 		return false;
 	}
 
-	// Stage via static storage under m_eeprom_mtx so callers with small stacks
-	// (such as shutdown_thread's 512 B stack) do not allocate 528 B backup_data on stack.
-	m_backup_staging = g_backup;
 	bool is_ok = true;
-	const uint8_t *data_addr = (const uint8_t*)&m_backup_staging;
-	uint16_t var;
 
-	for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
-		var = (data_addr[2 * i] << 8) & 0xFF00;
-		var |= data_addr[2 * i + 1] & 0xFF;
-
-		if (EE_WriteVariable(EEPROM_BASE_BACKUP + i, var) != FLASH_COMPLETE) {
+	// Recover any pending page transfer before computing the final diff and
+	// capacity reservation so committed RECEIVE_DATA records are included.
+	bool recheck_needed = pending_transfer || EE_HasPendingTransfer();
+	if (EE_RecoverPending() != FLASH_COMPLETE) {
+		is_ok = false;
+	}
+	if (is_ok && recheck_needed) {
+		needed = count_changed_halfwords(base, bytes, num_halfwords);
+	}
+	if (is_ok && needed > 0U && !EE_HasSpaceFor(needed)) {
+		if (EE_Compact() != FLASH_COMPLETE || !EE_HasSpaceFor(needed)) {
 			is_ok = false;
-			break;
+		}
+	}
+
+	if (is_ok && needed > 0U) {
+		for (unsigned int i = 0; i < num_halfwords; i++) {
+			uint16_t var = ((uint16_t)bytes[2 * i] << 8) | (uint16_t)bytes[2 * i + 1];
+			uint16_t old_val = 0;
+			if (EE_ReadVariable((uint16_t)(base + i), &old_val) == 0 && old_val == var) {
+				continue;
+			}
+			if (EE_WriteVariableNoTransfer((uint16_t)(base + i), var) != FLASH_COMPLETE) {
+				is_ok = false;
+				break;
+			}
 		}
 	}
 
 	eeprom_maintenance_end();
+	return is_ok;
+}
 
+static bool store_halfwords_transaction(uint16_t base, const uint8_t *bytes,
+		unsigned int num_halfwords) {
+	chMtxLock(&m_eeprom_mtx);
+	bool is_ok = store_halfwords_transaction_locked(base, bytes, num_halfwords);
+	chMtxUnlock(&m_eeprom_mtx);
+	return is_ok;
+}
+
+uint32_t conf_general_eeprom_free_slots(void) {
+	chMtxLock(&m_eeprom_mtx);
+	uint32_t free_slots = EE_GetFreeSlots();
+	chMtxUnlock(&m_eeprom_mtx);
+	return free_slots;
+}
+
+bool conf_general_eeprom_compact(void) {
+	chMtxLock(&m_eeprom_mtx);
+
+	if (!eeprom_maintenance_begin()) {
+		chMtxUnlock(&m_eeprom_mtx);
+		return false;
+	}
+
+	bool is_ok = (EE_Compact() == FLASH_COMPLETE);
+
+	eeprom_maintenance_end();
+	chMtxUnlock(&m_eeprom_mtx);
+
+	return is_ok;
+}
+
+CONF_TEXT2 bool conf_general_store_backup_data(void) {
+	chMtxLock(&m_eeprom_mtx);
+	// Stage via static storage under m_eeprom_mtx so callers with small stacks
+	// (such as shutdown_thread's 512 B stack) do not allocate backup_data on stack.
+	m_backup_staging = g_backup;
+	bool is_ok = store_halfwords_transaction_locked(EEPROM_BASE_BACKUP,
+			(const uint8_t *)&m_backup_staging, sizeof(m_backup_staging) / 2);
+	chMtxUnlock(&m_eeprom_mtx);
 	return is_ok;
 }
 
@@ -290,76 +400,126 @@ CONF_TEXT2 bool conf_general_read_eeprom_var_custom(eeprom_var *v, int address) 
  * Store hw-specific variable to emulated EEPROM.
  *
  * @param v
- * The variable to store.
+ * The variable to store the result in.
  *
  * @param address
- * Mapped address in EEPROM. Range 0 to EEPROM_VARS_HW - 1.
+ * Mapped address in EEPROM. Range 0 to 31.
  *
  * @return
  * true for success, false if something went wrong.
  */
 CONF_TEXT2 bool conf_general_store_eeprom_var_hw(eeprom_var *v, int address) {
-	if (v == NULL || address < 0 || address >= EEPROM_VARS_HW) {
+	if (address < 0 || address >= EEPROM_VARS_HW) {
 		return false;
 	}
-	return store_eeprom_vars(v, address, 1, EEPROM_BASE_HW);
+	return store_eeprom_var(v, address, EEPROM_BASE_HW);
 }
 
 /**
  * Store custom variable to emulated EEPROM.
  *
  * @param v
- * The variable to store.
+ * The variable to store the result in.
  *
  * @param address
- * Mapped address in EEPROM. Range 0 to EEPROM_VARS_CUSTOM - 1.
+ * Mapped address in EEPROM. Range 0 to 127.
  *
  * @return
  * true for success, false if something went wrong.
  */
 CONF_TEXT2 bool conf_general_store_eeprom_var_custom(eeprom_var *v, int address) {
-	return conf_general_store_eeprom_vars_custom(v, address, 1);
+	if (address < 0 || address >= EEPROM_VARS_CUSTOM) {
+		return false;
+	}
+	return store_eeprom_var(v, address, EEPROM_BASE_CUSTOM);
 }
 
-/**
- * Store contiguous custom variables to emulated EEPROM in a single flash maintenance cycle.
- *
- * Non-atomic: 16-bit halfwords are written sequentially with no batch or
- * per-32-bit-variable rollback. A failed or power-interrupted write can leave
- * mixed old/new words or a torn 32-bit value (new high halfword with old low
- * halfword); callers requiring integrity must store CRC/versioned records.
- *
- * Control blackout: holds utils_sys_lock_cnt() and slow-mode IWDG across all
- * halfwords (up to EEPROM_VARS_CUSTOM = 256 words / 512 halfwords) plus any
- * triggered EE_PageTransfer() and sector erase. Blackout duration varies with
- * flash occupancy; physical STM32F405 bench timing (80 and 256 words
- * including page transfer) is required validation not yet run.
- *
- * @param values
- * Array of variables to store.
- *
- * @param start_address
- * First mapped address in EEPROM. Range 0 to EEPROM_VARS_CUSTOM - 1.
- *
- * @param count
- * Number of consecutive variables to store.
- *
- * @return
- * true for success, false if validation, motor release, or a flash write fails.
- */
+static uint32_t count_changed_eeprom_vars(uint16_t base, int start_address,
+		const eeprom_var *values, size_t count) {
+	uint32_t changed = 0;
+	for (size_t i = 0; i < count; i++) {
+		uint16_t addr = (uint16_t)(base + ((uint16_t)start_address + (uint16_t)i) * 2U);
+		uint16_t expected[2] = {
+				(uint16_t)(values[i].as_u32 >> 16),
+				(uint16_t)(values[i].as_u32 & 0xFFFFU),
+		};
+		for (size_t half = 0; half < 2; half++) {
+			uint16_t old_val = 0;
+			if (EE_ReadVariable((uint16_t)(addr + half), &old_val) != 0 || old_val != expected[half]) {
+				changed++;
+			}
+		}
+	}
+	return changed;
+}
+
+static bool store_eeprom_vars(const eeprom_var *values, int start_address, size_t count,
+		uint16_t base) {
+	if (count == 0U) {
+		return true;
+	}
+
+	chMtxLock(&m_eeprom_mtx);
+	bool pending_transfer = EE_HasPendingTransfer();
+	uint32_t needed = pending_transfer ? (uint32_t)(count * 2U) :
+			count_changed_eeprom_vars(base, start_address, values, count);
+	if (needed == 0U) {
+		chMtxUnlock(&m_eeprom_mtx);
+		return true;
+	}
+	if (!eeprom_maintenance_begin()) {
+		chMtxUnlock(&m_eeprom_mtx);
+		return false;
+	}
+
+	bool is_ok = true;
+	bool recheck_needed = pending_transfer || EE_HasPendingTransfer();
+	if (EE_RecoverPending() != FLASH_COMPLETE) {
+		is_ok = false;
+	}
+	if (is_ok && recheck_needed) {
+		needed = count_changed_eeprom_vars(base, start_address, values, count);
+	}
+	if (is_ok && needed > 0U && !EE_HasSpaceFor(needed)) {
+		if (EE_Compact() != FLASH_COMPLETE || !EE_HasSpaceFor(needed)) {
+			is_ok = false;
+		}
+	}
+
+	if (is_ok && needed > 0U) {
+		for (size_t i = 0; i < count && is_ok; i++) {
+			uint16_t addr = (uint16_t)(base + ((uint16_t)start_address + (uint16_t)i) * 2U);
+			uint16_t expected[2] = {
+					(uint16_t)(values[i].as_u32 >> 16),
+					(uint16_t)(values[i].as_u32 & 0xFFFFU),
+			};
+			for (size_t half = 0; half < 2; half++) {
+				uint16_t old_val = 0;
+				if (EE_ReadVariable((uint16_t)(addr + half), &old_val) != 0 || old_val != expected[half]) {
+					if (EE_WriteVariableNoTransfer((uint16_t)(addr + half), expected[half]) != FLASH_COMPLETE) {
+						is_ok = false;
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	eeprom_maintenance_end();
+	chMtxUnlock(&m_eeprom_mtx);
+	return is_ok;
+}
+
 bool conf_general_store_eeprom_vars_custom(const eeprom_var *values, int start_address, size_t count) {
 	if (values == NULL || start_address < 0 || start_address >= EEPROM_VARS_CUSTOM) {
 		return false;
 	}
-
-	if (count == 0) {
+	if (count == 0U) {
 		return true;
 	}
-
 	if (count > (size_t)(EEPROM_VARS_CUSTOM - start_address)) {
 		return false;
 	}
-
 	return store_eeprom_vars(values, start_address, count, EEPROM_BASE_CUSTOM);
 }
 
@@ -378,81 +538,18 @@ CONF_TEXT2 static bool read_eeprom_var(eeprom_var *v, int address, uint16_t base
 	return is_ok;
 }
 
-/*
- * Serialize all conf_general EEPROM store callers across the full motor-release
- * and flash-maintenance window so competing callers cannot interleave or
- * shorten an active inhibition countdown to 100 ms.
- *
- * The shared maintenance inhibit coordinates motor release across both motors;
- * after acquisition we lock the system and recheck that both motors are safe
- * before slowing the watchdog and opening flash.
- */
-static bool eeprom_maintenance_begin(void) {
-	chMtxLock(&m_eeprom_mtx);
-	if (!mc_interface_maintenance_inhibit_acquire(3.0f)) {
-		chMtxUnlock(&m_eeprom_mtx);
+CONF_TEXT2 static bool store_eeprom_var(eeprom_var *v, int address, uint16_t base) {
+	if (v == NULL) {
 		return false;
 	}
 
-	utils_sys_lock_cnt();
-	if (!mc_interface_maintenance_is_safe()) {
-		mc_interface_maintenance_inhibit_release(0);
-		utils_sys_unlock_cnt();
-		chMtxUnlock(&m_eeprom_mtx);
-		return false;
-	}
+	uint8_t buf[4];
+	buf[0] = (uint8_t)(v->as_u32 >> 24);
+	buf[1] = (uint8_t)(v->as_u32 >> 16);
+	buf[2] = (uint8_t)(v->as_u32 >> 8);
+	buf[3] = (uint8_t)(v->as_u32);
 
-	timeout_configure_IWDT_slowest();
-
-	FLASH_Unlock();
-	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
-	eeprom_dcache_suspend();
-
-	return true;
-}
-
-static void eeprom_maintenance_end(void) {
-	eeprom_dcache_resume();
-	FLASH_Lock();
-	timeout_configure_IWDT();
-	mc_interface_maintenance_inhibit_release(100);
-	utils_sys_unlock_cnt();
-	chMtxUnlock(&m_eeprom_mtx);
-}
-
-/*
- * Sequential halfword writer executed inside one sys-locked / slow-IWDG flash
- * maintenance window. Not atomic on failure or power loss, and blackout time
- * scales with written halfwords plus any triggered EE_PageTransfer().
- */
-static bool store_eeprom_vars(const eeprom_var *values, int start_address, size_t count, uint16_t base) {
-	if (!eeprom_maintenance_begin()) {
-		return false;
-	}
-
-	bool is_ok = true;
-
-	for (size_t i = 0; i < count; i++) {
-		uint32_t raw = values[i].as_u32;
-		uint16_t var0 = (uint16_t)(raw >> 16);
-		uint16_t var1 = (uint16_t)(raw & 0xFFFFU);
-		uint16_t virt_addr = (uint16_t)(base + ((uint16_t)start_address + (uint16_t)i) * 2U);
-
-		if (EE_WriteVariable(virt_addr, var0) != FLASH_COMPLETE) {
-			is_ok = false;
-			break;
-		}
-
-		if (EE_WriteVariable((uint16_t)(virt_addr + 1U), var1) != FLASH_COMPLETE) {
-			is_ok = false;
-			break;
-		}
-	}
-
-	eeprom_maintenance_end();
-
-	return is_ok;
+	return store_halfwords_transaction((uint16_t)(base + address * 2), buf, 2);
 }
 
 /**
@@ -503,14 +600,6 @@ CONF_TEXT2 void conf_general_read_app_configuration(app_configuration *conf) {
  * A pointer to the configuration that should be stored.
  */
 CONF_TEXT2 bool conf_general_store_app_configuration(app_configuration *conf) {
-	if (!eeprom_maintenance_begin()) {
-		return false;
-	}
-
-	bool is_ok = true;
-	uint8_t *conf_addr = (uint8_t*)conf;
-	uint16_t var;
-
 	// Some hardware does not have USB and/or UART broken out. On that hardware we always boot with
 	// VESC CAN mode to make it harder to lock yourself out of the device.
 #ifdef HW_BOOT_VESC_CAN
@@ -520,22 +609,15 @@ CONF_TEXT2 bool conf_general_store_app_configuration(app_configuration *conf) {
 
 	conf->crc = app_calc_crc(conf);
 
-	for (unsigned int i = 0;i < (sizeof(app_configuration) / 2);i++) {
-		var = (conf_addr[2 * i] << 8) & 0xFF00;
-		var |= conf_addr[2 * i + 1] & 0xFF;
-
-		if (EE_WriteVariable(EEPROM_BASE_APPCONF + i, var) != FLASH_COMPLETE) {
-			is_ok = false;
-			break;
-		}
-	}
+	bool is_ok = store_halfwords_transaction(EEPROM_BASE_APPCONF,
+			(const uint8_t *)conf, sizeof(app_configuration) / 2);
 
 #ifdef HW_BOOT_VESC_CAN
 	conf->can_mode = can_mode_before;
 #endif
-
-	// m_eeprom_mtx is released before conf_general_store_backup_data() acquires it.
-	eeprom_maintenance_end();
+	if (!is_ok) {
+		return false;
+	}
 
 	g_backup.can_id = conf->controller_id;
 	g_backup.can_baud = conf->can_baud_rate;
@@ -590,29 +672,11 @@ CONF_TEXT2 void conf_general_read_mc_configuration(mc_configuration *conf, bool 
  * A pointer to the configuration that should be stored.
  */
 CONF_TEXT2 bool conf_general_store_mc_configuration(mc_configuration *conf, bool is_motor_2) {
-	if (!eeprom_maintenance_begin()) {
-		return false;
-	}
-
-	bool is_ok = true;
-	uint8_t *conf_addr = (uint8_t*)conf;
 	unsigned int base = is_motor_2 ? EEPROM_BASE_MCCONF_2 : EEPROM_BASE_MCCONF;
-
 	conf->crc = mc_interface_calc_crc(conf, is_motor_2);
 
-	for (unsigned int i = 0;i < (sizeof(mc_configuration) / 2);i++) {
-		uint16_t var = (conf_addr[2 * i] << 8) & 0xFF00;
-		var |= conf_addr[2 * i + 1] & 0xFF;
-
-		if (EE_WriteVariable(base + i, var) != FLASH_COMPLETE) {
-			is_ok = false;
-			break;
-		}
-	}
-
-	eeprom_maintenance_end();
-
-	return is_ok;
+	return store_halfwords_transaction((uint16_t)base,
+			(const uint8_t *)conf, sizeof(mc_configuration) / 2);
 }
 
 /*
