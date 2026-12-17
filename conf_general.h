@@ -265,4 +265,7 @@ int conf_general_detect_apply_all_foc_can(bool detect_can, float max_power_loss,
 										  void(*reply_func)(unsigned char* data, unsigned int len));
 
 
+bool conf_general_read_eeprom_var_batt_soc_mode(uint8_t *mode_out);
+bool conf_general_store_eeprom_var_batt_soc_mode(uint8_t mode, bool motors_active_check);
+
 #endif /* CONF_GENERAL_H_ */

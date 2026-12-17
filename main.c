@@ -447,7 +447,12 @@ int main(void) {
 
 	mempools_free_appconf(appconf);
 
+	uint32_t batt_persist_div = 0U;
 	for(;;) {
+		if (++batt_persist_div >= 100U) {
+			batt_persist_div = 0U;
+			mc_interface_batt_poll_persist();
+		}
 		chThdSleepMilliseconds(10);
 	}
 }
