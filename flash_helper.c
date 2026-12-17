@@ -47,6 +47,7 @@
 #define QMLUI_BASE								9
 #define LISP_BASE								10
 #define LISP_CONST_BASE							8
+#define CODE_SECTOR_SIZE						(1024U * 128U)
 #define QMLUI_MAX_SIZE							(1024 * 128 - 8)
 #define LISP_MAX_SIZE							(1024 * 128 - 8)
 
@@ -86,6 +87,7 @@ typedef struct {
 const crc_info_t __attribute__((section (".crcinfo"))) crc_info = {0xFFFFFFFF, 0xFFFFFFFF};
 
 // Private functions
+static bool range_in_bounds(uint32_t offset, uint32_t len, uint32_t limit, const void *buf);
 static uint16_t erase_sector(uint32_t sector);
 static uint16_t write_data(uint32_t base, uint8_t *data, uint32_t len);
 static void qmlui_check(int ind);
@@ -208,6 +210,9 @@ uint16_t flash_helper_erase_code(int ind) {
 }
 
 uint16_t flash_helper_write_code(int ind, uint32_t offset, uint8_t *data, uint32_t len) {
+	if ((unsigned int)ind >= 3U || !range_in_bounds(offset, len, CODE_SECTOR_SIZE, data)) {
+		return FLASH_ERROR_OPERATION;
+	}
 	code_checks[ind].check_done = false;
 	code_checks[ind].ok = false;
 	return write_data(flash_addr[code_sectors[ind]] + offset, data, len);
@@ -411,6 +416,10 @@ uint32_t flash_helper_app_crc(void) {
 	return *APP_CRC_ADDRESS;
 }
 
+static bool range_in_bounds(uint32_t offset, uint32_t len, uint32_t limit, const void *buf) {
+	return !(len && !buf) && offset <= limit && len <= limit - offset;
+}
+
 static uint16_t erase_sector(uint32_t sector) {
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
@@ -499,11 +508,13 @@ static void qmlui_check(int ind) {
   * @retval Boolean indicating success or failure
   */
 bool flash_helper_read_nvm(uint8_t *v, unsigned int len, unsigned int address) {
-	if ((address + len) > VESC_IF_NVM_REGION_SIZE) {
+	if (!range_in_bounds(address, len, VESC_IF_NVM_REGION_SIZE, v)) {
 		return false;
 	}
 
-	memcpy(v, (uint8_t*)(ADDR_FLASH_SECTOR_11 + address), len);
+	if (len) {
+		memcpy(v, (uint8_t*)(ADDR_FLASH_SECTOR_11 + address), len);
+	}
 
 	return true;
 }
@@ -516,7 +527,7 @@ bool flash_helper_read_nvm(uint8_t *v, unsigned int len, unsigned int address) {
   * @retval Boolean indicating success or failure
   */
 bool flash_helper_write_nvm(uint8_t *v, unsigned int len, unsigned int address) {
-	if ((address + len) > VESC_IF_NVM_REGION_SIZE) {
+	if (!range_in_bounds(address, len, VESC_IF_NVM_REGION_SIZE, v)) {
 		return false;
 	}
 
