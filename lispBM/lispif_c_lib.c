@@ -103,6 +103,11 @@ static uint32_t lib_reaping_count = 0;
 static uint32_t lib_stop_in_progress = 0;
 static MUTEX_DECL(lib_thd_mutex);
 static CONDVAR_DECL(lib_thd_cv);
+_Static_assert(sizeof(vesc_c_if) <= sizeof(cif.pad),
+		"vesc_c_if exceeds 2048-byte .libif region");
+_Static_assert(offsetof(vesc_c_if, store_eeprom_vars) ==
+		offsetof(vesc_c_if, foc_set_fw_override) + sizeof(((vesc_c_if *)0)->foc_set_fw_override),
+		"store_eeprom_vars must be appended at the end of vesc_c_if");
 
 static void lib_sleep_ms(uint32_t ms) {
 	chThdSleepMilliseconds(ms);
@@ -1320,6 +1325,9 @@ lbm_value ext_load_native_lib(lbm_value *args, lbm_uint argn) {
 
 		// 7.00
 		cif.cif.foc_set_fw_override = mcpwm_foc_set_fw_override;
+
+		// Bulk custom EEPROM extension
+		cif.cif.store_eeprom_vars = conf_general_store_eeprom_vars_custom;
 
 		lib_init_done = true;
 	}
