@@ -43,6 +43,8 @@
 #define APP_BASE								0
 #define NEW_APP_BASE							8
 #define NEW_APP_SECTORS							3
+#define NEW_APP_MAX_SIZE						(ADDR_FLASH_SECTOR_11 - ADDR_FLASH_SECTOR_8)
+#define BOOTLOADER_SECTOR_SIZE					(ADDR_FLASH_END - ADDR_FLASH_SECTOR_11)
 #define APP_MAX_SIZE							(1024 * 128 * 4 - 8) // Note that the bootloader needs 8 extra bytes
 #define QMLUI_BASE								9
 #define LISP_BASE								10
@@ -63,6 +65,7 @@
 #define ADDR_FLASH_SECTOR_9 				    ((uint32_t)0x080A0000) // Base @ of Sector 9, 128 Kbytes
 #define ADDR_FLASH_SECTOR_10				    ((uint32_t)0x080C0000) // Base @ of Sector 10, 128 Kbytes
 #define ADDR_FLASH_SECTOR_11				    ((uint32_t)0x080E0000) // Base @ of Sector 11, 128 Kbytes
+#define ADDR_FLASH_END						    ((uint32_t)0x08100000) // End of 1 Mbyte internal Flash
 
 #define VECTOR_TABLE_ADDRESS					((uint32_t*)ADDR_FLASH_SECTOR_0)
 #define VECTOR_TABLE_SIZE						((uint32_t)(ADDR_FLASH_SECTOR_1 - ADDR_FLASH_SECTOR_0))
@@ -86,8 +89,8 @@ typedef struct {
 const crc_info_t __attribute__((section (".crcinfo"))) crc_info = {0xFFFFFFFF, 0xFFFFFFFF};
 
 // Private functions
-static uint16_t erase_sector(uint32_t sector);
-static uint16_t write_data(uint32_t base, uint8_t *data, uint32_t len);
+static uint16_t erase_sector(uint32_t sector, bool arm_bootloader);
+static uint16_t write_data(uint32_t base, uint8_t *data, uint32_t len, bool require_bl_armed);
 static void qmlui_check(int ind);
 
 // Private variables
@@ -98,6 +101,7 @@ typedef struct {
 
 static _code_checks code_checks[3] = {0};
 static const uint8_t code_sectors[3] = {QMLUI_BASE, LISP_BASE, LISP_CONST_BASE};
+static bool bootloader_write_armed = false;
 
 // Private constants
 static const uint32_t flash_addr[FLASH_SECTORS] = {
@@ -134,6 +138,10 @@ uint16_t flash_helper_erase_new_app(uint32_t new_app_size) {
 	lispif_stop();
 #endif
 
+	utils_sys_lock_cnt();
+	bootloader_write_armed = false;
+	utils_sys_unlock_cnt();
+
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
@@ -148,6 +156,7 @@ uint16_t flash_helper_erase_new_app(uint32_t new_app_size) {
 	}
 
 	utils_sys_lock_cnt();
+	bootloader_write_armed = false;
 	timeout_configure_IWDT_slowest();
 
 	for (int i = 0;i < NEW_APP_SECTORS;i++) {
@@ -174,11 +183,27 @@ uint16_t flash_helper_erase_new_app(uint32_t new_app_size) {
 }
 
 uint16_t flash_helper_erase_bootloader(void) {
-	return erase_sector(flash_sector[BOOTLOADER_BASE]);
+	return erase_sector(flash_sector[BOOTLOADER_BASE], true);
 }
 
 uint16_t flash_helper_write_new_app_data(uint32_t offset, uint8_t *data, uint32_t len) {
-	return write_data(flash_addr[NEW_APP_BASE] + offset, data, len);
+	if (len && !data) {
+		return FLASH_ERROR_OPERATION;
+	}
+
+	if (offset < NEW_APP_MAX_SIZE) {
+		if (len > NEW_APP_MAX_SIZE - offset) {
+			return FLASH_ERROR_OPERATION;
+		}
+		return write_data(ADDR_FLASH_SECTOR_8 + offset, data, len, false);
+	}
+
+	uint32_t bl_off = offset - NEW_APP_MAX_SIZE;
+	if (bl_off > BOOTLOADER_SECTOR_SIZE || len > BOOTLOADER_SECTOR_SIZE - bl_off) {
+		return FLASH_ERROR_OPERATION;
+	}
+
+	return write_data(ADDR_FLASH_SECTOR_11 + bl_off, data, len, true);
 }
 
 uint16_t flash_helper_erase_code(int ind) {
@@ -198,7 +223,7 @@ uint16_t flash_helper_erase_code(int ind) {
 		if (*ptr++ != 0xFFFFFFFFU) {
 			code_checks[ind].check_done = false;
 			code_checks[ind].ok = false;
-			return erase_sector(flash_sector[code_sectors[ind]]);
+			return erase_sector(flash_sector[code_sectors[ind]], false);
 		}
 	} while (ptr != end);
 
@@ -208,7 +233,7 @@ uint16_t flash_helper_erase_code(int ind) {
 uint16_t flash_helper_write_code(int ind, uint32_t offset, uint8_t *data, uint32_t len) {
 	code_checks[ind].check_done = false;
 	code_checks[ind].ok = false;
-	return write_data(flash_addr[code_sectors[ind]] + offset, data, len);
+	return write_data(flash_addr[code_sectors[ind]] + offset, data, len, false);
 }
 
 uint8_t* flash_helper_code_data(int ind) {
@@ -409,7 +434,13 @@ uint32_t flash_helper_app_crc(void) {
 	return *APP_CRC_ADDRESS;
 }
 
-static uint16_t erase_sector(uint32_t sector) {
+static uint16_t erase_sector(uint32_t sector, bool arm_bootloader) {
+	if (arm_bootloader || sector == flash_sector[BOOTLOADER_BASE]) {
+		utils_sys_lock_cnt();
+		bootloader_write_armed = false;
+		utils_sys_unlock_cnt();
+	}
+
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
@@ -425,6 +456,11 @@ static uint16_t erase_sector(uint32_t sector) {
 	timeout_configure_IWDT_slowest();
 
 	uint16_t res = FLASH_EraseSector(sector, ERASE_VOLTAGE_RANGE);
+	if (arm_bootloader) {
+		bootloader_write_armed = (res == FLASH_COMPLETE);
+	} else if (sector == flash_sector[BOOTLOADER_BASE]) {
+		bootloader_write_armed = false;
+	}
 
 	FLASH_Lock();
 	timeout_configure_IWDT();
@@ -433,7 +469,11 @@ static uint16_t erase_sector(uint32_t sector) {
 	return res;
 }
 
-static uint16_t write_data(uint32_t base, uint8_t *data, uint32_t len) {
+static uint16_t write_data(uint32_t base, uint8_t *data, uint32_t len, bool require_bl_armed) {
+	if (require_bl_armed && !bootloader_write_armed) {
+		return FLASH_ERROR_OPERATION;
+	}
+
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
@@ -448,23 +488,41 @@ static uint16_t write_data(uint32_t base, uint8_t *data, uint32_t len) {
 	utils_sys_lock_cnt();
 	timeout_configure_IWDT_slowest();
 
-	for (uint32_t i = 0;i < len;i++) {
-		uint16_t res = FLASH_ProgramByte(base + i, data[i]);
-		if (res != FLASH_COMPLETE) {
-			FLASH_Lock();
-			timeout_configure_IWDT();
-			mc_interface_ignore_input_both(5000);
-			utils_sys_unlock_cnt();
-			return res;
+	uint16_t res = FLASH_COMPLETE;
+	if (require_bl_armed) {
+		if (!bootloader_write_armed) {
+			res = FLASH_ERROR_OPERATION;
+		} else {
+			for (uint32_t i = 0; i < len; i++) {
+				uint8_t cur = *(const uint8_t *)(base + i);
+				if (cur != 0xFF && cur != data[i]) {
+					res = FLASH_ERROR_OPERATION;
+					break;
+				}
+			}
+		}
+	} else {
+		bootloader_write_armed = false;
+	}
+
+	if (res == FLASH_COMPLETE) {
+		for (uint32_t i = 0; i < len; i++) {
+			if (require_bl_armed && *(const uint8_t *)(base + i) == data[i]) {
+				continue;
+			}
+			res = FLASH_ProgramByte(base + i, data[i]);
+			if (res != FLASH_COMPLETE) {
+				break;
+			}
 		}
 	}
 
 	FLASH_Lock();
 	timeout_configure_IWDT();
-	mc_interface_ignore_input_both(100);
+	mc_interface_ignore_input_both(res == FLASH_COMPLETE ? 100 : 5000);
 	utils_sys_unlock_cnt();
 
-	return FLASH_COMPLETE;
+	return res;
 }
 
 static void qmlui_check(int ind) {
@@ -518,7 +576,7 @@ bool flash_helper_write_nvm(uint8_t *v, unsigned int len, unsigned int address) 
 		return false;
 	}
 
-	uint16_t res = write_data(ADDR_FLASH_SECTOR_11 + address, v, len);
+	uint16_t res = write_data(ADDR_FLASH_SECTOR_11 + address, v, len, false);
 
 	return (res == FLASH_COMPLETE);
 }
@@ -528,5 +586,5 @@ bool flash_helper_write_nvm(uint8_t *v, unsigned int len, unsigned int address) 
   * @retval Boolean indicating success or failure
   */
 bool flash_helper_wipe_nvm(void) {
-	return (erase_sector(flash_sector[11]) == FLASH_COMPLETE);
+	return (erase_sector(flash_sector[11], false) == FLASH_COMPLETE);
 }
