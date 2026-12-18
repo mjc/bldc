@@ -4951,8 +4951,18 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 					if (hfi_plot_div >= 8) {
 						hfi_plot_div = 0;
 
-						float ld_lq_diff;
-						float L_est = hfi_inductance(&motor->m_hfi, &ld_lq_diff);
+						float offset = real_bin0;
+						float amplitude = mag_bin_2 * 2.0f;
+						float denom_d = offset + amplitude;
+						float denom_q = offset - amplitude;
+						float L_est = 0.0f;
+						float ld_lq_diff = 0.0f;
+						if (fabsf(denom_d) > mag_eps && fabsf(denom_q) > mag_eps) {
+							float Ld_est = 1.0f / denom_d;
+							float Lq_est = 1.0f / denom_q;
+							L_est = (Ld_est + Lq_est) * 0.5f;
+							ld_lq_diff = Lq_est - Ld_est;
+						}
 
 						commands_plot_set_graph(0);
 						commands_send_plot_points(motor->m_hfi_plot_sample, motor->m_hfi.angle);
@@ -4964,7 +4974,8 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 						commands_send_plot_points(motor->m_hfi_plot_sample, ld_lq_diff * 1e6);
 
 						commands_plot_set_graph(3);
-						commands_send_plot_points(motor->m_hfi_plot_sample, (0.5 / NORM2_f(imag_bin1, real_bin1)) * 1e6);
+						commands_send_plot_points(motor->m_hfi_plot_sample,
+								bin1_ok ? (0.5f / mag_bin_1) * 1e6f : 0.0f);
 
 						commands_plot_set_graph(4);
 						commands_send_plot_points(motor->m_hfi_plot_sample, L_est * 1e6);
