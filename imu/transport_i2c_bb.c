@@ -20,6 +20,8 @@
 #include "transport_i2c_bb.h"
 #include <string.h>
 
+#pragma GCC optimize("Os")
+
 static i2c_bb_state *bus_of(transport_t *t) {
 	return &t->bus.i2c_bb;
 }
@@ -46,8 +48,16 @@ static void recover(transport_t *t) {
 // case (suspected to be due to CPU saturation, related to ZVF which also
 // increases CPU load). Not tested enough by others to be declared an anomaly
 // and safe to use, we have to hard-limit this until proven to be safe.
+// Slower bus presets (100K/200K) cannot physically sustain 900 Hz (~1.35 ms /
+// ~675 us bare wire time per 12-byte IMU burst), so bound them per preset.
 static uint16_t max_sample_rate(transport_t *t) {
-	(void)t;
+	I2C_BB_RATE rate = bus_of(t)->rate;
+	if (rate == I2C_BB_RATE_100K) {
+		return 300;
+	}
+	if (rate == I2C_BB_RATE_200K) {
+		return 600;
+	}
 	return 900;
 }
 

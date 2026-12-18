@@ -20,6 +20,8 @@
 #include "i2c_bb.h"
 #include "timer.h"
 
+#pragma GCC optimize("Os")
+
 // This is based on https://en.wikipedia.org/wiki/I%C2%B2C
 
 // Macros (used by init, bus recovery, and slow clock-stretch paths)
@@ -56,13 +58,11 @@ typedef struct {
 } i2c_ctx;
 
 // Private functions
-static bool i2c_write_byte_ctx(i2c_bb_state *s, i2c_ctx *ctx, bool send_start, bool send_stop, unsigned char byte);
-static unsigned char i2c_read_byte_ctx(i2c_bb_state *s, i2c_ctx *ctx, bool nack, bool send_stop);
-static void i2c_start_cond(i2c_bb_state *s, i2c_ctx *ctx);
-static void i2c_stop_cond(i2c_bb_state *s, i2c_ctx *ctx);
-static __attribute__((noinline)) void i2c_stop_recover_sda(i2c_bb_state *s, i2c_ctx *ctx);
-static void i2c_write_bit(i2c_bb_state *s, i2c_ctx *ctx, bool bit);
-static bool i2c_read_bit(i2c_bb_state *s, i2c_ctx *ctx);
+static __attribute__((noinline)) bool i2c_write_byte_ctx(i2c_bb_state *s, i2c_ctx *ctx, bool send_start, unsigned char byte);
+static __attribute__((noinline)) unsigned char i2c_read_byte_ctx(i2c_bb_state *s, i2c_ctx *ctx, bool nack);
+static __attribute__((noinline)) void i2c_start_cond(i2c_bb_state *s, i2c_ctx *ctx);
+static __attribute__((noinline)) void i2c_stop_cond(i2c_bb_state *s, i2c_ctx *ctx);
+static __attribute__((noinline)) bool i2c_clock_bit(i2c_bb_state *s, i2c_ctx *ctx, bool drive_high, bool check_arb);
 static __attribute__((noinline)) bool wait_for_scl_slow(i2c_bb_state *s);
 
 static inline const i2c_timing *timing_for_rate(I2C_BB_RATE rate) {
@@ -120,11 +120,11 @@ static inline const i2c_timing *timing_for_rate(I2C_BB_RATE rate) {
 	return &timings[(unsigned)rate <= I2C_BB_RATE_1000K ? rate : I2C_BB_RATE_200K];
 }
 
-static inline uint32_t dwt_now(void) {
+static inline __attribute__((always_inline)) uint32_t dwt_now(void) {
 	return chSysGetRealtimeCounterX();
 }
 
-static inline uint32_t dwt_wait_since(uint32_t start, uint32_t cycles) {
+static inline __attribute__((always_inline)) uint32_t dwt_wait_inline(uint32_t start, uint32_t cycles) {
 	uint32_t now;
 	do {
 		now = dwt_now();
@@ -132,42 +132,59 @@ static inline uint32_t dwt_wait_since(uint32_t start, uint32_t cycles) {
 	return now;
 }
 
-static inline void ctx_sda_low(const i2c_ctx *ctx) {
+static __attribute__((noinline)) void dwt_wait_pair(uint32_t s1, uint32_t c1, uint32_t s2, uint32_t c2) {
+	uint32_t now = dwt_wait_inline(s1, c1);
+	if (c2 && (uint32_t)(now - s2) < c2) {
+		dwt_wait_inline(s2, c2);
+	}
+}
+
+static inline void dwt_wait_since(uint32_t start, uint32_t cycles) {
+	dwt_wait_pair(start, cycles, 0, 0);
+}
+
+static __attribute__((noinline)) void wait_low_and_setup(const i2c_ctx *ctx, uint32_t sda_ts) {
+	dwt_wait_pair(ctx->scl_low_ts, ctx->t->low, sda_ts, ctx->t->setup_dat);
+}
+
+static __attribute__((noinline)) void wait_high_and_period(const i2c_ctx *ctx, uint32_t high_ts, uint32_t high_cycles) {
+	dwt_wait_pair(high_ts, high_cycles, ctx->scl_low_ts, ctx->t->period);
+}
+
+static inline __attribute__((always_inline)) void ctx_sda_low(const i2c_ctx *ctx) {
 	ctx->sda_gpio->BSRR.H.clear = ctx->sda_mask;
 }
 
-static inline void ctx_sda_high(const i2c_ctx *ctx) {
+static inline __attribute__((always_inline)) void ctx_sda_high(const i2c_ctx *ctx) {
 	ctx->sda_gpio->BSRR.H.set = ctx->sda_mask;
 }
 
-static inline void ctx_scl_low(const i2c_ctx *ctx) {
+static inline __attribute__((always_inline)) void ctx_scl_low(const i2c_ctx *ctx) {
 	ctx->scl_gpio->BSRR.H.clear = ctx->scl_mask;
 }
 
-static inline void ctx_scl_high(const i2c_ctx *ctx) {
+static inline __attribute__((always_inline)) void ctx_scl_high(const i2c_ctx *ctx) {
 	ctx->scl_gpio->BSRR.H.set = ctx->scl_mask;
 }
 
-static inline bool ctx_read_sda(const i2c_ctx *ctx) {
+static inline __attribute__((always_inline)) bool ctx_read_sda(const i2c_ctx *ctx) {
 	return (ctx->sda_gpio->IDR & ctx->sda_mask) != 0U;
 }
 
-static inline bool ctx_read_scl(const i2c_ctx *ctx) {
+static inline __attribute__((always_inline)) bool ctx_read_scl(const i2c_ctx *ctx) {
 	return (ctx->scl_gpio->IDR & ctx->scl_mask) != 0U;
 }
 
-static inline i2c_ctx ctx_init(const i2c_bb_state *s) {
-	return (i2c_ctx){
-		.t = timing_for_rate(s->rate),
-		.sda_gpio = s->sda_gpio,
-		.scl_gpio = s->scl_gpio,
-		.sda_mask = (uint16_t)(1U << s->sda_pin),
-		.scl_mask = (uint16_t)(1U << s->scl_pin),
-		.scl_low_ts = dwt_now(),
-	};
+static __attribute__((noinline)) void ctx_init(i2c_ctx *ctx, const i2c_bb_state *s) {
+	ctx->t = timing_for_rate(s->rate);
+	ctx->sda_gpio = s->sda_gpio;
+	ctx->scl_gpio = s->scl_gpio;
+	ctx->sda_mask = (uint16_t)(1U << s->sda_pin);
+	ctx->scl_mask = (uint16_t)(1U << s->scl_pin);
+	ctx->scl_low_ts = dwt_now();
 }
 
-static inline bool scl_release(i2c_bb_state *s, const i2c_ctx *ctx, uint32_t *high_ts) {
+static inline __attribute__((always_inline)) bool scl_release_inline(i2c_bb_state *s, const i2c_ctx *ctx, uint32_t *high_ts) {
 	ctx_scl_high(ctx);
 	uint32_t rise_ts = dwt_now();
 	while (!ctx_read_scl(ctx)) {
@@ -180,6 +197,10 @@ static inline bool scl_release(i2c_bb_state *s, const i2c_ctx *ctx, uint32_t *hi
 	}
 	*high_ts = dwt_now();
 	return true;
+}
+
+static __attribute__((noinline)) bool scl_release(i2c_bb_state *s, const i2c_ctx *ctx, uint32_t *high_ts) {
+	return scl_release_inline(s, ctx, high_ts);
 }
 
 void i2c_bb_init(i2c_bb_state *s) {
@@ -196,15 +217,17 @@ void i2c_bb_init(i2c_bb_state *s) {
 void i2c_bb_restore_bus(i2c_bb_state *s) {
 	chMtxLock(&s->mutex);
 
-	SCL_HIGH();
-	SDA_HIGH();
+	i2c_ctx ctx;
+	ctx_init(&ctx, s);
+	ctx_scl_high(&ctx);
+	ctx_sda_high(&ctx);
 
 	chThdSleep(1);
 
 	for (int i = 0; i < 16; i++) {
-		SCL_LOW();
+		ctx_scl_low(&ctx);
 		chThdSleep(1);
-		SCL_HIGH();
+		ctx_scl_high(&ctx);
 		chThdSleep(1);
 	}
 
@@ -212,7 +235,7 @@ void i2c_bb_restore_bus(i2c_bb_state *s) {
 	s->has_error = false;
 	s->reading = false;
 
-	i2c_ctx ctx = ctx_init(s);
+	ctx.scl_low_ts = dwt_now();
 	i2c_start_cond(s, &ctx);
 	i2c_stop_cond(s, &ctx);
 
@@ -226,40 +249,23 @@ bool i2c_bb_tx_rx(i2c_bb_state *s, uint16_t addr, uint8_t *txbuf, size_t txbytes
 
 	s->has_error = false;
 	bool nack = false;
-	i2c_ctx ctx = ctx_init(s);
+	i2c_ctx ctx;
+	ctx_init(&ctx, s);
 
 	if (txbytes > 0 && txbuf) {
-		nack |= i2c_write_byte_ctx(s, &ctx, true, false, addr << 1);
-
-		if (s->has_error) {
-			goto done;
-		}
-
-		for (unsigned int i = 0; i < txbytes; i++) {
-			nack |= i2c_write_byte_ctx(s, &ctx, false, false, txbuf[i]);
-
-			if (s->has_error) {
-				goto done;
-			}
+		nack |= i2c_write_byte_ctx(s, &ctx, true, addr << 1);
+		for (unsigned int i = 0; i < txbytes && !s->has_error; i++) {
+			nack |= i2c_write_byte_ctx(s, &ctx, false, txbuf[i]);
 		}
 	}
 
-	if (rxbytes > 0) {
-		nack |= i2c_write_byte_ctx(s, &ctx, true, false, addr << 1 | 1);
-
-		if (s->has_error) {
-			goto done;
-		}
-
-		for (unsigned int i = 0; i < rxbytes; i++) {
-			rxbuf[i] = i2c_read_byte_ctx(s, &ctx, i == (rxbytes - 1), false);
-			if (s->has_error) {
-				goto done;
-			}
+	if (rxbytes > 0 && !s->has_error) {
+		nack |= i2c_write_byte_ctx(s, &ctx, true, addr << 1 | 1);
+		for (unsigned int i = 0; i < rxbytes && !s->has_error; i++) {
+			rxbuf[i] = i2c_read_byte_ctx(s, &ctx, i == (rxbytes - 1));
 		}
 	}
 
-done:
 	i2c_stop_cond(s, &ctx);
 
 	bool ok = !s->has_error && !nack;
@@ -269,89 +275,73 @@ done:
 	return ok;
 }
 
-static bool i2c_write_byte_ctx(i2c_bb_state *s, i2c_ctx *ctx, bool send_start, bool send_stop, unsigned char byte) {
-	unsigned bit;
-	bool nack = true;
-
+static __attribute__((noinline)) bool i2c_write_byte_ctx(i2c_bb_state *s, i2c_ctx *ctx, bool send_start, unsigned char byte) {
 	if (s->has_error) {
-		goto stop;
+		return true;
 	}
 
 	if (send_start) {
 		i2c_start_cond(s, ctx);
 		if (s->has_error) {
-			goto stop;
+			return true;
 		}
 		s->reading = (byte & 1) != 0;
 	}
 
-	for (bit = 0; bit < 8; bit++) {
-		i2c_write_bit(s, ctx, (byte & 0x80) != 0);
+	for (unsigned bit = 0; bit < 8; bit++) {
+		i2c_clock_bit(s, ctx, (byte & 0x80) != 0, true);
 		if (s->has_error) {
-			goto stop;
+			return true;
 		}
 		byte <<= 1;
 	}
 
-	nack = i2c_read_bit(s, ctx);
-
-stop:
-	if (send_stop) {
-		i2c_stop_cond(s, ctx);
-	}
-
-	return s->has_error ? true : nack;
+	return i2c_clock_bit(s, ctx, true, false) || s->has_error;
 }
 
 bool i2c_bb_write_byte(i2c_bb_state *s, bool send_start, bool send_stop, unsigned char byte) {
-	i2c_ctx ctx = ctx_init(s);
-	return i2c_write_byte_ctx(s, &ctx, send_start, send_stop, byte);
+	i2c_ctx ctx;
+	ctx_init(&ctx, s);
+	bool nack = i2c_write_byte_ctx(s, &ctx, send_start, byte);
+	if (send_stop) {
+		i2c_stop_cond(s, &ctx);
+	}
+	return nack || s->has_error;
 }
 
-static __attribute__((noinline)) unsigned char i2c_read_byte_ctx(i2c_bb_state *s, i2c_ctx *ctx, bool nack, bool send_stop) {
+static __attribute__((noinline)) unsigned char i2c_read_byte_ctx(i2c_bb_state *s, i2c_ctx *ctx, bool nack) {
 	unsigned char byte = 0;
-	unsigned char bit;
 
 	if (s->has_error) {
-		goto stop;
+		return 0;
 	}
 
-	for (bit = 0; bit < 8; bit++) {
-		byte = (byte << 1) | i2c_read_bit(s, ctx);
+	for (unsigned bit = 0; bit < 8; bit++) {
+		byte = (byte << 1) | i2c_clock_bit(s, ctx, true, false);
 		if (s->has_error) {
-			byte = 0;
-			goto stop;
+			return 0;
 		}
 	}
 
-	i2c_write_bit(s, ctx, nack);
-
-stop:
-	if (send_stop) {
-		i2c_stop_cond(s, ctx);
-	}
-
+	i2c_clock_bit(s, ctx, nack, true);
 	return byte;
 }
 
 unsigned char i2c_bb_read_byte(i2c_bb_state *s, bool nack, bool send_stop) {
-	i2c_ctx ctx = ctx_init(s);
-	return i2c_read_byte_ctx(s, &ctx, nack, send_stop);
+	i2c_ctx ctx;
+	ctx_init(&ctx, s);
+	unsigned char byte = i2c_read_byte_ctx(s, &ctx, nack);
+	if (send_stop) {
+		i2c_stop_cond(s, &ctx);
+	}
+	return byte;
 }
 
-static void i2c_start_cond(i2c_bb_state *s, i2c_ctx *ctx) {
-	if (s->has_error) {
-		return;
-	}
-
+static __attribute__((noinline)) void i2c_start_cond(i2c_bb_state *s, i2c_ctx *ctx) {
 	if (s->has_started) {
 		// Repeated START: release SDA while SCL is low and satisfy t_LOW + t_SU;DAT.
 		ctx_sda_high(ctx);
-		uint32_t sda_ts = dwt_now();
-		uint32_t now = dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
-		if ((uint32_t)(now - sda_ts) < ctx->t->setup_dat) {
-			dwt_wait_since(sda_ts, ctx->t->setup_dat);
-		}
+		wait_low_and_setup(ctx, dwt_now());
 	}
 
 	// SCL can still be held low after a timed-out STOP.
@@ -369,158 +359,98 @@ static void i2c_start_cond(i2c_bb_state *s, i2c_ctx *ctx) {
 
 	// SCL is high, set SDA from 1 to 0 and satisfy START hold (t_HD;STA).
 	ctx_sda_low(ctx);
-	uint32_t sda_ts = dwt_now();
-	dwt_wait_since(sda_ts, ctx->t->setup_sta);
+	dwt_wait_since(dwt_now(), ctx->t->setup_sta);
 
 	ctx_scl_low(ctx);
 	ctx->scl_low_ts = dwt_now();
 	s->has_started = true;
 }
 
-static void i2c_stop_cond(i2c_bb_state *s, i2c_ctx *ctx) {
-	ctx_sda_low(ctx);
-	uint32_t sda_ts = dwt_now();
-	uint32_t now = dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
-	if ((uint32_t)(now - sda_ts) < ctx->t->setup_dat) {
-		dwt_wait_since(sda_ts, ctx->t->setup_dat);
-	}
+static __attribute__((noinline)) void i2c_stop_cond(i2c_bb_state *s, i2c_ctx *ctx) {
+	bool recovered = false;
+	for (;;) {
+		ctx_sda_low(ctx);
+		wait_low_and_setup(ctx, dwt_now());
 
-	uint32_t scl_high_ts;
-	if (!scl_release(s, ctx, &scl_high_ts)) {
-		ctx_sda_high(ctx);
-		s->has_started = false;
-		return;
-	}
-	now = dwt_wait_since(scl_high_ts, ctx->t->setup_sta);
-	if ((uint32_t)(now - ctx->scl_low_ts) < ctx->t->period) {
-		dwt_wait_since(ctx->scl_low_ts, ctx->t->period);
-	}
-
-	ctx_sda_high(ctx);
-	uint32_t stop_ts = dwt_now();
-	dwt_wait_since(stop_ts, ctx->t->buf);
-
-	if (!ctx_read_sda(ctx)) {
-		i2c_stop_recover_sda(s, ctx);
-		return;
-	}
-
-	s->has_started = false;
-	s->reading = false;
-}
-
-static __attribute__((noinline)) void i2c_stop_recover_sda(i2c_bb_state *s, i2c_ctx *ctx) {
-	// A slave transmitting data may need the remaining bits and a NACK.
-	// A receiver holding ACK would treat nine more clocks as a write of 0xff.
-	s->has_error = true;
-	for (int i = 0; s->reading && i < 9; i++) {
-		ctx_scl_low(ctx);
-		ctx->scl_low_ts = dwt_now();
-		dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
-		uint32_t hi_ts;
-		if (!scl_release(s, ctx, &hi_ts)) {
+		uint32_t scl_high_ts;
+		if (!scl_release(s, ctx, &scl_high_ts)) {
+			ctx_sda_high(ctx);
 			s->has_started = false;
 			return;
 		}
-		uint32_t now = dwt_wait_since(hi_ts, ctx->t->high);
-		if ((uint32_t)(now - ctx->scl_low_ts) < ctx->t->period) {
-			dwt_wait_since(ctx->scl_low_ts, ctx->t->period);
-		}
-	}
-	// The falling edge also lets a receiver release its ACK before STOP.
-	ctx_scl_low(ctx);
-	ctx->scl_low_ts = dwt_now();
-	ctx_sda_low(ctx);
-	uint32_t r_sda_ts = dwt_now();
-	uint32_t now = dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
-	if ((uint32_t)(now - r_sda_ts) < ctx->t->setup_dat) {
-		dwt_wait_since(r_sda_ts, ctx->t->setup_dat);
-	}
-	uint32_t r_hi_ts;
-	if (!scl_release(s, ctx, &r_hi_ts)) {
+		wait_high_and_period(ctx, scl_high_ts, ctx->t->setup_sta);
+
 		ctx_sda_high(ctx);
-		s->has_started = false;
-		return;
+		dwt_wait_since(dwt_now(), ctx->t->buf);
+
+		if (recovered || ctx_read_sda(ctx)) {
+			break;
+		}
+		recovered = true;
+
+		// A slave transmitting data may need the remaining bits and a NACK.
+		// A receiver holding ACK would treat nine more clocks as a write of 0xff.
+		s->has_error = true;
+		for (int i = 0; s->reading && i < 9; i++) {
+			ctx_scl_low(ctx);
+			ctx->scl_low_ts = dwt_now();
+			dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
+			uint32_t hi_ts;
+			if (!scl_release(s, ctx, &hi_ts)) {
+				s->has_started = false;
+				return;
+			}
+			wait_high_and_period(ctx, hi_ts, ctx->t->high);
+		}
+		// The falling edge also lets a receiver release its ACK before STOP.
+		ctx_scl_low(ctx);
+		ctx->scl_low_ts = dwt_now();
 	}
-	now = dwt_wait_since(r_hi_ts, ctx->t->setup_sta);
-	if ((uint32_t)(now - ctx->scl_low_ts) < ctx->t->period) {
-		dwt_wait_since(ctx->scl_low_ts, ctx->t->period);
-	}
-	ctx_sda_high(ctx);
-	uint32_t r_stop_ts = dwt_now();
-	dwt_wait_since(r_stop_ts, ctx->t->buf);
 
 	s->has_started = false;
 	s->reading = false;
 }
 
-static void i2c_write_bit(i2c_bb_state *s, i2c_ctx *ctx, bool bit) {
-	if (bit) {
+static __attribute__((noinline)) bool i2c_clock_bit(i2c_bb_state *s, i2c_ctx *ctx, bool drive_high, bool check_arb) {
+	if (drive_high) {
 		ctx_sda_high(ctx);
 	} else {
 		ctx_sda_low(ctx);
 	}
 	uint32_t sda_ts = dwt_now();
-
-	// Satisfy minimum SCL low time and SDA setup time before raising SCL.
-	uint32_t now = dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
+	uint32_t now = dwt_wait_inline(ctx->scl_low_ts, ctx->t->low);
 	if ((uint32_t)(now - sda_ts) < ctx->t->setup_dat) {
-		dwt_wait_since(sda_ts, ctx->t->setup_dat);
+		dwt_wait_inline(sda_ts, ctx->t->setup_dat);
 	}
 
 	uint32_t scl_high_ts;
-	if (!scl_release(s, ctx, &scl_high_ts)) {
-		ctx_sda_high(ctx);
-		return;
+	if (!scl_release_inline(s, ctx, &scl_high_ts)) {
+		if (!drive_high) {
+			ctx_sda_high(ctx);
+		}
+		return false;
 	}
 
 	// Satisfy full SCL high time after physical SCL readback and minimum period.
-	now = dwt_wait_since(scl_high_ts, ctx->t->high);
+	now = dwt_wait_inline(scl_high_ts, ctx->t->high);
 	if ((uint32_t)(now - ctx->scl_low_ts) < ctx->t->period) {
-		dwt_wait_since(ctx->scl_low_ts, ctx->t->period);
+		dwt_wait_inline(ctx->scl_low_ts, ctx->t->period);
 	}
 
-	// If SDA is high, check that nobody else is driving SDA.
-	if (bit && !ctx_read_sda(ctx)) {
-//		arbitration_lost();
-		s->has_error = true;
+	bool sda = false;
+	if (drive_high || !check_arb) {
+		sda = ctx_read_sda(ctx);
+		if (check_arb && !sda) {
+//			arbitration_lost();
+			s->has_error = true;
+		}
 	}
 
 	// Clear SCL to low in preparation for next change.
 	ctx_scl_low(ctx);
 	ctx->scl_low_ts = dwt_now();
-}
 
-static bool i2c_read_bit(i2c_bb_state *s, i2c_ctx *ctx) {
-	// Let the slave drive data.
-	ctx_sda_high(ctx);
-	uint32_t sda_ts = dwt_now();
-
-	// Satisfy minimum SCL low time and SDA release setup before raising SCL.
-	uint32_t now = dwt_wait_since(ctx->scl_low_ts, ctx->t->low);
-	if ((uint32_t)(now - sda_ts) < ctx->t->setup_dat) {
-		dwt_wait_since(sda_ts, ctx->t->setup_dat);
-	}
-
-	uint32_t scl_high_ts;
-	if (!scl_release(s, ctx, &scl_high_ts)) {
-		return false;
-	}
-
-	// Satisfy full SCL high time after physical SCL readback and minimum period.
-	now = dwt_wait_since(scl_high_ts, ctx->t->high);
-	if ((uint32_t)(now - ctx->scl_low_ts) < ctx->t->period) {
-		dwt_wait_since(ctx->scl_low_ts, ctx->t->period);
-	}
-
-	// SCL is high, read out bit.
-	bool bit = ctx_read_sda(ctx);
-
-	// Set SCL low in preparation for next operation.
-	ctx_scl_low(ctx);
-	ctx->scl_low_ts = dwt_now();
-
-	return bit;
+	return sda;
 }
 
 static __attribute__((noinline)) bool wait_for_scl_slow(i2c_bb_state *s) {
