@@ -1,3 +1,7 @@
+#ifdef NDEBUG
+#error "tests/flash_helper requires assertions enabled (do not build with -DNDEBUG)"
+#endif
+
 #include "flash_helper.h"
 #include "stm32f4xx_conf.h"
 #include "crc.h"
@@ -62,10 +66,13 @@ static int g_last_ignore_ms = 0;
 static void (*g_on_motor_wait)(void) = NULL;
 static void (*g_on_sd_stop)(void) = NULL;
 
+static bool g_motor_released_single = false;
 static bool g_usb_disconnected = false;
 static bool g_usb_stopped = false;
 static bool g_sd_stopped = false;
+static bool g_iwdt_slowest = false;
 static bool g_sys_disabled = false;
+static bool g_expect_sys_disabled_on_reset = false;
 static bool g_jumped = false;
 static uint32_t g_jumped_msp = 0;
 static bool g_reset_called = false;
@@ -116,10 +123,13 @@ static void reset_env(void) {
 	g_on_motor_wait = NULL;
 	g_on_sd_stop = NULL;
 
+	g_motor_released_single = false;
 	g_usb_disconnected = false;
 	g_usb_stopped = false;
 	g_sd_stopped = false;
+	g_iwdt_slowest = false;
 	g_sys_disabled = false;
+	g_expect_sys_disabled_on_reset = false;
 	g_jumped = false;
 	g_jumped_msp = 0;
 	g_reset_called = false;
@@ -173,10 +183,11 @@ void stub_flash_acr_write(uint32_t val) {
 
 void lispif_stop(void) { g_lispif_stop_calls++; }
 void chSysDisable(void) {
-	assert(g_usb_disconnected && g_usb_stopped && g_sd_stopped);
+	assert(g_motor_released_single && g_usb_disconnected && g_usb_stopped &&
+			g_sd_stopped && g_iwdt_slowest);
 	g_sys_disabled = true;
 }
-void usbDisconnectBus(void *u) { (void)u; g_usb_disconnected = true; }
+void usbDisconnectBus(void *u) { (void)u; assert(g_motor_released_single); g_usb_disconnected = true; }
 void usbStop(void *u) { (void)u; assert(g_usb_disconnected); g_usb_stopped = true; }
 void sdStop(void *s) {
 	(void)s;
@@ -190,7 +201,7 @@ void palSetPadMode(int port, int pin, int mode) { (void)port; (void)pin; (void)m
 
 void mc_interface_ignore_input_both(int time_ms) { g_last_ignore_ms = time_ms; }
 void mc_interface_release_motor_override_both(void) {}
-void mc_interface_release_motor_override(void) {}
+void mc_interface_release_motor_override(void) { g_motor_released_single = true; }
 bool mc_interface_wait_for_motor_release_both(float timeout) {
 	(void)timeout;
 	if (g_on_motor_wait) {
@@ -201,7 +212,7 @@ bool mc_interface_wait_for_motor_release_both(float timeout) {
 	return g_motor_release_ok;
 }
 
-void timeout_configure_IWDT_slowest(void) {}
+void timeout_configure_IWDT_slowest(void) { g_iwdt_slowest = true; }
 void timeout_configure_IWDT(void) {}
 
 void utils_sys_lock_cnt(void) { g_sys_lock_depth++; }
@@ -224,6 +235,9 @@ void __set_MSP(uint32_t sp) {
 }
 
 void NVIC_SystemReset(void) {
+	if (g_expect_sys_disabled_on_reset) {
+		assert(g_sys_disabled);
+	}
 	g_reset_called = true;
 	if (g_catch_terminal) {
 		longjmp(g_terminal_env, 2);
@@ -311,7 +325,8 @@ void crc32_reset(void) {
 
 uint32_t crc32(uint32_t *data, uint32_t len) {
 	uintptr_t addr = (uintptr_t)data;
-	assert(addr >= SIM_LOWER_BASE && (addr & 3U) == 0U);
+	assert(addr >= SIM_LOWER_BASE && addr <= SIM_LOWER_BASE + SIM_LOWER_SIZE);
+	assert((addr & 3U) == 0U);
 	assert(len <= (SIM_LOWER_SIZE - (addr - SIM_LOWER_BASE)) / 4U);
 	if (g_crc32_calls < 600) {
 		g_crc32_ptrs[g_crc32_calls] = addr;
@@ -480,10 +495,13 @@ static bool ref_valid_app_vectors(const uint8_t vec[8], uint32_t sz) {
 }
 
 static int run_jump_checked(void) {
+	g_motor_released_single = false;
 	g_usb_disconnected = false;
 	g_usb_stopped = false;
 	g_sd_stopped = false;
+	g_iwdt_slowest = false;
 	g_sys_disabled = false;
+	g_expect_sys_disabled_on_reset = true;
 	g_jumped = false;
 	g_jumped_msp = 0;
 	g_reset_called = false;
@@ -505,6 +523,7 @@ static int run_jump_checked(void) {
 		break;
 	}
 	g_catch_terminal = false;
+	g_expect_sys_disabled_on_reset = false;
 	return outcome;
 }
 
@@ -763,6 +782,14 @@ static void test_nvm_bounds_and_bootloader_guard(void) {
 	assert(g_prog_byte_calls == 2U); /* 0xFF and 0xAA skipped; 0xFE->0xFC and 0xFF->0x55 programmed */
 	assert(flash_helper_read_nvm(out, 4U, 0U) == true);
 	assert(memcmp(out, d2, 4U) == 0);
+
+	/* Stale D-cache check on NVM wipe: wipe with DCEN=1, then immediately read back 0xFF */
+	assert((stub_flash.ACR & FLASH_ACR_DCEN) != 0U);
+	assert(flash_helper_wipe_nvm() == true);
+	assert(flash_helper_read_nvm(out, 4U, 0U) == true);
+	for (size_t i = 0U; i < 4U; i++) {
+		assert(out[i] == 0xFFU);
+	}
 }
 
 static void build_code_slot_image(uint8_t *out, uint16_t flags, const uint8_t *payload, uint32_t len) {
@@ -857,6 +884,23 @@ static void test_code_slots_and_erase_scan(void) {
 		assert(flash_helper_code_flags(ind) == 0U);
 	}
 
+	/* Stale D-cache check on code-slot erase: prime valid code slot 0, erase with DCEN=1,
+	 * verify visible/backing 0xFF, invalid accessors, and a follow-up erase skipping the clean sector */
+	build_code_slot_image(image, 0x1234U, payload, sizeof(payload));
+	assert(flash_helper_write_code(0, 0U, image, sizeof(image)) == FLASH_COMPLETE);
+	assert(flash_helper_code_data(0) == g_upper_visible + SIM_SECTOR_SIZE + 8U);
+	assert((stub_flash.ACR & FLASH_ACR_DCEN) != 0U);
+	g_erased_count = 0;
+	assert(flash_helper_erase_code(0) == FLASH_COMPLETE);
+	assert(g_erased_count == 1U);
+	assert(g_upper_visible[SIM_SECTOR_SIZE] == 0xFFU && g_upper_backing[SIM_SECTOR_SIZE] == 0xFFU);
+	assert(flash_helper_code_data(0) == NULL);
+	assert(flash_helper_code_size(0) == 0U);
+	assert(flash_helper_code_flags(0) == 0U);
+	g_erased_count = 0;
+	assert(flash_helper_erase_code(0) == FLASH_COMPLETE);
+	assert(g_erased_count == 0U);
+
 	/* Re-populate slot 0, then verify OTA write into Sector 9 invalidates code_checks[] */
 	build_code_slot_image(image, 0x1234U, payload, sizeof(payload));
 	assert(flash_helper_write_code(0, 0U, image, sizeof(image)) == FLASH_COMPLETE);
@@ -904,8 +948,10 @@ static void test_jump_validation_and_heatshrink(void) {
 		{ 0x10000004U, 0x080E0009U, true  }, /* lowest valid CCM MSP */
 		{ 0x10010000U, 0x080E0009U, true  }, /* top of 64 KiB CCM */
 		{ 0x10010004U, 0x080E0009U, false }, /* past CCM */
-		{ 0x20020002U, 0x080E0009U, false }, /* misaligned MSP */
-		{ 0x20020000U, 0x080E0008U, false }, /* non-Thumb reset */
+		{ 0x20010002U, 0x080E0009U, false }, /* in-range misaligned SRAM MSP */
+		{ 0x10008002U, 0x080E0009U, false }, /* in-range misaligned CCM MSP */
+		{ 0x20020000U, 0x080E000AU, false }, /* in-range even (non-Thumb) reset */
+		{ 0x20020000U, 0x080E0008U, false }, /* non-Thumb reset at offset 8 */
 		{ 0x20020000U, 0x080E0007U, false }, /* reset inside vector table */
 		{ 0x20020000U, 0x080FFFFFU, true  }, /* last Thumb halfword in Sector 11 */
 		{ 0x20020000U, 0x08100001U, false }, /* past Sector 11 */
@@ -936,7 +982,8 @@ static void test_jump_validation_and_heatshrink(void) {
 	stage_image(0x00, raw_app, 10U);
 	assert(run_jump_checked() == 1 && g_jumped);
 
-	/* Staged payload boundary: exact max 393,210 B (384 KiB - 6) accepted; 393,211 B rejected */
+	/* Staged payload boundary: exact max 393,210 B (384 KiB - 6) accepted;
+	 * 393,211 B with a VALID CRC16 over 393,211 B rejected by the size bound itself */
 	static uint8_t max_raw[3U * SIM_SECTOR_SIZE - 6U];
 	memset(max_raw, 0x00, sizeof(max_raw));
 	write_le32(max_raw, 0x20020000U);
@@ -946,6 +993,9 @@ static void test_jump_validation_and_heatshrink(void) {
 	g_upper_backing[1] = g_upper_visible[1] = (uint8_t)((393211U >> 16) & 0xFFU);
 	g_upper_backing[2] = g_upper_visible[2] = (uint8_t)((393211U >> 8) & 0xFFU);
 	g_upper_backing[3] = g_upper_visible[3] = (uint8_t)(393211U & 0xFFU);
+	uint16_t over_crc = crc16((unsigned char *)(g_upper_backing + 6U), 393211U);
+	g_upper_backing[4] = g_upper_visible[4] = (uint8_t)(over_crc >> 8);
+	g_upper_backing[5] = g_upper_visible[5] = (uint8_t)(over_crc & 0xFFU);
 	assert(run_jump_checked() == 0 && !g_usb_stopped);
 
 	/* Bad tag, zero length, bad CRC, truncated uncompressed image -> refused */
@@ -1117,7 +1167,7 @@ static void test_jump_validation_and_heatshrink(void) {
 
 		stage_image(0xCC, hs_buf, clen);
 		int r = run_jump_checked();
-		assert((r == 1) == ref_ok);
+		assert(r == (ref_ok ? 1 : 0));
 		if (ref_ok) {
 			fuzz_accepted++;
 		} else {
@@ -1174,7 +1224,8 @@ static void test_sector_address_and_flash_crc(void) {
 	assert(g_crc32_ptrs[1] == 0x0800C000U && g_crc32_lens[1] == 118781U); /* (APP_SIZE - 4) / 4 */
 	assert(g_lower_flash_words[(SIM_CRCINFO_BASE - SIM_LOWER_BASE) / 4U + 0U] == 0x00000000U);
 	uint32_t stored_crc = flash_helper_app_crc();
-	assert(stored_crc != 0xFFFFFFFFU);
+	/* Independently computed STM32F4 CRC-32 (0x04C11DB7) for this deterministic lower-flash fixture */
+	assert(stored_crc == 0x13C9D07EU);
 
 	/* Re-running verify_flash_memory() over full image + stored CRC yields exact hardware CRC == 0 */
 	g_crc32_calls = 0;
