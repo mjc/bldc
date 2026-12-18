@@ -12,7 +12,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifdef USE_MMAP_FLASH
+#include <sys/mman.h>
+#endif
 
 #define SIM_LOWER_BASE     0x08000000U
 #define SIM_LOWER_SIZE     (512U * 1024U)
@@ -33,12 +40,35 @@ NVIC_TypeDef stub_nvic = { {0}, {0} };
 
 /* Word-backed storage so uint32_t* and uint8_t* accesses satisfy alignment & C99 effective-type rules.
  * Separate backing vs visible arrays model STM32F4 RM0090 §3.6.4 flash D-cache staleness after erase:
- * FLASH_EraseSector updates backing only when DCEN is set; FLASH_ACR_DCRST (with DCEN=0) flushes it. */
-static uint32_t g_lower_flash_words[SIM_LOWER_SIZE / 4U];
+ * FLASH_EraseSector updates backing only when DCEN is set; FLASH_ACR_DCRST (with DCEN=0) flushes it.
+ * Under USE_MMAP_FLASH (Linux check-ref), lower + visible upper flash are mmap'd at 0x08000000 so
+ * unmodified historical flash_helper.c revisions run directly at real STM32 addresses. */
 static uint32_t g_upper_backing_words[SIM_UPPER_SIZE / 4U];
-static uint32_t g_upper_visible_words[SIM_UPPER_SIZE / 4U];
 static uint8_t *const g_upper_backing = (uint8_t *)g_upper_backing_words;
+
+#ifdef USE_MMAP_FLASH
+static uint32_t *g_lower_flash_words = NULL;
+static uint32_t *g_upper_visible_words = NULL;
+static uint8_t *g_upper_visible = NULL;
+
+static void init_flash_memory(void) {
+	if (g_lower_flash_words != NULL) {
+		return;
+	}
+	void *p = mmap((void *)(uintptr_t)SIM_LOWER_BASE, SIM_LOWER_SIZE + SIM_UPPER_SIZE,
+			PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	assert(p == (void *)(uintptr_t)SIM_LOWER_BASE);
+	g_lower_flash_words = (uint32_t *)p;
+	g_upper_visible_words = (uint32_t *)((uint8_t *)p + SIM_LOWER_SIZE);
+	g_upper_visible = (uint8_t *)g_upper_visible_words;
+}
+#else
+static uint32_t g_lower_flash_words[SIM_LOWER_SIZE / 4U];
+static uint32_t g_upper_visible_words[SIM_UPPER_SIZE / 4U];
 static uint8_t *const g_upper_visible = (uint8_t *)g_upper_visible_words;
+
+static void init_flash_memory(void) {}
+#endif
 
 static bool g_flash_locked = true;
 static int g_sys_lock_depth = 0;
@@ -87,12 +117,13 @@ static uintptr_t g_crc32_ptrs[600];
 static uint32_t g_crc32_lens[600];
 
 static void sync_flash_cache(void) {
-	memcpy(g_upper_visible_words, g_upper_backing_words, sizeof(g_upper_visible_words));
+	memcpy(g_upper_visible_words, g_upper_backing_words, SIM_UPPER_SIZE);
 }
 
 static void reset_env(void) {
-	memset(g_lower_flash_words, 0xFF, sizeof(g_lower_flash_words));
-	memset(g_upper_backing_words, 0xFF, sizeof(g_upper_backing_words));
+	init_flash_memory();
+	memset(g_lower_flash_words, 0xFF, SIM_LOWER_SIZE);
+	memset(g_upper_backing_words, 0xFF, SIM_UPPER_SIZE);
 	sync_flash_cache();
 
 	stub_flash.ACR = FLASH_ACR_PRFTEN | 5U | FLASH_ACR_ICEN | FLASH_ACR_DCEN;
@@ -141,6 +172,7 @@ static void reset_env(void) {
 
 	/* Reset production static state: disarm bootloader_write_armed and clear code_checks[] */
 	assert(flash_helper_erase_new_app(1U) == FLASH_COMPLETE);
+	sync_flash_cache();
 	g_erased_count = 0;
 	g_acr_write_count = 0;
 	g_dsb_calls = 0;
@@ -538,9 +570,22 @@ static void assert_acr_reset_sequence(uint32_t initial_acr) {
 	assert(g_dsb_calls == 1U && g_isb_calls == 1U);
 }
 
-/* ---- Test cases ---- */
+static void build_code_slot_image(uint8_t *out, uint16_t flags, const uint8_t *payload, uint32_t len) {
+	out[0] = (uint8_t)((len >> 24) & 0xFFU);
+	out[1] = (uint8_t)((len >> 16) & 0xFFU);
+	out[2] = (uint8_t)((len >> 8) & 0xFFU);
+	out[3] = (uint8_t)(len & 0xFFU);
+	out[6] = (uint8_t)(flags >> 8);
+	out[7] = (uint8_t)(flags & 0xFFU);
+	memcpy(out + 8U, payload, len);
+	uint16_t c = crc16(out + 6U, len + 2U);
+	out[4] = (uint8_t)(c >> 8);
+	out[5] = (uint8_t)(c & 0xFFU);
+}
 
-static void test_erase_new_app_bounds_and_cache(void) {
+/* ---- Focused test cases ---- */
+
+static void test_erase_new_app_sector_bounds(void) {
 	reset_env();
 	install_bootloader(0x20020000U, 0x080E0181U);
 
@@ -559,14 +604,9 @@ static void test_erase_new_app_bounds_and_cache(void) {
 		{ 0xFFFFFFFFU, 3U }, /* Overflow guard */
 	};
 
-	const uint32_t init_acr = FLASH_ACR_PRFTEN | 5U | FLASH_ACR_ICEN | FLASH_ACR_DCEN;
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-		stub_flash.ACR = init_acr;
 		stub_pwr.CSR = (i & 1U) ? PWR_CSR_PVDO : 0U;
 		g_erased_count = 0;
-		g_acr_write_count = 0;
-		g_dsb_calls = 0;
-		g_isb_calls = 0;
 		g_clear_flag_calls = 0;
 		g_lispif_stop_calls = 0;
 
@@ -579,30 +619,17 @@ static void test_erase_new_app_bounds_and_cache(void) {
 			assert(g_erased_vranges[s] == ((i & 1U) ? VoltageRange_2 : VoltageRange_3));
 		}
 		assert(g_flash_locked && g_sys_lock_depth == 0);
-		assert_acr_reset_sequence(init_acr);
 	}
 
 	/* Sector 11 bootloader must remain untouched */
 	assert(g_upper_backing[3U * SIM_SECTOR_SIZE + 3U] == 0x20U);
+}
 
-	/* Stale D-cache behavioral check: write Sector 11 with DCEN on, erase Sector 11,
-	 * and confirm both visible cache and physical backing reflect 0xFF and accept new bytes */
-	uint8_t old_bl[4] = { 0x11, 0x22, 0x33, 0x44 };
-	uint8_t new_bl[4] = { 0x11, 0x99, 0x88, 0x77 }; /* byte 0 matches old_bl[0], bytes 1..3 differ */
-	assert(flash_helper_erase_bootloader() == FLASH_COMPLETE);
-	assert(flash_helper_write_new_app_data(3U * SIM_SECTOR_SIZE, old_bl, 4U) == FLASH_COMPLETE);
-	/* Re-erase with DCEN=1: only DCRST flushes g_upper_visible */
-	assert(flash_helper_erase_bootloader() == FLASH_COMPLETE);
-	assert(g_upper_visible[3U * SIM_SECTOR_SIZE] == 0xFFU);
-	g_prog_byte_calls = 0;
-	assert(flash_helper_write_new_app_data(3U * SIM_SECTOR_SIZE, new_bl, 4U) == FLASH_COMPLETE);
-	/* If cache hadn't flushed, byte 0 would have been falsely skipped (leaving backing=0xFF)
-	 * and byte 1 would have failed the 2-pass conflict check! */
-	assert(g_prog_byte_calls == 4U);
-	assert(memcmp(&g_upper_backing[3U * SIM_SECTOR_SIZE], new_bl, 4U) == 0);
+static void test_erase_cache_reset_and_stale_dcache(void) {
+	reset_env();
 
-	/* Verify ACR sequence for I-only, D-only, and disabled cache states (preserving unrelated bits) */
 	const uint32_t acr_states[] = {
+		FLASH_ACR_PRFTEN | 5U | FLASH_ACR_ICEN | FLASH_ACR_DCEN,
 		FLASH_ACR_PRFTEN | 5U | FLASH_ACR_ICEN,
 		FLASH_ACR_PRFTEN | 5U | FLASH_ACR_DCEN,
 		FLASH_ACR_PRFTEN | 5U,
@@ -616,6 +643,25 @@ static void test_erase_new_app_bounds_and_cache(void) {
 		assert(flash_helper_erase_new_app(1U) == FLASH_COMPLETE);
 		assert_acr_reset_sequence(acr_states[i]);
 	}
+
+	/* Stale D-cache behavioral check: write Sector 11 with DCEN on, erase Sector 11,
+	 * and confirm both visible cache and physical backing reflect 0xFF and accept new bytes */
+	stub_flash.ACR = FLASH_ACR_PRFTEN | 5U | FLASH_ACR_ICEN | FLASH_ACR_DCEN;
+	uint8_t old_bl[4] = { 0x11, 0x22, 0x33, 0x44 };
+	uint8_t new_bl[4] = { 0x11, 0x99, 0x88, 0x77 };
+	assert(flash_helper_erase_bootloader() == FLASH_COMPLETE);
+	assert(flash_helper_write_new_app_data(3U * SIM_SECTOR_SIZE, old_bl, 4U) == FLASH_COMPLETE);
+	assert(flash_helper_erase_bootloader() == FLASH_COMPLETE);
+	assert(g_upper_visible[3U * SIM_SECTOR_SIZE] == 0xFFU);
+	g_prog_byte_calls = 0;
+	assert(flash_helper_write_new_app_data(3U * SIM_SECTOR_SIZE, new_bl, 4U) == FLASH_COMPLETE);
+	assert(g_prog_byte_calls == 4U);
+	assert(memcmp(&g_upper_backing[3U * SIM_SECTOR_SIZE], new_bl, 4U) == 0);
+}
+
+static void test_erase_new_app_partial_fail_and_timeout(void) {
+	reset_env();
+	const uint32_t init_acr = FLASH_ACR_PRFTEN | 5U | FLASH_ACR_ICEN | FLASH_ACR_DCEN;
 
 	/* Partial multi-sector erase failure stops immediately, resets caches, relocks, suppresses 5000 ms */
 	stub_flash.ACR = init_acr;
@@ -638,15 +684,7 @@ static void test_erase_new_app_bounds_and_cache(void) {
 	assert(g_erased_count == 0U && g_flash_locked && g_sys_lock_depth == 0);
 }
 
-static void disarm_bootloader_during_wait(void) {
-	/* Simulate concurrent non-bootloader flash op disarming before motor release completes */
-	bool saved = g_motor_release_ok;
-	g_motor_release_ok = false;
-	assert(flash_helper_erase_new_app(0U) == 100);
-	g_motor_release_ok = saved;
-}
-
-static void test_write_bounds_and_bootloader_arming(void) {
+static void test_write_new_app_bounds_and_partial_retry(void) {
 	reset_env();
 	uint8_t buf[8] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
 
@@ -673,6 +711,18 @@ static void test_write_bounds_and_bootloader_arming(void) {
 	assert(g_prog_byte_calls == 5U); /* 3 matching bytes skipped, 5 remaining programmed */
 	assert(g_last_ignore_ms == 100);
 	assert(memcmp(&g_upper_backing[64U], chunk, 8U) == 0);
+}
+
+static void disarm_bootloader_during_wait(void) {
+	bool saved = g_motor_release_ok;
+	g_motor_release_ok = false;
+	assert(flash_helper_erase_new_app(0U) == 100);
+	g_motor_release_ok = saved;
+}
+
+static void test_bootloader_arming_and_two_pass_conflict(void) {
+	reset_env();
+	uint8_t buf[8] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
 
 	/* Bootloader writes rejected while disarmed (even on erased Sector 11) */
 	assert(flash_helper_write_new_app_data(3U * SIM_SECTOR_SIZE, buf, 8U) == FLASH_ERROR_OPERATION);
@@ -735,19 +785,24 @@ static void inject_bootloader_callback(void) {
 	install_bootloader(0x20020000U, 0x080E0181U);
 }
 
-static void test_nvm_bounds_and_bootloader_guard(void) {
+static void test_nvm_bounds_and_wraparound(void) {
 	reset_env();
 	uint8_t out[8];
 	uint8_t d1[4] = { 0xFE, 0xFF, 0xAA, 0xFF };
-	uint8_t d2[4] = { 0xFC, 0xFF, 0xAA, 0x55 };
 
-	/* NVM bounds & wraparound checks */
 	assert(flash_helper_read_nvm(NULL, 4U, 0U) == false);
 	assert(flash_helper_read_nvm(out, 1U, 0xFFFFFFFFU) == false);
 	assert(flash_helper_read_nvm(out, 8U, SIM_SECTOR_SIZE - 4U) == false);
 	assert(flash_helper_write_nvm(NULL, 4U, 0U) == false);
 	assert(flash_helper_write_nvm(d1, 1U, 0xFFFFFFFFU) == false);
 	assert(flash_helper_write_nvm(d1, 8U, SIM_SECTOR_SIZE - 4U) == false);
+}
+
+static void test_nvm_bootloader_guard_and_toctou(void) {
+	reset_env();
+	uint8_t out[8];
+	uint8_t d1[4] = { 0xFE, 0xFF, 0xAA, 0xFF };
+	uint8_t d2[4] = { 0xFC, 0xFF, 0xAA, 0x55 };
 
 	/* When bootloader is present, NVM wipe and write are refused */
 	install_bootloader(0x20020000U, 0x080E0181U);
@@ -792,20 +847,7 @@ static void test_nvm_bounds_and_bootloader_guard(void) {
 	}
 }
 
-static void build_code_slot_image(uint8_t *out, uint16_t flags, const uint8_t *payload, uint32_t len) {
-	out[0] = (uint8_t)((len >> 24) & 0xFFU);
-	out[1] = (uint8_t)((len >> 16) & 0xFFU);
-	out[2] = (uint8_t)((len >> 8) & 0xFFU);
-	out[3] = (uint8_t)(len & 0xFFU);
-	out[6] = (uint8_t)(flags >> 8);
-	out[7] = (uint8_t)(flags & 0xFFU);
-	memcpy(out + 8U, payload, len);
-	uint16_t c = crc16(out + 6U, len + 2U);
-	out[4] = (uint8_t)(c >> 8);
-	out[5] = (uint8_t)(c & 0xFFU);
-}
-
-static void test_code_slots_and_erase_scan(void) {
+static void test_code_slot_bounds_and_erase_scan(void) {
 	reset_env();
 	uint8_t buf[4] = { 0xAA, 0xBB, 0xCC, 0xDD };
 
@@ -826,7 +868,6 @@ static void test_code_slots_and_erase_scan(void) {
 	assert(flash_helper_code_flags(3) == 0U);
 	assert(flash_helper_write_code(1, SIM_SECTOR_SIZE - 2U, buf, 4U) == FLASH_ERROR_OPERATION);
 
-	/* Test all three slots: 0 (QML) -> Sector 9, 1 (LISP) -> Sector 10, 2 (LISP_CONST) -> Sector 8 */
 	const struct {
 		int ind;
 		uint32_t sector_off;
@@ -869,26 +910,13 @@ static void test_code_slots_and_erase_scan(void) {
 		assert(flash_helper_write_code(ind, 0U, image, sizeof(image)) == FLASH_COMPLETE);
 		assert(g_prog_byte_calls == 0U);
 
-		/* Verify code_data/size/flags and cache priming */
 		assert(flash_helper_code_data_raw(ind) == slot_v);
 		assert(flash_helper_code_data(ind) == slot_v + 8U);
 		assert(flash_helper_code_size(ind) == sizeof(payload));
 		assert(flash_helper_code_flags(ind) == slots[i].flags);
 	}
 
-	/* flash_helper_erase_new_app() covering Sectors 8-10 invalidates cached code_checks[] for all 3 slots */
-	assert(flash_helper_erase_new_app(300000U) == FLASH_COMPLETE);
-	for (int ind = 0; ind < 3; ind++) {
-		assert(flash_helper_code_data(ind) == NULL);
-		assert(flash_helper_code_size(ind) == 0U);
-		assert(flash_helper_code_flags(ind) == 0U);
-	}
-
-	/* Stale D-cache check on code-slot erase: prime valid code slot 0, erase with DCEN=1,
-	 * verify visible/backing 0xFF, invalid accessors, and a follow-up erase skipping the clean sector */
-	build_code_slot_image(image, 0x1234U, payload, sizeof(payload));
-	assert(flash_helper_write_code(0, 0U, image, sizeof(image)) == FLASH_COMPLETE);
-	assert(flash_helper_code_data(0) == g_upper_visible + SIM_SECTOR_SIZE + 8U);
+	/* Stale D-cache check on code-slot erase with DCEN=1 */
 	assert((stub_flash.ACR & FLASH_ACR_DCEN) != 0U);
 	g_erased_count = 0;
 	assert(flash_helper_erase_code(0) == FLASH_COMPLETE);
@@ -900,9 +928,30 @@ static void test_code_slots_and_erase_scan(void) {
 	g_erased_count = 0;
 	assert(flash_helper_erase_code(0) == FLASH_COMPLETE);
 	assert(g_erased_count == 0U);
+}
+
+static void test_code_checks_invalidation_on_ota(void) {
+	reset_env();
+	uint8_t payload[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+	uint8_t image[24];
+	build_code_slot_image(image, 0x1234U, payload, sizeof(payload));
+
+	/* Prime cached valid code_checks[] for all 3 slots */
+	for (int ind = 0; ind < 3; ind++) {
+		assert(flash_helper_write_code(ind, 0U, image, sizeof(image)) == FLASH_COMPLETE);
+		assert(flash_helper_code_data(ind) != NULL);
+		assert(flash_helper_code_size(ind) == sizeof(payload));
+	}
+
+	/* flash_helper_erase_new_app() covering Sectors 8-10 invalidates cached code_checks[] */
+	assert(flash_helper_erase_new_app(300000U) == FLASH_COMPLETE);
+	for (int ind = 0; ind < 3; ind++) {
+		assert(flash_helper_code_data(ind) == NULL);
+		assert(flash_helper_code_size(ind) == 0U);
+		assert(flash_helper_code_flags(ind) == 0U);
+	}
 
 	/* Re-populate slot 0, then verify OTA write into Sector 9 invalidates code_checks[] */
-	build_code_slot_image(image, 0x1234U, payload, sizeof(payload));
 	assert(flash_helper_write_code(0, 0U, image, sizeof(image)) == FLASH_COMPLETE);
 	assert(flash_helper_code_data(0) == g_upper_visible + SIM_SECTOR_SIZE + 8U);
 	uint8_t zero = 0;
@@ -912,23 +961,12 @@ static void test_code_slots_and_erase_scan(void) {
 	assert(flash_helper_code_flags(0) == 0U);
 }
 
-static void corrupt_bootloader_callback(void) {
-	memset(&g_upper_backing[3U * SIM_SECTOR_SIZE], 0xFF, 8U);
-	memset(&g_upper_visible[3U * SIM_SECTOR_SIZE], 0xFF, 8U);
-}
-
-static void corrupt_staged_callback(void) {
-	g_upper_backing[6U] ^= 0xFFU;
-	g_upper_visible[6U] ^= 0xFFU;
-}
-
-static void test_jump_validation_and_heatshrink(void) {
+static void test_jump_bootloader_vector_validation(void) {
 	reset_env();
 
-	/* Uncompressed app payload (16 B) */
 	uint8_t raw_app[16] = {0};
-	write_le32(raw_app, 0x20020000U);      /* valid SRAM MSP */
-	write_le32(raw_app + 4U, 0x08000009U); /* Thumb reset at offset 8 (inside 16 B) */
+	write_le32(raw_app, 0x20020000U);
+	write_le32(raw_app + 4U, 0x08000009U);
 	stage_image(0x00, raw_app, sizeof(raw_app));
 
 	/* Missing bootloader -> refuses jump cleanly */
@@ -974,9 +1012,17 @@ static void test_jump_validation_and_heatshrink(void) {
 			assert(r == 0 && !g_usb_stopped && !g_sys_disabled);
 		}
 	}
+}
+
+static void test_jump_staged_header_and_crc_validation(void) {
+	reset_env();
+	install_bootloader(0x20020000U, 0x080E0181U);
+
+	uint8_t raw_app[16] = {0};
+	write_le32(raw_app, 0x20020000U);
+	write_le32(raw_app + 4U, 0x08000009U);
 
 	/* Exact app-size boundary: 9 B rejected, 10 B with reset=0x08000009 accepted */
-	install_bootloader(0x20020000U, 0x080E0181U);
 	stage_image(0x00, raw_app, 9U);
 	assert(run_jump_checked() == 0 && !g_usb_stopped);
 	stage_image(0x00, raw_app, 10U);
@@ -1013,8 +1059,26 @@ static void test_jump_validation_and_heatshrink(void) {
 	write_le32(trunc_app + 4U, 0x08000181U);
 	stage_image(0x00, trunc_app, sizeof(trunc_app));
 	assert(run_jump_checked() == 0 && !g_usb_stopped);
+}
 
-	/* TOCTOU: bootloader or staged app corrupted during teardown -> NVIC_SystemReset */
+static void corrupt_bootloader_callback(void) {
+	memset(&g_upper_backing[3U * SIM_SECTOR_SIZE], 0xFF, 8U);
+	memset(&g_upper_visible[3U * SIM_SECTOR_SIZE], 0xFF, 8U);
+}
+
+static void corrupt_staged_callback(void) {
+	g_upper_backing[6U] ^= 0xFFU;
+	g_upper_visible[6U] ^= 0xFFU;
+}
+
+static void test_jump_teardown_toctou_reset(void) {
+	reset_env();
+	install_bootloader(0x20020000U, 0x080E0181U);
+
+	uint8_t raw_app[16] = {0};
+	write_le32(raw_app, 0x20020000U);
+	write_le32(raw_app + 4U, 0x08000009U);
+
 	stage_image(0x00, raw_app, sizeof(raw_app));
 	g_on_sd_stop = corrupt_bootloader_callback;
 	assert(run_jump_checked() == 2 && g_reset_called && !g_jumped);
@@ -1025,20 +1089,24 @@ static void test_jump_validation_and_heatshrink(void) {
 	g_on_sd_stop = corrupt_staged_callback;
 	assert(run_jump_checked() == 2 && g_reset_called && !g_jumped);
 	g_on_sd_stop = NULL;
+}
 
-	/* Heatshrink (13, 5) streams */
+static void test_jump_heatshrink_edges_and_mismatch(void) {
+	reset_env();
+	install_bootloader(0x20020000U, 0x080E0181U);
+
 	static uint8_t hs_buf[98304];
 	bit_writer_t bw;
 
 	/* 1. neg_off > sz in first 8 bytes (emits 0x00) + exact 512 KiB accepted */
 	bw = (bit_writer_t){ hs_buf, sizeof(hs_buf), 0 };
-	bw_backref(&bw, 13, 5, 5, 2); /* neg_off=5 > sz=0..1 -> emits two 0x00 bytes */
+	bw_backref(&bw, 13, 5, 5, 2);
 	bw_lit(&bw, 0x02);
 	bw_lit(&bw, 0x20);
 	bw_lit(&bw, 0x81);
 	bw_lit(&bw, 0x01);
-	bw_backref(&bw, 13, 5, 6, 1); /* copies vec[0] = 0x00 into vec[6] */
-	bw_lit(&bw, 0x08);            /* vec[7] = 0x08 */
+	bw_backref(&bw, 13, 5, 6, 1);
+	bw_lit(&bw, 0x08);
 	for (uint32_t i = 0; i < 16383U; i++) {
 		bw_backref(&bw, 13, 5, 1, 32);
 	}
@@ -1063,7 +1131,7 @@ static void test_jump_validation_and_heatshrink(void) {
 	for (uint32_t i = 0; i < 16383U; i++) {
 		bw_backref(&bw, 13, 5, 1, 32);
 	}
-	bw_backref(&bw, 13, 5, 1, 25); /* 8 + 524256 + 25 = 524289 > 524288 */
+	bw_backref(&bw, 13, 5, 1, 25);
 	stage_image(0xCC, hs_buf, bw_bytes(&bw));
 	assert(run_jump_checked() == 0 && !g_usb_stopped);
 
@@ -1072,10 +1140,10 @@ static void test_jump_validation_and_heatshrink(void) {
 	bw_lit(&bw, 0x00);
 	bw_lit(&bw, 0x08);
 	bw_lit(&bw, 0x00);
-	bw_lit(&bw, 0x20); /* MSP = 0x20000800 */
+	bw_lit(&bw, 0x20);
 	bw_lit(&bw, 0x09);
 	bw_lit(&bw, 0x08);
-	bw_backref(&bw, 13, 5, 6, 32); /* vec[6]=0x00, vec[7]=0x08 -> Reset=0x08000809 */
+	bw_backref(&bw, 13, 5, 6, 32);
 	for (uint32_t i = 0; i < 64U; i++) {
 		bw_backref(&bw, 13, 5, 1, 32);
 	}
@@ -1083,6 +1151,9 @@ static void test_jump_validation_and_heatshrink(void) {
 	assert(run_jump_checked() == 1 && g_jumped);
 
 	/* 3. Truncated compressed image whose reset vector points past expanded size -> rejected */
+	uint8_t trunc_app[8];
+	write_le32(trunc_app, 0x20000800U);
+	write_le32(trunc_app + 4U, 0x08000181U);
 	bw = (bit_writer_t){ hs_buf, sizeof(hs_buf), 0 };
 	for (size_t i = 0; i < sizeof(trunc_app); i++) {
 		bw_lit(&bw, trunc_app[i]);
@@ -1123,17 +1194,22 @@ static void test_jump_validation_and_heatshrink(void) {
 	}
 	stage_image(0xCC, hs_buf, bw_bytes(&bw));
 	assert(run_jump_checked() == 0 && !g_usb_stopped);
+}
 
-	/* 5. Differential fuzz: 1,200 deterministic Heatshrink streams cross-checked against
-	 *    the independent 8 KiB sliding-window reference decoder */
+static void test_jump_heatshrink_differential_fuzz(void) {
+	reset_env();
+	install_bootloader(0x20020000U, 0x080E0181U);
+
+	static uint8_t hs_buf[4096];
+	bit_writer_t bw;
 	uint32_t rng = 0x12345678U;
 	size_t fuzz_accepted = 0;
 	size_t fuzz_rejected = 0;
+
 	for (uint32_t tc = 0; tc < 1200U; tc++) {
 		bw = (bit_writer_t){ hs_buf, sizeof(hs_buf), 0 };
 		uint32_t tokens = 1U + (tc % 24U);
 		if ((tc & 3U) == 0U) {
-			/* Bias 25% of cases toward valid vectors + random backrefs so both accept/reject get hit */
 			uint8_t v[8];
 			write_le32(v, (tc & 4U) ? 0x10008000U : 0x20010000U);
 			write_le32(v + 4U, 0x08000000U + ((tc % 40U) * 2U) + 1U);
@@ -1177,7 +1253,7 @@ static void test_jump_validation_and_heatshrink(void) {
 	assert(fuzz_accepted > 100U && fuzz_rejected > 100U);
 }
 
-static void test_sector_address_and_flash_crc(void) {
+static void test_get_sector_address(void) {
 	reset_env();
 
 	const uint32_t expected_addrs[12] = {
@@ -1192,13 +1268,18 @@ static void test_sector_address_and_flash_crc(void) {
 	assert(flash_helper_get_sector_address(0x59U) == NULL);
 	assert(flash_helper_get_sector_address(0x60U) == NULL);
 	assert(flash_helper_get_sector_address(0xFFFFFFFFU) == NULL);
+}
+
+static void test_verify_flash_memory_and_chunks(void) {
+	reset_env();
 
 	/* Populate deterministic application image in lower 512 KiB (leave crcinfo words erased) */
 	for (uint32_t i = 0; i < (SIM_LOWER_SIZE / 4U) - 4U; i++) {
 		g_lower_flash_words[i] = 0xA5000000U ^ (i * 2654435761U);
 	}
-	g_lower_flash_words[(SIM_CRCINFO_BASE - SIM_LOWER_BASE) / 4U + 0U] = 0xFFFFFFFFU;
-	g_lower_flash_words[(SIM_CRCINFO_BASE - SIM_LOWER_BASE) / 4U + 1U] = 0xFFFFFFFFU;
+	uint32_t crcinfo_idx = (SIM_CRCINFO_BASE - SIM_LOWER_BASE) / 4U;
+	g_lower_flash_words[crcinfo_idx + 0U] = 0xFFFFFFFFU;
+	g_lower_flash_words[crcinfo_idx + 1U] = 0xFFFFFFFFU;
 
 	/* verify_flash_memory: blank flag -> programs flag + real STM32 CRC-32, then NVIC_SystemReset */
 	g_crc32_calls = 0;
@@ -1222,7 +1303,7 @@ static void test_sector_address_and_flash_crc(void) {
 	assert(g_crc32_resets == 1 && g_crc32_calls == 2);
 	assert(g_crc32_ptrs[0] == 0x08000000U && g_crc32_lens[0] == 4096U);
 	assert(g_crc32_ptrs[1] == 0x0800C000U && g_crc32_lens[1] == 118781U); /* (APP_SIZE - 4) / 4 */
-	assert(g_lower_flash_words[(SIM_CRCINFO_BASE - SIM_LOWER_BASE) / 4U + 0U] == 0x00000000U);
+	assert(g_lower_flash_words[crcinfo_idx + 0U] == 0x00000000U);
 	uint32_t stored_crc = flash_helper_app_crc();
 	/* Independently computed STM32F4 CRC-32 (0x04C11DB7) for this deterministic lower-flash fixture */
 	assert(stored_crc == 0x13C9D07EU);
@@ -1269,7 +1350,7 @@ static void test_sector_address_and_flash_crc(void) {
 		}
 	}
 	assert(last_res == FAULT_CODE_FLASH_CORRUPTION);
-	assert(g_crc32_resets == 3); /* 1 chunk pass + 1 full verify + 1 chunk pass */
+	assert(g_crc32_resets == 3);
 	g_lower_flash_words[123U] ^= 1U;
 
 	/* Flip 1 bit in Sector 7 (last word before crcinfo) -> BOTH verifiers detect corruption */
@@ -1282,7 +1363,6 @@ static void test_sector_address_and_flash_crc(void) {
 	g_lower_flash_words[131067U] ^= 0x80000000U;
 
 	/* verify_flash_memory: failure on first FLASH_ProgramWord -> locks flash, no reset */
-	uint32_t crcinfo_idx = (SIM_CRCINFO_BASE - SIM_LOWER_BASE) / 4U;
 	g_lower_flash_words[crcinfo_idx + 0U] = 0xFFFFFFFFU;
 	g_lower_flash_words[crcinfo_idx + 1U] = 0xFFFFFFFFU;
 	g_reset_called = false;
@@ -1305,13 +1385,100 @@ static void test_sector_address_and_flash_crc(void) {
 	g_prog_word_fail_after = -1;
 }
 
-int main(void) {
-	test_erase_new_app_bounds_and_cache();
-	test_write_bounds_and_bootloader_arming();
-	test_nvm_bounds_and_bootloader_guard();
-	test_code_slots_and_erase_scan();
-	test_jump_validation_and_heatshrink();
-	test_sector_address_and_flash_crc();
-	printf("All flash_helper tests passed.\n");
+typedef struct {
+	const char *name;
+	void (*fn)(void);
+} test_case_t;
+
+static const test_case_t g_tests[] = {
+	{ "erase_new_app_sector_bounds",              test_erase_new_app_sector_bounds },
+	{ "erase_cache_reset_and_stale_dcache",       test_erase_cache_reset_and_stale_dcache },
+	{ "erase_new_app_partial_fail_and_timeout",   test_erase_new_app_partial_fail_and_timeout },
+	{ "write_new_app_bounds_and_partial_retry",   test_write_new_app_bounds_and_partial_retry },
+	{ "bootloader_arming_and_two_pass_conflict",  test_bootloader_arming_and_two_pass_conflict },
+	{ "nvm_bounds_and_wraparound",                test_nvm_bounds_and_wraparound },
+	{ "nvm_bootloader_guard_and_toctou",          test_nvm_bootloader_guard_and_toctou },
+	{ "code_slot_bounds_and_erase_scan",          test_code_slot_bounds_and_erase_scan },
+	{ "code_checks_invalidation_on_ota",          test_code_checks_invalidation_on_ota },
+	{ "jump_bootloader_vector_validation",        test_jump_bootloader_vector_validation },
+	{ "jump_staged_header_and_crc_validation",    test_jump_staged_header_and_crc_validation },
+	{ "jump_teardown_toctou_reset",               test_jump_teardown_toctou_reset },
+	{ "jump_heatshrink_edges_and_mismatch",       test_jump_heatshrink_edges_and_mismatch },
+	{ "jump_heatshrink_differential_fuzz",        test_jump_heatshrink_differential_fuzz },
+	{ "get_sector_address",                       test_get_sector_address },
+	{ "verify_flash_memory_and_chunks",           test_verify_flash_memory_and_chunks },
+};
+
+static int run_isolated_case(const test_case_t *tc) {
+	int pipefd[2];
+	assert(pipe(pipefd) == 0);
+	fflush(stdout);
+	fflush(stderr);
+	pid_t pid = fork();
+	assert(pid >= 0);
+	if (pid == 0) {
+		close(pipefd[0]);
+		dup2(pipefd[1], STDERR_FILENO);
+		close(pipefd[1]);
+		tc->fn();
+		_exit(0);
+	}
+	close(pipefd[1]);
+	char errbuf[256];
+	ssize_t n = read(pipefd[0], errbuf, sizeof(errbuf) - 1U);
+	close(pipefd[0]);
+	if (n < 0) {
+		n = 0;
+	}
+	errbuf[n] = '\0';
+	for (ssize_t i = 0; i < n; i++) {
+		if (errbuf[i] == '\n' || errbuf[i] == '\r') {
+			errbuf[i] = ' ';
+		}
+	}
+	int status = 0;
+	assert(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+		printf("  PASS  %s\n", tc->name);
+		return 0;
+	}
+	if (WIFSIGNALED(status)) {
+		printf("  FAIL  %-44s (sig %d) %s\n", tc->name, WTERMSIG(status), errbuf);
+	} else {
+		printf("  FAIL  %-44s (exit %d) %s\n", tc->name, WEXITSTATUS(status), errbuf);
+	}
+	return 1;
+}
+
+int main(int argc, char **argv) {
+	bool report_mode = false;
+	const char *filter = NULL;
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--report") == 0) {
+			report_mode = true;
+		} else {
+			filter = argv[i];
+		}
+	}
+
+	size_t total = 0;
+	size_t failed = 0;
+	for (size_t i = 0; i < sizeof(g_tests) / sizeof(g_tests[0]); i++) {
+		if (filter && strstr(g_tests[i].name, filter) == NULL) {
+			continue;
+		}
+		total++;
+		if (report_mode) {
+			failed += (size_t)run_isolated_case(&g_tests[i]);
+		} else {
+			g_tests[i].fn();
+		}
+	}
+
+	if (report_mode) {
+		printf("%zu/%zu passed (%zu failed).\n", total - failed, total, failed);
+		return failed ? 1 : 0;
+	}
+	printf("All %zu flash_helper tests passed.\n", total);
 	return 0;
 }
