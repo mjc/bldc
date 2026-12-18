@@ -1,6 +1,6 @@
 TARGET = test
 CC ?= gcc
-CFLAGS = -O2 -g -Wall -Wextra -Werror -Wno-unknown-pragmas -std=gnu99 -DNO_STM32 -include stubs/conf_general.h -include stubs/timeout.h -Istubs -I../.. -I../../util
+CFLAGS = -O2 -g -Wall -Wextra -Werror -Wno-unknown-pragmas -std=gnu99 -DNO_STM32 -DUSE_LISPBM -include stubs/conf_general.h -include stubs/timeout.h -Istubs -I../.. -I../../util
 SOURCES = main.c ../../flash_helper.c ../../util/crc.c
 OBJECTS = $(notdir $(SOURCES:.c=.o))
 
