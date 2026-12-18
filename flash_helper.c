@@ -270,13 +270,77 @@ static __attribute__((noinline)) bool bootloader_present(void) {
 	return pc != 0U && *(const volatile uint16_t *)(pc - 1U) != 0xFFFFU;
 }
 
+static uint32_t new_app_ready_for_bootloader(void) {
+	if (!bootloader_present()) {
+		return 0U;
+	}
+
+	const uint8_t *staged = (const uint8_t *)ADDR_FLASH_SECTOR_8;
+	uint32_t raw = __builtin_bswap32(*(const uint32_t *)staged);
+	uint16_t crc = __builtin_bswap16(*(const uint16_t *)(staged + 4U));
+
+	uint8_t tag = (uint8_t)(raw >> 24);
+	uint32_t sz = raw & 0x00FFFFFFU;
+	if ((tag != 0U && tag != 0xCCU) || sz == 0U || (sz + 6U) > NEW_APP_MAX_SIZE) {
+		return 0U;
+	}
+
+	staged += 6U;
+	if (crc16((unsigned char *)staged, sz) != crc) {
+		return 0U;
+	}
+
+	uint8_t vec[8];
+	const void *vec_ptr = staged;
+	if (tag != 0U) {
+		const uint8_t *in = staged;
+		const uint8_t *end = staged + sz;
+		uint32_t acc = 0U;
+		int32_t shift = 24;
+		sz = 0U;
+
+		for (;;) {
+			while (shift > 5 && in < end) {
+				acc |= (uint32_t)(*in++) << shift;
+				shift -= 8;
+			}
+			uint32_t need = 9U, count = 1U;
+			if ((int32_t)acc >= 0) {
+				need = 19U;
+				count = ((acc >> 13) & 31U) + 1U;
+			}
+			shift += (int32_t)need;
+			if (shift > 24) {
+				break;
+			}
+			uint32_t end_sz = sz + count;
+			if (end_sz > APP_FLASH_SIZE) {
+				return 0U;
+			}
+			uint32_t d = (acc >> 18) + 1U;
+			while (sz < 8U && sz < end_sz) {
+				vec[sz] = (need == 9U) ? (uint8_t)(acc >> 23) : ((d <= sz) ? vec[sz - d] : 0U);
+				sz++;
+			}
+			sz = end_sz;
+			acc <<= need;
+		}
+		if (sz < 10U) {
+			return 0U;
+		}
+		vec_ptr = vec;
+	}
+
+	return valid_vectors(vec_ptr, ADDR_FLASH_SECTOR_0, sz);
+}
+
 /**
  * Stop the system and jump to the bootloader.
  */
 void flash_helper_jump_to_bootloader(void) {
 	typedef void (*pFunction)(void);
 
-	if (!bootloader_present()) {
+	if (!new_app_ready_for_bootloader()) {
 		return;
 	}
 
