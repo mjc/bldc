@@ -119,6 +119,42 @@ void drv8316_reset_faults(void)
 	drv8316_write_reg(DRV8316_CTRL_REG_2, reg);
 }
 
+typedef struct
+{
+	unsigned long mask;
+	const char *label;
+} drv8316_fault_flag_t;
+
+static const drv8316_fault_flag_t m_fault_flags[] = {
+	// IC Status Register (bits 0..7)
+	{ DRV8316_IC_FAULT_BUCK_FLT,                        " DRV8316_IC_FAULT_BUCK_FLT |" },
+	{ DRV8316_IC_FAULT_SPI_FLT,                         " DRV8316_IC_FAULT_SPI_FLT |" },
+	{ DRV8316_IC_FAULT_OCP,                             " DRV8316_IC_FAULT_OCP |" },
+	{ DRV8316_IC_FAULT_NPOR,                            " DRV8316_IC_FAULT_NPOR |" },
+	{ DRV8316_IC_FAULT_OVP,                             " DRV8316_IC_FAULT_OVP |" },
+	{ DRV8316_IC_FAULT_OT,                              " DRV8316_IC_FAULT_OT |" },
+	{ DRV8316_IC_FAULT_DEVICE_FLT,                      " DRV8316_IC_FAULT_DEVICE_FLT |" },
+
+	// Status Register 1 Faults (bits 8..15)
+	{ (unsigned long)DRV8316_FAULT_STS_1_OTW << 8,      " DRV8316_FAULT_STS_1_OTW |" },
+	{ (unsigned long)DRV8316_FAULT_STS_1_OTS << 8,      " DRV8316_FAULT_STS_1_OTS |" },
+	{ (unsigned long)DRV8316_FAULT_STS_1_OCP_HC << 8,   " DRV8316_FAULT_STS_1_OCP_HC |" },
+	{ (unsigned long)DRV8316_FAULT_STS_1_OCP_LC << 8,   " DRV8316_FAULT_STS_1_OCP_LC |" },
+	{ (unsigned long)DRV8316_FAULT_STS_1_OCP_HB << 8,   " DRV8316_FAULT_STS_1_OCP_HB |" },
+	{ (unsigned long)DRV8316_FAULT_STS_1_OCP_LB << 8,   " DRV8316_FAULT_STS_1_OCP_LB |" },
+	{ (unsigned long)DRV8316_FAULT_STS_1_OCP_HA << 8,   " DRV8316_FAULT_STS_1_OCP_HA |" },
+	{ (unsigned long)DRV8316_FAULT_STS_1_OCP_LA << 8,   " DRV8316_FAULT_STS_1_OCP_LA |" },
+
+	// Status Register 2 Faults (bits 16..23)
+	{ (unsigned long)DRV8316_FAULT_STS_2_OTP_ERR << 16,      " DRV8316_FAULT_STS_2_OTP_ERR |" },
+	{ (unsigned long)DRV8316_FAULT_STS_2_BUCK_OCP << 16,     " DRV8316_FAULT_STS_2_BUCK_OCP |" },
+	{ (unsigned long)DRV8316_FAULT_STS_2_BUCK_UV << 16,      " DRV8316_FAULT_STS_2_BUCK_UV |" },
+	{ (unsigned long)DRV8316_FAULT_STS_2_VCP_UV << 16,       " DRV8316_FAULT_STS_2_VCP_UV |" },
+	{ (unsigned long)DRV8316_FAULT_STS_2_SPI_PARITY << 16,   " DRV8316_FAULT_STS_2_SPI_PARITY |" },
+	{ (unsigned long)DRV8316_FAULT_STS_2_SPI_SCLK_FLT << 16, " DRV8316_FAULT_STS_2_SPI_SCLK_FLT |" },
+	{ (unsigned long)DRV8316_FAULT_STS_2_SPI_ADDR_FLT << 16, " DRV8316_FAULT_STS_2_SPI_ADDR_FLT |" },
+};
+
 char *drv8316_faults_to_string(unsigned long faults)
 {
 	commands_printf("faults: %d", faults);
@@ -137,113 +173,23 @@ char *drv8316_faults_to_string(unsigned long faults)
 		commands_printf("status_reg1_faults: %x", status_reg1_faults);
 		commands_printf("status_reg2_faults: %x", status_reg2_faults);
 
-		strcpy(m_fault_print_buffer, "|");
+		size_t pos = 0;
+		m_fault_print_buffer[pos++] = '|';
+		m_fault_print_buffer[pos] = '\0';
 
-		// IC Status Register
-		if (ic_status_faults & DRV8316_IC_FAULT_BUCK_FLT)
+		for (size_t i = 0; i < sizeof(m_fault_flags) / sizeof(m_fault_flags[0]); i++)
 		{
-			strcat(m_fault_print_buffer, " DRV8316_IC_FAULT_BUCK_FLT |");
-		}
-		if (ic_status_faults & DRV8316_IC_FAULT_SPI_FLT)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_IC_FAULT_SPI_FLT |");
-		}
-		if (ic_status_faults & DRV8316_IC_FAULT_OCP)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_IC_FAULT_OCP |");
-		}
-		if (ic_status_faults & DRV8316_IC_FAULT_NPOR)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_IC_FAULT_NPOR |");
-		}
-		if (ic_status_faults & DRV8316_IC_FAULT_OVP)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_IC_FAULT_OVP |");
-		}
-		if (ic_status_faults & DRV8316_IC_FAULT_OT)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_IC_FAULT_OT |");
-		}
-		if (ic_status_faults & DRV8316_IC_FAULT_DEVICE_FLT)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_IC_FAULT_DEVICE_FLT |");
-		}
-
-		// Status Register 1 Faults
-		if (status_reg1_faults & DRV8316_FAULT_STS_1_OTW)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_FAULT_STS_1_OTW |");
-		}
-
-		if (status_reg1_faults & DRV8316_FAULT_STS_1_OTS)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_FAULT_STS_1_OTS |");
-		}
-
-		if (status_reg1_faults & DRV8316_FAULT_STS_1_OCP_HC)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_FAULT_STS_1_OCP_HC |");
-		}
-
-		if (status_reg1_faults & DRV8316_FAULT_STS_1_OCP_LC)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_FAULT_STS_1_OCP_LC |");
-		}
-
-		if (status_reg1_faults & DRV8316_FAULT_STS_1_OCP_HB)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_FAULT_STS_1_OCP_HB |");
-		}
-
-		if (status_reg1_faults & DRV8316_FAULT_STS_1_OCP_LB)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_FAULT_STS_1_OCP_LB |");
-		}
-
-		if (status_reg1_faults & DRV8316_FAULT_STS_1_OCP_HA)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_FAULT_STS_1_OCP_HA |");
-		}
-
-		if (status_reg1_faults & DRV8316_FAULT_STS_1_OCP_LA)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_FAULT_STS_1_OCP_LA |");
-		}
-
-		// Status Register 2 Faults
-		if (status_reg2_faults & DRV8316_FAULT_STS_2_OTP_ERR)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_FAULT_STS_2_OTP_ERR |");
-		}
-
-		if (status_reg2_faults & DRV8316_FAULT_STS_2_BUCK_OCP)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_FAULT_STS_2_BUCK_OCP |");
-		}
-
-		if (status_reg2_faults & DRV8316_FAULT_STS_2_BUCK_UV)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_FAULT_STS_2_BUCK_UV |");
-		}
-
-		if (status_reg2_faults & DRV8316_FAULT_STS_2_VCP_UV)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_FAULT_STS_2_VCP_UV |");
-		}
-
-		if (status_reg2_faults & DRV8316_FAULT_STS_2_SPI_PARITY)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_FAULT_STS_2_SPI_PARITY |");
-		}
-
-		if (status_reg2_faults & DRV8316_FAULT_STS_2_SPI_SCLK_FLT)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_FAULT_STS_2_SPI_SCLK_FLT |");
-		}
-
-		if (status_reg2_faults & DRV8316_FAULT_STS_2_SPI_ADDR_FLT)
-		{
-			strcat(m_fault_print_buffer, " DRV8316_FAULT_STS_2_SPI_ADDR_FLT |");
+			if (faults & m_fault_flags[i].mask)
+			{
+				size_t len = strlen(m_fault_flags[i].label);
+				if (len > sizeof(m_fault_print_buffer) - 1 - pos)
+				{
+					break;
+				}
+				memcpy(m_fault_print_buffer + pos, m_fault_flags[i].label, len);
+				pos += len;
+				m_fault_print_buffer[pos] = '\0';
+			}
 		}
 	}
 
