@@ -2286,7 +2286,7 @@ static void update_override_limits(volatile motor_if_state_t *motor, volatile mc
 	const float duty_now_abs = fabsf(mc_interface_get_duty_cycle_now());
 
 #ifdef HW_HAS_DUAL_PARALLEL
-	motor->m_temp_fet = ema_next(motor->m_temp_fet, fmaxf(NTC_TEMP(ADC_IND_TEMP_MOS), NTC_TEMP(ADC_IND_TEMP_MOS_M2)), 0.1);
+	motor->m_temp_fet = ema_next(motor->m_temp_fet, utils_fmaxf(NTC_TEMP(ADC_IND_TEMP_MOS), NTC_TEMP(ADC_IND_TEMP_MOS_M2)), 0.1);
 #else
 	motor->m_temp_fet = ema_next(motor->m_temp_fet, NTC_TEMP(is_motor_1 ? ADC_IND_TEMP_MOS : ADC_IND_TEMP_MOS_M2), 0.1);
 #endif

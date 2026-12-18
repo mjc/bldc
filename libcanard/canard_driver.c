@@ -43,6 +43,7 @@
 #include "hw.h"
 #include "timeout.h"
 #include "terminal.h"
+#include "utils_math.h"
 #include "mempools.h"
 #include "flash_helper.h"
 #include "crc.h"
@@ -582,7 +583,7 @@ static void sendEscStatusMotor(CanardInstance *ins, uint8_t esc_index) {
 	status.power_rating_pct = (fabsf(mc_interface_get_tot_current()) /
 			conf->l_current_max * conf->l_current_max_scale) * 100.0;
 	status.rpm = mc_interface_get_rpm() / ((float)conf->si_motor_poles / 2.0);
-	status.temperature = fmaxf(mc_interface_temp_fet_filtered(), mc_interface_temp_motor_filtered()) + 273.15;
+	status.temperature = utils_fmaxf(mc_interface_temp_fet_filtered(), mc_interface_temp_motor_filtered()) + 273.15;
 	status.voltage = mc_interface_get_input_voltage_filtered();
 
 	uavcan_equipment_esc_Status_encode(&status, msg_buffer);

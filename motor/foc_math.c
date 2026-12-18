@@ -657,7 +657,7 @@ float foc_correct_hall(float angle, float dt, motor_all_state_t *motor, int hall
 
 		motor->m_ang_hall_int_prev = ang_hall_int;
 
-		if (RADPS2RPM_f((M_PI / 3.0) / fmaxf(fabsf(motor->m_hall_dt_diff_now),
+		if (RADPS2RPM_f((M_PI / 3.0) / utils_fmaxf(fabsf(motor->m_hall_dt_diff_now),
 				fabsf(motor->m_hall_dt_diff_last))) < conf_now->foc_hall_interp_erpm) {
 			// Don't interpolate on very low speed, just use the closest hall sensor. The reason is that we might
 			// get stuck at 60 degrees off if a direction change happens between two steps.
@@ -678,7 +678,7 @@ float foc_correct_hall(float angle, float dt, motor_all_state_t *motor, int hall
 
 		// Limit hall sensor rate of change. This will reduce current spikes in the current controllers when the angle estimation
 		// changes fast.
-		float angle_step = (fmaxf(rpm_abs_hall, conf_now->foc_hall_interp_erpm) / 60.0) * 2.0 * M_PI * dt * 1.5;
+		float angle_step = (utils_fmaxf(rpm_abs_hall, conf_now->foc_hall_interp_erpm) / 60.0) * 2.0 * M_PI * dt * 1.5;
 		float angle_diff = utils_angle_difference_rad(motor->m_ang_hall, motor->m_ang_hall_rate_limited);
 		if (fabsf(angle_diff) < angle_step) {
 			motor->m_ang_hall_rate_limited = motor->m_ang_hall;
@@ -715,7 +715,7 @@ float foc_correct_hall(float angle, float dt, motor_all_state_t *motor, int hall
 }
 
 void foc_run_fw(motor_all_state_t *motor, float dt) {
-	if (motor->m_conf->foc_fw_current_max < fmaxf(motor->m_conf->cc_min_current, 0.001)) {
+	if (motor->m_conf->foc_fw_current_max < utils_fmaxf(motor->m_conf->cc_min_current, 0.001f)) {
 		return;
 	}
 
