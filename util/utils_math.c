@@ -263,7 +263,10 @@ float acosf(float x) {
 #endif
 
 /**
- * Fast atan2 using octant reduction and degree-15 minimax polynomial.
+ * Fast atan2 using self-normalizing ratio and degree-5 odd Remez minimax
+ * polynomial on [-1, 1] (max error 6.09e-4 rad / 0.035 deg).
+ *
+ * See http://www.dspguru.com/dsp/tricks/fixed-point-atan2-with-self-normalization
  *
  * @param y
  * y
@@ -274,13 +277,26 @@ float acosf(float x) {
  * @return
  * The angle in radians (0.0f on NaN inputs)
  */
+UTILS_NO_FMA_ATTR
 float utils_fast_atan2(float y, float x) {
-#if defined(__arm__)
-	float r = atan2f(y, x);
-#else
-	float r = atan2f_octant_core(y, x);
-#endif
-	return isnan(r) ? 0.0f : r;
+	const float abs_y = fabsf(y) + 1e-20f; // kludge to prevent 0/0 condition
+	float r;
+	float offset;
+
+	if (x >= 0.0f) {
+		r = (x - abs_y) / (x + abs_y);
+		offset = UTILS_PI_4_F;
+	} else {
+		r = (x + abs_y) / (abs_y - x);
+		offset = 3.0f * UTILS_PI_4_F;
+	}
+
+	const float s = r * r;
+	float angle = offset - r * (0.99535620f + s * (-0.28868273f + 0.07933290f * s));
+
+	UTILS_NAN_ZERO(angle);
+
+	return (y < 0.0f) ? -angle : angle;
 }
 
 float utils_fast_sin(float angle) {
