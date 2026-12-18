@@ -28,16 +28,18 @@ typedef enum {
 #define FLASH_Sector_10 ((uint16_t)0x0050)
 #define FLASH_Sector_11 ((uint16_t)0x0058)
 
-#define FLASH_FLAG_OPERR  0x01U
-#define FLASH_FLAG_WRPERR 0x02U
-#define FLASH_FLAG_PGAERR 0x04U
-#define FLASH_FLAG_PGPERR 0x08U
-#define FLASH_FLAG_PGSERR 0x10U
+/* Real STM32F4xx SPL FLASH_SR error flag bit positions */
+#define FLASH_FLAG_OPERR  ((uint32_t)0x00000002)
+#define FLASH_FLAG_WRPERR ((uint32_t)0x00000010)
+#define FLASH_FLAG_PGAERR ((uint32_t)0x00000020)
+#define FLASH_FLAG_PGPERR ((uint32_t)0x00000040)
+#define FLASH_FLAG_PGSERR ((uint32_t)0x00000080)
 
-#define FLASH_ACR_ICEN  (1U << 9)
-#define FLASH_ACR_DCEN  (1U << 10)
-#define FLASH_ACR_ICRST (1U << 11)
-#define FLASH_ACR_DCRST (1U << 12)
+#define FLASH_ACR_PRFTEN (1U << 8)
+#define FLASH_ACR_ICEN   (1U << 9)
+#define FLASH_ACR_DCEN   (1U << 10)
+#define FLASH_ACR_ICRST  (1U << 11)
+#define FLASH_ACR_DCRST  (1U << 12)
 typedef struct { volatile uint32_t ACR; } FLASH_TypeDef;
 extern FLASH_TypeDef stub_flash;
 #define FLASH (&stub_flash)
@@ -70,7 +72,13 @@ void __ISB(void);
 void NVIC_SystemReset(void);
 
 uint8_t *stub_flash_ptr(uint32_t addr);
+uint32_t stub_flash_acr_read(void);
+void stub_flash_acr_write(uint32_t val);
+
 #define FLASH_ADDR_TO_PTR(addr) stub_flash_ptr(addr)
+#define FLASH_ACR_READ()        stub_flash_acr_read()
+#define FLASH_ACR_WRITE(val)    stub_flash_acr_write(val)
+#define CRCINFO_SECTION
 
 void FLASH_Unlock(void);
 void FLASH_Lock(void);

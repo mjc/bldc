@@ -12,8 +12,8 @@ all: default
 main.o: main.c stubs/*.h ../../flash_helper.h ../../util/crc.h
 	$(CC) $(CFLAGS) -c main.c -o $@
 
-flash_helper.o: ../../flash_helper.c ../../flash_helper.h stubs/*.h
-	$(CC) $(CFLAGS) -Wno-int-to-pointer-cast -D'__attribute__(x)=' -c ../../flash_helper.c -o $@
+flash_helper.o: ../../flash_helper.c ../../flash_helper.h ../../util/crc.h stubs/*.h
+	$(CC) $(CFLAGS) -Wno-int-to-pointer-cast -c ../../flash_helper.c -o $@
 
 crc.o: ../../util/crc.c ../../util/crc.h
 	$(CC) $(CFLAGS) -c ../../util/crc.c -o $@

@@ -85,13 +85,25 @@
 #define FLASH_ADDR_TO_PTR(addr)					((uint8_t *)(uintptr_t)(addr))
 #endif
 
+#ifndef FLASH_ACR_READ
+#define FLASH_ACR_READ()						(FLASH->ACR)
+#endif
+
+#ifndef FLASH_ACR_WRITE
+#define FLASH_ACR_WRITE(val)					(FLASH->ACR = (val))
+#endif
+
+#ifndef CRCINFO_SECTION
+#define CRCINFO_SECTION							__attribute__((section (".crcinfo")))
+#endif
+
 typedef struct {
 	uint32_t crc_flag;
 	uint32_t crc;
 } crc_info_t;
 
 // Make sure the app image has the CRC bits set to '1' to later write the flag and CRC.
-const crc_info_t __attribute__((section (".crcinfo"))) crc_info = {0xFFFFFFFF, 0xFFFFFFFF};
+const crc_info_t CRCINFO_SECTION crc_info = {0xFFFFFFFF, 0xFFFFFFFF};
 
 // Private functions
 // Bits 0..1: sector offset from Sector 8 (0..3)
@@ -174,6 +186,9 @@ uint16_t flash_helper_write_code(int ind, uint32_t offset, uint8_t *data, uint32
 
 static uint8_t* code_base_checked(int ind) {
 	uint8_t *base = flash_helper_code_data_raw(ind);
+	if (!base) {
+		return 0;
+	}
 	if (!code_checks[ind]) {
 		uint32_t len;
 		uint16_t crc;
@@ -192,6 +207,9 @@ uint8_t* flash_helper_code_data(int ind) {
 }
 
 uint8_t* flash_helper_code_data_raw(int ind) {
+	if ((unsigned int)ind >= 3U) {
+		return 0;
+	}
 	return FLASH_ADDR_TO_PTR(ADDR_FLASH_SECTOR_8 + ((uint32_t)code_sector_off[ind] << 17));
 }
 
@@ -484,12 +502,12 @@ static uint16_t flash_op(flash_op_t op, uint32_t offset, uint8_t *data, uint32_t
 				break;
 			}
 		}
-		uint32_t acr = FLASH->ACR;
+		uint32_t acr = FLASH_ACR_READ();
 		uint32_t dis = acr & ~(FLASH_ACR_ICEN | FLASH_ACR_DCEN);
-		FLASH->ACR = dis;
-		FLASH->ACR = dis | FLASH_ACR_ICRST | FLASH_ACR_DCRST;
-		FLASH->ACR = dis;
-		FLASH->ACR = acr;
+		FLASH_ACR_WRITE(dis);
+		FLASH_ACR_WRITE(dis | FLASH_ACR_ICRST | FLASH_ACR_DCRST);
+		FLASH_ACR_WRITE(dis);
+		FLASH_ACR_WRITE(acr);
 		__DSB();
 		__ISB();
 		if (op == FLASH_OP_ERASE_BOOTLOADER) {
