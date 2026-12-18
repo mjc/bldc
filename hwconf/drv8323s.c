@@ -197,7 +197,7 @@ void drv8323s_dccal_off(void)
  */
 unsigned long drv8323s_read_faults(void) {
 	unsigned long r0 = drv8323s_read_reg(0);
-	int r1 = drv8323s_read_reg(1);
+	unsigned long r1 = drv8323s_read_reg(1);
 	return r0 | (r1 << 16);
 }
 
