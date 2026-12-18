@@ -320,34 +320,18 @@ void mcpwm_foc_raw_switch(motor_all_state_t *m, bool run) {
 	}
 }
 
+// HFI_SAMPLES_8, _16 and _32 are encoded as 0, 1 and 2.
+static unsigned hfi_count(unsigned s) {
+	return s <= HFI_SAMPLES_32 ? 8u << s : 0u;
+}
+
 static void update_hfi_samples(foc_hfi_samples samples, volatile motor_all_state_t *motor) {
 	utils_sys_lock_cnt();
 
 	memset((void*)&motor->m_hfi, 0, sizeof(motor->m_hfi));
-	switch (samples) {
-	case HFI_SAMPLES_8:
-		motor->m_hfi.samples = 8;
-		motor->m_hfi.table_fact = 4;
-		motor->m_hfi.fft_bin0_func = utils_fft8_bin0;
-		motor->m_hfi.fft_bin1_func = utils_fft8_bin1;
-		motor->m_hfi.fft_bin2_func = utils_fft8_bin2;
-		break;
-
-	case HFI_SAMPLES_16:
-		motor->m_hfi.samples = 16;
-		motor->m_hfi.table_fact = 2;
-		motor->m_hfi.fft_bin0_func = utils_fft16_bin0;
-		motor->m_hfi.fft_bin1_func = utils_fft16_bin1;
-		motor->m_hfi.fft_bin2_func = utils_fft16_bin2;
-		break;
-
-	case HFI_SAMPLES_32:
-		motor->m_hfi.samples = 32;
-		motor->m_hfi.table_fact = 1;
-		motor->m_hfi.fft_bin0_func = utils_fft32_bin0;
-		motor->m_hfi.fft_bin1_func = utils_fft32_bin1;
-		motor->m_hfi.fft_bin2_func = utils_fft32_bin2;
-		break;
+	if ((unsigned)samples <= HFI_SAMPLES_32) {
+		motor->m_hfi.samples = hfi_count(samples);
+		motor->m_hfi.table_fact = (uint8_t)(4u >> samples);
 	}
 
 	utils_sys_unlock_cnt();
@@ -929,11 +913,13 @@ void mcpwm_foc_set_configuration(mc_configuration *configuration) {
 #endif
 	}
 
-	if (((1 << get_motor_now()->m_conf->foc_hfi_samples) * 8) != get_motor_now()->m_hfi.samples) {
-		get_motor_now()->m_control_mode = CONTROL_MODE_NONE;
-		get_motor_now()->m_state = MC_STATE_OFF;
-		stop_pwm_hw((motor_all_state_t*)get_motor_now());
-		update_hfi_samples(get_motor_now()->m_conf->foc_hfi_samples, get_motor_now());
+	volatile motor_all_state_t *selected = motor;
+	const foc_hfi_samples samples = configuration->foc_hfi_samples;
+	if (hfi_count(samples) != selected->m_hfi.samples) {
+		selected->m_control_mode = CONTROL_MODE_NONE;
+		selected->m_state = MC_STATE_OFF;
+		stop_pwm_hw((motor_all_state_t*)selected);
+		update_hfi_samples(samples, selected);
 	}
 }
 
@@ -1811,17 +1797,29 @@ float mcpwm_foc_get_temp_est(bool is_second_motor) {
 	return pid ? pid->temp.winding : 0.0f;
 }
 
+typedef struct {
+	float mean, diff;
+} hfi_inductance_t;
+
+// The DC bin measures inverse inductance. The two-sided spectrum puts
+// half of the saliency amplitude in bin 2. Assume Ld < Lq.
+static __attribute__((noinline)) hfi_inductance_t hfi_inductance(const volatile hfi_state_t *hfi, unsigned fft_n) {
+	utils_fft_result_t bin0;
+	utils_fft_bin(hfi->buffer, fft_n, 0, &bin0);
+	utils_fft_result_t bin2;
+	utils_fft_bin(hfi->buffer, fft_n, 2, &bin2);
+	float offset = bin0.real;
+	float amplitude = NORM2_f(bin2.real, bin2.imag) * 2.0f;
+	float Ld_est = 1.0f / (offset + amplitude);
+	float Lq_est = 1.0f / (offset - amplitude);
+	return (hfi_inductance_t){(Ld_est + Lq_est) * 0.5f, Lq_est - Ld_est};
+}
+
 // NOTE: Requires the regular HFI sensor mode to run
 float mcpwm_foc_get_est_ind(void) {
-	float real_bin0, imag_bin0;
-	float real_bin2, imag_bin2;
-	get_motor_now()->m_hfi.fft_bin0_func((float*)get_motor_now()->m_hfi.buffer, &real_bin0, &imag_bin0); // real_bin0 contains the average of the inverse of the inductance
-	get_motor_now()->m_hfi.fft_bin2_func((float*)get_motor_now()->m_hfi.buffer, &real_bin2, &imag_bin2); // real_bin2 (cosine) and imag_bin2 (sine) contain the magnitude of the measured 2nd harmonic. Note: dual sided and length normalized FFT, so signal magnitude is twice the bin value.
-	float offset = real_bin0;
-	float amplitude = NORM2_f(real_bin2, imag_bin2) * 2.0;
-	float Ld_est = 1.0 / (offset + amplitude);
-	float Lq_est = 1.0 / (offset - amplitude);
-	return (Ld_est + Lq_est) / 2.0;
+	const volatile hfi_state_t *hfi = &get_motor_now()->m_hfi;
+	const hfi_inductance_t l = hfi_inductance(hfi, hfi->samples);
+	return l.mean;
 }
 
 volatile const hfi_state_t *mcpwm_foc_get_hfi_state(void) {
@@ -2352,30 +2350,13 @@ int mcpwm_foc_measure_inductance(float duty, int samples, float *curr, float *ld
 
 		chThdSleepMilliseconds(10);
 
-		float real_bin0, imag_bin0;
-		float real_bin2, imag_bin2;
-		float real_bin0_i, imag_bin0_i;
-
-		motor->m_hfi.fft_bin0_func((float*)motor->m_hfi.buffer, &real_bin0, &imag_bin0); // real_bin0 contains the average of the inverse of the inductance
-		motor->m_hfi.fft_bin2_func((float*)motor->m_hfi.buffer, &real_bin2, &imag_bin2); // real_bin2 (cosine) and imag_bin2 (sine) contain the magnitude of the measured 2nd harmonic. Note: dual sided and length normalized FFT, so signal magnitude is twice the bin value.
-		motor->m_hfi.fft_bin0_func((float*)motor->m_hfi.buffer_current, &real_bin0_i, &imag_bin0_i); // real_bin0_i contains the average delta current
-
-		//l_sum += real_bin0;
-		//i_sum += real_bin0_i;
-
-		// See https://vesc-project.com/comment/8338#comment-8338
-		//ld_lq_diff_sum += 4.0 * NORM2_f(real_bin2, imag_bin2);
-
-		// Above was an approximation that is only valid for motors with not too much LdLq difference. Below is correct (assuming Ld < Lq).
-		float offset = real_bin0;
-		float amplitude = NORM2_f(real_bin2, imag_bin2) * 2.0;
-		float Ld_est = 1.0 / (offset + amplitude);
-		float Lq_est = 1.0 / (offset - amplitude);
-		
-		l_sum += (Ld_est + Lq_est) / 2.0;
-		ld_lq_diff_sum += (Lq_est - Ld_est);
-		
-		i_sum += real_bin0_i;
+		const unsigned fft_n = motor->m_hfi.samples;
+		const hfi_inductance_t l = hfi_inductance(&motor->m_hfi, fft_n);
+		utils_fft_result_t bin0_i;
+		utils_fft_bin(motor->m_hfi.buffer_current, fft_n, 0, &bin0_i);
+		l_sum += l.mean;
+		ld_lq_diff_sum += l.diff;
+		i_sum += bin0_i.real;
 
 		iterations++;
 	}
@@ -4882,22 +4863,26 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 #endif
 		} else {
 			if (conf_now->foc_hfi_amb_mode == FOC_AMB_MODE_SIX_VECTOR || est_done) {
-				float real_bin0, imag_bin0, real_bin1, imag_bin1, real_bin2, imag_bin2;
-				motor->m_hfi.fft_bin0_func((float*)motor->m_hfi.buffer, &real_bin0, &imag_bin0);
-				motor->m_hfi.fft_bin1_func((float*)motor->m_hfi.buffer, &real_bin1, &imag_bin1);
-				motor->m_hfi.fft_bin2_func((float*)motor->m_hfi.buffer, &real_bin2, &imag_bin2);
 
-				float mag_eps = fabsf(real_bin0) * 1e-5f + 1e-12f;
-				float mag_bin_1 = NORM2_f(imag_bin1, real_bin1);
+				const unsigned fft_n = motor->m_hfi.samples;
+				utils_fft_result_t bin0;
+				utils_fft_bin(motor->m_hfi.buffer, fft_n, 0, &bin0);
+				utils_fft_result_t bin1;
+				utils_fft_bin(motor->m_hfi.buffer, fft_n, 1, &bin1);
+				utils_fft_result_t bin2;
+				utils_fft_bin(motor->m_hfi.buffer, fft_n, 2, &bin2);
+
+				float mag_eps = fabsf(bin0.real) * 1e-5f + 1e-12f;
+				float mag_bin_1 = NORM2_f(bin1.imag, bin1.real);
 				bool bin1_ok = mag_bin_1 > mag_eps;
 				float angle_bin_1 = 0.0f;
 				if (bin1_ok) {
-					angle_bin_1 = -utils_fast_atan2(imag_bin1, real_bin1);
+					angle_bin_1 = -utils_fast_atan2(bin1.imag, bin1.real);
 				}
 
-				float mag_bin_2 = NORM2_f(imag_bin2, real_bin2);
+				float mag_bin_2 = NORM2_f(bin2.imag, bin2.real);
 				if (mag_bin_2 > mag_eps) {
-					float angle_bin_2 = -utils_fast_atan2(imag_bin2, real_bin2) / 2.0f;
+					float angle_bin_2 = -utils_fast_atan2(bin2.imag, bin2.real) / 2.0f;
 
 					// Assuming this thread is much faster than it takes to fill the HFI buffer completely,
 					// we should lag 1/2 HFI buffer behind in phase. Compensate for that here.
@@ -4907,7 +4892,7 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 					} else {
 						dt_sw = 1.0f / (conf_now->foc_f_zv / 2.0f);
 					}
-					angle_bin_2 += motor->m_pll_speed * ((float)motor->m_hfi.samples / 2.0f) * dt_sw;
+					angle_bin_2 += motor->m_pll_speed * ((float)fft_n / 2.0f) * dt_sw;
 
 					if (fabsf(utils_angle_difference_rad(angle_bin_2 + M_PI, motor->m_hfi.angle)) <
 							fabsf(utils_angle_difference_rad(angle_bin_2, motor->m_hfi.angle))) {
@@ -4955,7 +4940,7 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 					if (hfi_plot_div >= 8) {
 						hfi_plot_div = 0;
 
-						float offset = real_bin0;
+						float offset = bin0.real;
 						float amplitude = mag_bin_2 * 2.0f;
 						float denom_d = offset + amplitude;
 						float denom_q = offset - amplitude;
@@ -4993,7 +4978,7 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 					if (hfi_plot_div >= 8) {
 						hfi_plot_div = 0;
 
-						if (motor->m_hfi_plot_sample >= motor->m_hfi.samples) {
+						if (motor->m_hfi_plot_sample >= fft_n) {
 							motor->m_hfi_plot_sample = 0;
 						}
 
