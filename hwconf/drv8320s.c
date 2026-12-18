@@ -144,7 +144,7 @@ void drv8320s_set_oc_mode(drv8301_oc_mode mode) {
  */
 unsigned long drv8320s_read_faults(void) {
 	unsigned long r0 = drv8320s_read_reg(0);
-	int r1 = drv8320s_read_reg(1);
+	unsigned long r1 = drv8320s_read_reg(1);
 	return r0 | (r1 << 16);
 }
 
