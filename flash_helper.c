@@ -28,7 +28,6 @@
 #include "timeout.h"
 #include "hw.h"
 #include "crc.h"
-#include "buffer.h"
 #include <string.h>
 
 #ifdef USE_LISPBM
@@ -118,34 +117,6 @@ static uint8_t code_checks[3] = {0};
 static volatile bool bootloader_write_armed = false;
 
 // Private constants
-static const uint32_t flash_addr[FLASH_SECTORS] = {
-		ADDR_FLASH_SECTOR_0,
-		ADDR_FLASH_SECTOR_1,
-		ADDR_FLASH_SECTOR_2,
-		ADDR_FLASH_SECTOR_3,
-		ADDR_FLASH_SECTOR_4,
-		ADDR_FLASH_SECTOR_5,
-		ADDR_FLASH_SECTOR_6,
-		ADDR_FLASH_SECTOR_7,
-		ADDR_FLASH_SECTOR_8,
-		ADDR_FLASH_SECTOR_9,
-		ADDR_FLASH_SECTOR_10,
-		ADDR_FLASH_SECTOR_11
-};
-static const uint16_t flash_sector[FLASH_SECTORS] = {
-		FLASH_Sector_0,
-		FLASH_Sector_1,
-		FLASH_Sector_2,
-		FLASH_Sector_3,
-		FLASH_Sector_4,
-		FLASH_Sector_5,
-		FLASH_Sector_6,
-		FLASH_Sector_7,
-		FLASH_Sector_8,
-		FLASH_Sector_9,
-		FLASH_Sector_10,
-		FLASH_Sector_11
-};
 
 uint16_t flash_helper_erase_new_app(uint32_t new_app_size) {
 #ifdef USE_LISPBM
@@ -389,16 +360,13 @@ void flash_helper_jump_to_bootloader(void) {
 }
 
 uint8_t* flash_helper_get_sector_address(uint32_t fsector) {
-	uint8_t *res = 0;
-
-	for (int i = 0;i < FLASH_SECTORS;i++) {
-		if (flash_sector[i] == fsector) {
-			res = (uint8_t *)flash_addr[i];
-			break;
-		}
+	uint32_t idx = fsector >> 3;
+	if ((fsector & 7U) != 0U || idx >= FLASH_SECTORS) {
+		return 0;
 	}
-
-	return res;
+	return (uint8_t *)((idx <= 4U) ?
+			(ADDR_FLASH_SECTOR_0 + (idx << 14)) :
+			(ADDR_FLASH_SECTOR_5 + ((idx - 5U) << 17)));
 }
 
 /**
@@ -406,96 +374,60 @@ uint8_t* flash_helper_get_sector_address(uint32_t fsector) {
   * @retval FAULT_CODE_NONE or FAULT_CODE_FLASH_CORRUPTION
   */
 uint32_t flash_helper_verify_flash_memory(void) {
-	uint32_t crc;
-	// Look for a flag indicating that the CRC was previously computed.
-	// If it is blank (0xFFFFFFFF), calculate and store the CRC.
-	if(APP_CRC_WAS_CALCULATED_FLAG_ADDRESS[0] == APP_CRC_WAS_CALCULATED_FLAG) {
-		RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_CRC, ENABLE);
-		crc32_reset();
+	const volatile uint32_t *ci = (const volatile uint32_t *)&crc_info;
+	bool need_store = (ci[0] != APP_CRC_WAS_CALCULATED_FLAG);
 
-		// compute vector table (sector 0)
-		crc32(VECTOR_TABLE_ADDRESS, (VECTOR_TABLE_SIZE) / 4);
-
-		// skip emulated EEPROM (sector 1 and 2)
-
-		// compute application code
-		crc = crc32(APP_START_ADDRESS, (APP_SIZE) / 4);
-
-		RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_CRC, DISABLE);
-
-		// A CRC over the full image should return zero.
-		return (crc == 0) ? FAULT_CODE_NONE : FAULT_CODE_FLASH_CORRUPTION;
-	} else {
-		FLASH_Unlock();
-		FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-				FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
-
-		// Write the flag to indicate CRC has been computed.
-		uint16_t res = FLASH_ProgramWord((uint32_t)APP_CRC_WAS_CALCULATED_FLAG_ADDRESS, APP_CRC_WAS_CALCULATED_FLAG);
-		if (res != FLASH_COMPLETE) {
-			FLASH_Lock();
-			return FAULT_CODE_FLASH_CORRUPTION;
-		}
-
-		// Compute flash crc including the new flag
-		RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_CRC, ENABLE);
-		crc32_reset();
-
-		// compute vector table (sector 0)
-		crc32(VECTOR_TABLE_ADDRESS, (VECTOR_TABLE_SIZE) / 4);
-
-		// skip emulated EEPROM (sector 1 and 2)
-
-		// compute application code
-		crc = crc32(APP_START_ADDRESS, (APP_SIZE - 4) / 4);
-
-		RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_CRC, DISABLE);
-
-		//Store CRC
-		res = FLASH_ProgramWord((uint32_t)APP_CRC_ADDRESS, crc);
-		if (res != FLASH_COMPLETE) {
-			FLASH_Lock();
-			return FAULT_CODE_FLASH_CORRUPTION;
-		}
-		FLASH_Lock();
-
-		// reboot
-		NVIC_SystemReset();
-		return FAULT_CODE_NONE;
+	RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_CRC, ENABLE);
+	crc32_reset();
+	crc32(VECTOR_TABLE_ADDRESS, VECTOR_TABLE_SIZE / 4U);
+	uint32_t crc = crc32(APP_START_ADDRESS, (APP_SIZE / 4U) - (need_store ? 2U : 0U));
+	if (need_store) {
+		// Compute as if the flag were written, then write CRC before flag so a
+		// power loss cannot leave the flag set with an erased CRC.
+		CRC->DR = APP_CRC_WAS_CALCULATED_FLAG;
+		crc = CRC->DR;
 	}
+	RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_CRC, DISABLE);
+
+	if (!need_store) {
+		return crc ? FAULT_CODE_FLASH_CORRUPTION : FAULT_CODE_NONE;
+	}
+
+	FLASH_Unlock();
+	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
+			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+	uint16_t res = FLASH_ProgramWord((uint32_t)&ci[1], crc);
+	if (res == FLASH_COMPLETE) {
+		res = FLASH_ProgramWord((uint32_t)&ci[0], APP_CRC_WAS_CALCULATED_FLAG);
+	}
+	FLASH_Lock();
+	if (res == FLASH_COMPLETE) {
+		NVIC_SystemReset();
+	}
+	return FAULT_CODE_FLASH_CORRUPTION;
 }
 
 uint32_t flash_helper_verify_flash_memory_chunk(void) {
-	static uint32_t index = 0;
-	uint32_t chunk_size = 1024;
-	uint32_t res = FAULT_CODE_NONE;
-	uint32_t crc = 0;
-	uint32_t tot_bytes = VECTOR_TABLE_SIZE + APP_SIZE;
+	static uint32_t word_idx = 0;
+	const uint32_t tot_words = (VECTOR_TABLE_SIZE + APP_SIZE) / 4U;
+	uint32_t idx = word_idx;
 
-	// Make sure RCC_AHB1Periph_CRC is enabled
-	if (index == 0) {
+	if (idx == 0U) {
 		crc32_reset();
 	}
 
-	if ((index + chunk_size) >= tot_bytes) {
-		chunk_size = tot_bytes - index;
-	}
+	uint32_t rem = tot_words - idx;
+	uint32_t words = (rem < 256U) ? rem : 256U;
+	uint32_t crc = crc32(VECTOR_TABLE_ADDRESS + idx +
+			((idx >= VECTOR_TABLE_SIZE / 4U) ? (EEPROM_EMULATION_SIZE / 4U) : 0U), words);
 
-	if (index < VECTOR_TABLE_SIZE) {
-		crc32(VECTOR_TABLE_ADDRESS + index / 4, chunk_size / 4);
-	} else {
-		crc = crc32(APP_START_ADDRESS + (index - VECTOR_TABLE_SIZE) / 4, chunk_size / 4);
+	idx += words;
+	if (idx < tot_words) {
+		word_idx = idx;
+		return FAULT_CODE_NONE;
 	}
-
-	index += chunk_size;
-	if (index >= tot_bytes) {
-		index = 0;
-		if (crc != 0) {
-			res = FAULT_CODE_FLASH_CORRUPTION;
-		}
-	}
-
-	return res;
+	word_idx = 0U;
+	return (crc != 0U) ? FAULT_CODE_FLASH_CORRUPTION : FAULT_CODE_NONE;
 }
 
 uint32_t flash_helper_app_crc(void) {
