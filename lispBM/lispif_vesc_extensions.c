@@ -5916,7 +5916,6 @@ static volatile rmsg_state rmsg_slots[RMSG_SLOT_NUM];
 
 static THD_FUNCTION(event_thread, arg) {
 	(void)arg;
-	event_tp = chThdGetSelfX();
 	chRegSetThreadName("Event Helper");
 
 	for (;;) {
@@ -6715,14 +6714,12 @@ void lispif_load_vesc_extensions(bool main_found) {
 	if (event_tp == NULL) {
 		chMtxObjectInit(&rmsg_mutex);
 
-		chMtxLock(&rmsg_mutex);
 		for (int i = 0;i < RMSG_SLOT_NUM;i++) {
 			rmsg_slots[i].cid = -1;
 			rmsg_slots[i].timeout_secs = -1.0;
 		}
-		chMtxUnlock(&rmsg_mutex);
 
-		chThdCreateStatic(event_thread_wa, sizeof(event_thread_wa), NORMALPRIO - 2, event_thread, NULL);
+		event_tp = chThdCreateStatic(event_thread_wa, sizeof(event_thread_wa), NORMALPRIO - 2, event_thread, NULL);
 	}
 
 #ifdef HW_ADC_EXT_GPIO

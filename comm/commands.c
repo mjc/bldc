@@ -93,7 +93,7 @@ static int nrf_flags = 0;
 void commands_init(void) {
 	chMtxObjectInit(&print_mutex);
 	chMtxObjectInit(&terminal_mutex);
-	chThdCreateStatic(blocking_thread_wa, sizeof(blocking_thread_wa), NORMALPRIO, blocking_thread, NULL);
+	blocking_tp = chThdCreateStatic(blocking_thread_wa, sizeof(blocking_thread_wa), NORMALPRIO, blocking_thread, NULL);
 	is_initialized = true;
 }
 
@@ -2099,8 +2099,6 @@ static THD_FUNCTION(blocking_thread, arg) {
 	(void)arg;
 
 	chRegSetThreadName("comm_block");
-
-	blocking_tp = chThdGetSelfX();
 
 	// Wait for main to finish
 	while(!main_init_done()) {
