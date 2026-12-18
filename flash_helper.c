@@ -91,26 +91,24 @@ typedef struct {
 const crc_info_t __attribute__((section (".crcinfo"))) crc_info = {0xFFFFFFFF, 0xFFFFFFFF};
 
 // Private functions
-// Low 2 bits: sector offset from Sector 8 (0..3); upper bits: flash_op_mode_t.
+// Bits 0..1: sector offset from Sector 8 (0..3)
+// Bits 2..3: policy mode (0=normal, 1=bl_write, 2=nvm, 3=new_app/bl_erase)
+// Bit 4:     0=write, 1=erase
+#define FLASH_OP_ERASE_BIT						16U
 typedef enum {
-	FLASH_REGION_LISP_CONST = 0,  // Sector 8, 128 KiB (NORMAL)
-	FLASH_REGION_QMLUI      = 1,  // Sector 9, 128 KiB (NORMAL)
-	FLASH_REGION_LISP       = 2,  // Sector 10, 128 KiB (NORMAL)
-	FLASH_REGION_BOOTLOADER = 7,  // Sector 11, 128 KiB (BL_WRITE)
-	FLASH_REGION_NVM        = 11, // Sector 11, 128 KiB (NVM)
-	FLASH_REGION_NEW_APP    = 12, // Sectors 8-10, 384 KiB (disarms like NORMAL)
-} flash_region_t;
-
-typedef enum {
-	FLASH_OP_NORMAL = 0,
-	FLASH_OP_BL_WRITE,
-	FLASH_OP_NVM,
-	FLASH_OP_BL_ERASE,
-} flash_op_mode_t;
+	FLASH_OP_WRITE_LISP_CONST = 0,
+	FLASH_OP_WRITE_QMLUI      = 1,
+	FLASH_OP_WRITE_LISP       = 2,
+	FLASH_OP_WRITE_BOOTLOADER = 7,
+	FLASH_OP_WRITE_NVM        = 11,
+	FLASH_OP_WRITE_NEW_APP    = 12,
+	FLASH_OP_ERASE_NVM        = 16 | 11,
+	FLASH_OP_ERASE_NEW_APP    = 16 | 12,
+	FLASH_OP_ERASE_BOOTLOADER = 16 | 15,
+} flash_op_t;
 
 static bool range_in_bounds(uint32_t offset, uint32_t len, uint32_t limit, const void *buf);
-static uint16_t erase_sectors(uint32_t first_idx, uint32_t count, flash_op_mode_t mode);
-static uint16_t write_region(flash_region_t region, uint32_t offset, uint8_t *data, uint32_t len);
+static uint16_t flash_op(flash_op_t op, uint32_t offset, uint8_t *data, uint32_t len);
 static void qmlui_check(int ind);
 
 // Private variables
@@ -159,21 +157,20 @@ uint16_t flash_helper_erase_new_app(uint32_t new_app_size) {
 #endif
 	uint32_t count = 0U;
 	if (new_app_size > 0U) {
-		uint32_t total = (new_app_size > NEW_APP_MAX_SIZE - 6U) ? NEW_APP_MAX_SIZE : (new_app_size + 6U);
-		count = (total + CODE_SECTOR_SIZE - 1U) / CODE_SECTOR_SIZE;
+		count = (new_app_size > (2U * CODE_SECTOR_SIZE - 6U)) ? NEW_APP_SECTORS : (((new_app_size + 5U) >> 17) + 1U);
 	}
-	return erase_sectors(NEW_APP_BASE, count, FLASH_OP_NORMAL);
+	return flash_op(FLASH_OP_ERASE_NEW_APP, 0U, NULL, count);
 }
 
 uint16_t flash_helper_erase_bootloader(void) {
-	return erase_sectors(BOOTLOADER_BASE, 1U, FLASH_OP_BL_ERASE);
+	return flash_op(FLASH_OP_ERASE_BOOTLOADER, 0U, NULL, 1U);
 }
 
 uint16_t flash_helper_write_new_app_data(uint32_t offset, uint8_t *data, uint32_t len) {
 	if (offset >= NEW_APP_MAX_SIZE) {
-		return write_region(FLASH_REGION_BOOTLOADER, offset - NEW_APP_MAX_SIZE, data, len);
+		return flash_op(FLASH_OP_WRITE_BOOTLOADER, offset - NEW_APP_MAX_SIZE, data, len);
 	}
-	return write_region(FLASH_REGION_NEW_APP, offset, data, len);
+	return flash_op(FLASH_OP_WRITE_NEW_APP, offset, data, len);
 }
 
 uint16_t flash_helper_erase_code(int ind) {
@@ -191,9 +188,7 @@ uint16_t flash_helper_erase_code(int ind) {
 
 	do {
 		if (*ptr++ != 0xFFFFFFFFU) {
-			code_checks[ind].check_done = false;
-			code_checks[ind].ok = false;
-			return erase_sectors(code_sectors[ind], 1U, FLASH_OP_NORMAL);
+			return flash_op((flash_op_t)(FLASH_OP_ERASE_BIT | (code_sectors[ind] - NEW_APP_BASE)), 0U, NULL, 1U);
 		}
 	} while (ptr != end);
 
@@ -204,19 +199,18 @@ uint16_t flash_helper_write_code(int ind, uint32_t offset, uint8_t *data, uint32
 	if ((unsigned int)ind >= 3U) {
 		return FLASH_ERROR_OPERATION;
 	}
-	code_checks[ind].check_done = false;
-	code_checks[ind].ok = false;
-	return write_region((flash_region_t)(code_sectors[ind] - NEW_APP_BASE), offset, data, len);
+	return flash_op((flash_op_t)(code_sectors[ind] - NEW_APP_BASE), offset, data, len);
+}
+
+static uint8_t* code_base_checked(int ind) {
+	qmlui_check(ind);
+	return (code_checks[ind].check_done && code_checks[ind].ok) ?
+			(uint8_t*)flash_addr[code_sectors[ind]] : 0;
 }
 
 uint8_t* flash_helper_code_data(int ind) {
-	qmlui_check(ind);
-
-	if (code_checks[ind].check_done && code_checks[ind].ok) {
-		return (uint8_t*)(flash_addr[code_sectors[ind]]) + 8;
-	} else {
-		return 0;
-	}
+	uint8_t *base = code_base_checked(ind);
+	return base ? base + 8 : 0;
 }
 
 uint8_t* flash_helper_code_data_raw(int ind) {
@@ -224,33 +218,32 @@ uint8_t* flash_helper_code_data_raw(int ind) {
 }
 
 uint32_t flash_helper_code_size(int ind) {
-	qmlui_check(ind);
-
-	if (code_checks[ind].check_done && code_checks[ind].ok) {
-		uint8_t *base = (uint8_t*)(flash_addr[code_sectors[ind]]);
-		int32_t index = 0;
-		return buffer_get_uint32(base, &index);
-	} else {
+	uint8_t *base = code_base_checked(ind);
+	if (!base) {
 		return 0;
 	}
+	uint32_t sz;
+	memcpy(&sz, base, sizeof(sz));
+	return __builtin_bswap32(sz);
 }
 
 uint16_t flash_helper_code_flags(int ind) {
-	qmlui_check(ind);
-
-	if (code_checks[ind].check_done && code_checks[ind].ok) {
-		uint8_t *base = (uint8_t*)(flash_addr[code_sectors[ind]]);
-		int32_t index = 6;
-		return buffer_get_uint16(base, &index);
-	} else {
+	uint8_t *base = code_base_checked(ind);
+	if (!base) {
 		return 0;
 	}
+	uint16_t flags;
+	memcpy(&flags, base + 6, sizeof(flags));
+	return __builtin_bswap16(flags);
 }
 
 /**
  * Stop the system and jump to the bootloader.
  */
 static bool valid_vectors(const void *vec, uint32_t base, uint32_t size) {
+	if (size < 10U) {
+		return false;
+	}
 	uint32_t msp, reset;
 	memcpy(&msp, vec, sizeof(msp));
 	memcpy(&reset, (const uint8_t *)vec + 4U, sizeof(reset));
@@ -289,7 +282,7 @@ static bool new_app_ready_for_bootloader(void) {
 		return false;
 	}
 
-	uint8_t vec[8] = {0};
+	uint8_t vec[8];
 	const void *vec_ptr = staged;
 	if (tag != 0U) {
 		const uint8_t *in = staged;
@@ -302,25 +295,35 @@ static bool new_app_ready_for_bootloader(void) {
 				acc |= (uint32_t)(*in++) << (24U - nbits);
 				nbits += 8U;
 			}
-			bool lit = (acc >> 31) != 0U;
-			uint32_t need = lit ? 9U : 19U;
-			if (nbits < need) {
-				break;
-			}
-			uint32_t count = lit ? 1U : (((acc >> 13) & 31U) + 1U);
-			if (count > APP_FLASH_SIZE - sz) {
-				return false;
-			}
-			if (sz < 8U) {
+			uint32_t need = 9U;
+			if (acc >> 31) {
+				if (nbits < 9U) {
+					break;
+				}
+				if (sz >= APP_FLASH_SIZE) {
+					return false;
+				}
+				if (sz < 8U) {
+					vec[sz] = (uint8_t)(acc >> 23);
+				}
+				sz++;
+			} else {
+				if (nbits < 19U) {
+					break;
+				}
+				need = 19U;
+				uint32_t count = ((acc >> 13) & 31U) + 1U;
+				if (count > APP_FLASH_SIZE - sz) {
+					return false;
+				}
 				uint32_t neg_off = (acc >> 18) + 1U;
 				while (sz < 8U && count > 0U) {
-					vec[sz] = lit ? (uint8_t)(acc >> 23) :
-							((neg_off <= sz) ? vec[sz - neg_off] : 0U);
+					vec[sz] = (neg_off <= sz) ? vec[sz - neg_off] : 0U;
 					sz++;
 					count--;
 				}
+				sz += count;
 			}
-			sz += count;
 			acc <<= need;
 			nbits -= need;
 		}
@@ -490,15 +493,27 @@ static bool range_in_bounds(uint32_t offset, uint32_t len, uint32_t limit, const
 	return !(len && !buf) && offset <= limit && len <= limit - offset;
 }
 
-static bool flash_op_allowed(flash_op_mode_t mode) {
-	if (mode == FLASH_OP_BL_WRITE) {
+static bool flash_op_allowed(uint32_t mode) {
+	if (mode == 1U) {
 		return bootloader_write_armed;
 	}
 	bootloader_write_armed = false;
-	return mode != FLASH_OP_NVM || !bootloader_present();
+	return mode != 2U || !bootloader_present();
 }
 
-static uint16_t flash_op_begin(flash_op_mode_t mode) {
+static uint16_t flash_op(flash_op_t op, uint32_t offset, uint8_t *data, uint32_t len) {
+	bool is_erase = ((uint32_t)op & FLASH_OP_ERASE_BIT) != 0U;
+	uint32_t region = (uint32_t)op & 15U;
+	uint32_t mode = region >> 2;
+	uint32_t sec_off = region & 3U;
+
+	if (!is_erase) {
+		uint32_t limit = (region == FLASH_OP_WRITE_NEW_APP) ? NEW_APP_MAX_SIZE : CODE_SECTOR_SIZE;
+		if (!range_in_bounds(offset, len, limit, data)) {
+			return FLASH_ERROR_OPERATION;
+		}
+	}
+
 	if (!flash_op_allowed(mode)) {
 		return FLASH_ERROR_OPERATION;
 	}
@@ -520,34 +535,20 @@ static uint16_t flash_op_begin(flash_op_mode_t mode) {
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
-	return 0;
-}
 
-static __attribute__((noinline)) uint16_t flash_op_end(uint16_t res) {
-	FLASH_Lock();
-	timeout_configure_IWDT();
-	mc_interface_ignore_input_both(res == FLASH_COMPLETE ? 100 : 5000);
-	utils_sys_unlock_cnt();
-	return res;
-}
-
-static uint16_t erase_sectors(uint32_t first_idx, uint32_t count, flash_op_mode_t mode) {
-	uint16_t err = flash_op_begin(mode);
-	if (err) {
-		return err;
-	}
-	if (first_idx == NEW_APP_BASE && count > 0U) {
+	if (sec_off < 3U && len > 0U) {
 		memset(code_checks, 0, sizeof(code_checks));
 	}
+
 	uint16_t res = FLASH_COMPLETE;
-	for (uint32_t i = 0; i < count; i++) {
-		res = FLASH_EraseSector((first_idx + i) << 3, ERASE_VOLTAGE_RANGE);
-		if (res != FLASH_COMPLETE) {
-			break;
+	if (is_erase) {
+		for (uint32_t i = 0; i < len; i++) {
+			res = FLASH_EraseSector((NEW_APP_BASE + sec_off + i) << 3, ERASE_VOLTAGE_RANGE);
+			if (res != FLASH_COMPLETE) {
+				break;
+			}
 		}
-	}
-	uint32_t acr = FLASH->ACR;
-	if (acr & (FLASH_ACR_ICEN | FLASH_ACR_DCEN)) {
+		uint32_t acr = FLASH->ACR;
 		uint32_t dis = acr & ~(FLASH_ACR_ICEN | FLASH_ACR_DCEN);
 		FLASH->ACR = dis;
 		FLASH->ACR = dis | FLASH_ACR_ICRST | FLASH_ACR_DCRST;
@@ -555,49 +556,39 @@ static uint16_t erase_sectors(uint32_t first_idx, uint32_t count, flash_op_mode_
 		FLASH->ACR = acr;
 		__DSB();
 		__ISB();
+		if (op == FLASH_OP_ERASE_BOOTLOADER) {
+			bootloader_write_armed = (res == FLASH_COMPLETE);
+		}
+	} else {
+		bool bl_write = (mode == 1U);
+		uint32_t addr = ADDR_FLASH_SECTOR_8 + (sec_off << 17) + offset;
+		if (bl_write) {
+			for (uint32_t i = 0; i < len; i++) {
+				uint8_t cur = *(const uint8_t *)(addr + i);
+				if (cur != 0xFF && cur != data[i]) {
+					res = FLASH_ERROR_OPERATION;
+					break;
+				}
+			}
+		}
+		if (res == FLASH_COMPLETE) {
+			for (uint32_t i = 0; i < len; i++) {
+				if (bl_write && *(const uint8_t *)(addr + i) == data[i]) {
+					continue;
+				}
+				res = FLASH_ProgramByte(addr + i, data[i]);
+				if (res != FLASH_COMPLETE) {
+					break;
+				}
+			}
+		}
 	}
-	if (mode == FLASH_OP_BL_ERASE) {
-		bootloader_write_armed = (res == FLASH_COMPLETE);
-	}
-	return flash_op_end(res);
-}
 
-static uint16_t write_region(flash_region_t region, uint32_t offset, uint8_t *data, uint32_t len) {
-	uint32_t limit = (region == FLASH_REGION_NEW_APP) ? NEW_APP_MAX_SIZE : CODE_SECTOR_SIZE;
-	if (!range_in_bounds(offset, len, limit, data)) {
-		return FLASH_ERROR_OPERATION;
-	}
-	bool bl_write = (region == FLASH_REGION_BOOTLOADER);
-	uint16_t err = flash_op_begin((flash_op_mode_t)(region >> 2));
-	if (err) {
-		return err;
-	}
-	if (region == FLASH_REGION_NEW_APP && len > 0U) {
-		memset(code_checks, 0, sizeof(code_checks));
-	}
-	uint32_t addr = ADDR_FLASH_SECTOR_8 + (((uint32_t)region & 3U) << 17) + offset;
-	uint16_t res = FLASH_COMPLETE;
-	if (bl_write) {
-		for (uint32_t i = 0; i < len; i++) {
-			uint8_t cur = *(const uint8_t *)(addr + i);
-			if (cur != 0xFF && cur != data[i]) {
-				res = FLASH_ERROR_OPERATION;
-				break;
-			}
-		}
-	}
-	if (res == FLASH_COMPLETE) {
-		for (uint32_t i = 0; i < len; i++) {
-			if (bl_write && *(const uint8_t *)(addr + i) == data[i]) {
-				continue;
-			}
-			res = FLASH_ProgramByte(addr + i, data[i]);
-			if (res != FLASH_COMPLETE) {
-				break;
-			}
-		}
-	}
-	return flash_op_end(res);
+	FLASH_Lock();
+	timeout_configure_IWDT();
+	mc_interface_ignore_input_both(res == FLASH_COMPLETE ? 100 : 5000);
+	utils_sys_unlock_cnt();
+	return res;
 }
 
 static void qmlui_check(int ind) {
@@ -649,7 +640,7 @@ bool flash_helper_read_nvm(uint8_t *v, unsigned int len, unsigned int address) {
   * @retval Boolean indicating success or failure
   */
 bool flash_helper_write_nvm(uint8_t *v, unsigned int len, unsigned int address) {
-	return write_region(FLASH_REGION_NVM, address, v, len) == FLASH_COMPLETE;
+	return flash_op(FLASH_OP_WRITE_NVM, address, v, len) == FLASH_COMPLETE;
 }
 
 /**
@@ -657,5 +648,5 @@ bool flash_helper_write_nvm(uint8_t *v, unsigned int len, unsigned int address) 
   * @retval Boolean indicating success or failure
   */
 bool flash_helper_wipe_nvm(void) {
-	return erase_sectors(BOOTLOADER_BASE, 1U, FLASH_OP_NVM) == FLASH_COMPLETE;
+	return flash_op(FLASH_OP_ERASE_NVM, 0U, NULL, 1U) == FLASH_COMPLETE;
 }
