@@ -81,6 +81,10 @@
 
 #define ERASE_VOLTAGE_RANGE						(uint8_t)((PWR->CSR & PWR_CSR_PVDO) ? VoltageRange_2 : VoltageRange_3)
 
+#ifndef FLASH_ADDR_TO_PTR
+#define FLASH_ADDR_TO_PTR(addr)					((uint8_t *)(uintptr_t)(addr))
+#endif
+
 typedef struct {
 	uint32_t crc_flag;
 	uint32_t crc;
@@ -188,7 +192,7 @@ uint8_t* flash_helper_code_data(int ind) {
 }
 
 uint8_t* flash_helper_code_data_raw(int ind) {
-	return (uint8_t *)(ADDR_FLASH_SECTOR_8 + ((uint32_t)code_sector_off[ind] << 17));
+	return FLASH_ADDR_TO_PTR(ADDR_FLASH_SECTOR_8 + ((uint32_t)code_sector_off[ind] << 17));
 }
 
 uint32_t flash_helper_code_size(int ind) {
@@ -229,7 +233,7 @@ static bool valid_vectors(const void *vec, uint32_t base, uint32_t size) {
 }
 
 static __attribute__((noinline)) bool bootloader_present(void) {
-	return valid_vectors((const void *)ADDR_FLASH_SECTOR_11, ADDR_FLASH_SECTOR_11, BOOTLOADER_SECTOR_SIZE);
+	return valid_vectors(FLASH_ADDR_TO_PTR(ADDR_FLASH_SECTOR_11), ADDR_FLASH_SECTOR_11, BOOTLOADER_SECTOR_SIZE);
 }
 
 static bool new_app_ready_for_bootloader(void) {
@@ -237,7 +241,7 @@ static bool new_app_ready_for_bootloader(void) {
 		return false;
 	}
 
-	const uint8_t *staged = (const uint8_t *)ADDR_FLASH_SECTOR_8;
+	const uint8_t *staged = FLASH_ADDR_TO_PTR(ADDR_FLASH_SECTOR_8);
 	uint32_t raw;
 	uint16_t crc;
 	memcpy(&raw, staged, sizeof(raw));
@@ -331,8 +335,8 @@ void flash_helper_jump_to_bootloader(void) {
 		NVIC_SystemReset();
 	}
 
-	const volatile uint32_t *bl = (const volatile uint32_t *)ADDR_FLASH_SECTOR_11;
-	pFunction jump_to_bootloader = (pFunction)bl[1];
+	const volatile uint32_t *bl = (const volatile uint32_t *)FLASH_ADDR_TO_PTR(ADDR_FLASH_SECTOR_11);
+	pFunction jump_to_bootloader = (pFunction)(uintptr_t)bl[1];
 
 	// Clear pending interrupts
 	SCB->ICSR = SCB_ICSR_PENDSVCLR_Msk;
@@ -354,7 +358,7 @@ uint8_t* flash_helper_get_sector_address(uint32_t fsector) {
 	if ((fsector & 7U) != 0U || idx >= FLASH_SECTORS) {
 		return 0;
 	}
-	return (uint8_t *)((idx <= 4U) ?
+	return (uint8_t *)(uintptr_t)((idx <= 4U) ?
 			(ADDR_FLASH_SECTOR_0 + (idx << 14)) :
 			(ADDR_FLASH_SECTOR_5 + ((idx - 5U) << 17)));
 }
@@ -373,7 +377,7 @@ static uint32_t compute_app_crc32(uint32_t app_words) {
 }
 
 uint32_t flash_helper_verify_flash_memory(void) {
-	if (APP_CRC_WAS_CALCULATED_FLAG_ADDRESS[0] == APP_CRC_WAS_CALCULATED_FLAG) {
+	if (*(const uint32_t *)FLASH_ADDR_TO_PTR((uint32_t)(uintptr_t)APP_CRC_WAS_CALCULATED_FLAG_ADDRESS) == APP_CRC_WAS_CALCULATED_FLAG) {
 		return (compute_app_crc32(APP_SIZE / 4) == 0) ? FAULT_CODE_NONE : FAULT_CODE_FLASH_CORRUPTION;
 	}
 
@@ -381,9 +385,9 @@ uint32_t flash_helper_verify_flash_memory(void) {
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 
-	uint16_t res = FLASH_ProgramWord((uint32_t)APP_CRC_WAS_CALCULATED_FLAG_ADDRESS, APP_CRC_WAS_CALCULATED_FLAG);
+	uint16_t res = FLASH_ProgramWord((uint32_t)(uintptr_t)APP_CRC_WAS_CALCULATED_FLAG_ADDRESS, APP_CRC_WAS_CALCULATED_FLAG);
 	if (res == FLASH_COMPLETE) {
-		res = FLASH_ProgramWord((uint32_t)APP_CRC_ADDRESS, compute_app_crc32((APP_SIZE - 4) / 4));
+		res = FLASH_ProgramWord((uint32_t)(uintptr_t)APP_CRC_ADDRESS, compute_app_crc32((APP_SIZE - 4) / 4));
 	}
 	FLASH_Lock();
 	if (res != FLASH_COMPLETE) {
@@ -418,7 +422,7 @@ uint32_t flash_helper_verify_flash_memory_chunk(void) {
 }
 
 uint32_t flash_helper_app_crc(void) {
-	return *APP_CRC_ADDRESS;
+	return *(const uint32_t *)FLASH_ADDR_TO_PTR((uint32_t)(uintptr_t)APP_CRC_ADDRESS);
 }
 
 static bool range_in_bounds(uint32_t offset, uint32_t len, uint32_t limit, const void *buf) {
@@ -496,7 +500,7 @@ static uint16_t flash_op(flash_op_t op, uint32_t offset, uint8_t *data, uint32_t
 		uint32_t addr = ADDR_FLASH_SECTOR_8 + (sec_off << 17) + offset;
 		if (bl_write) {
 			for (uint32_t i = 0; i < len; i++) {
-				uint8_t cur = *(const uint8_t *)(addr + i);
+				uint8_t cur = *FLASH_ADDR_TO_PTR(addr + i);
 				if (cur != 0xFF && cur != data[i]) {
 					res = FLASH_ERROR_OPERATION;
 					break;
@@ -505,7 +509,7 @@ static uint16_t flash_op(flash_op_t op, uint32_t offset, uint8_t *data, uint32_t
 		}
 		if (res == FLASH_COMPLETE) {
 			for (uint32_t i = 0; i < len; i++) {
-				if (*(const uint8_t *)(addr + i) == data[i]) {
+				if (*FLASH_ADDR_TO_PTR(addr + i) == data[i]) {
 					continue;
 				}
 				res = FLASH_ProgramByte(addr + i, data[i]);
@@ -538,7 +542,7 @@ bool flash_helper_read_nvm(uint8_t *v, unsigned int len, unsigned int address) {
 	}
 
 	if (len) {
-		memcpy(v, (uint8_t*)(ADDR_FLASH_SECTOR_11 + address), len);
+		memcpy(v, FLASH_ADDR_TO_PTR(ADDR_FLASH_SECTOR_11 + address), len);
 	}
 
 	return true;
