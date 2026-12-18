@@ -43,6 +43,7 @@
 #define APP_BASE								0
 #define NEW_APP_BASE							8
 #define NEW_APP_SECTORS							3
+#define APP_FLASH_SIZE							(ADDR_FLASH_SECTOR_8 - ADDR_FLASH_SECTOR_0)
 #define NEW_APP_MAX_SIZE						(ADDR_FLASH_SECTOR_11 - ADDR_FLASH_SECTOR_8)
 #define BOOTLOADER_SECTOR_SIZE					(ADDR_FLASH_END - ADDR_FLASH_SECTOR_11)
 #define APP_MAX_SIZE							(1024 * 128 * 4 - 8) // Note that the bootloader needs 8 extra bytes
@@ -262,6 +263,58 @@ static __attribute__((noinline)) bool bootloader_present(void) {
 	return valid_vectors((const void *)ADDR_FLASH_SECTOR_11, ADDR_FLASH_SECTOR_11, BOOTLOADER_SECTOR_SIZE);
 }
 
+static uint32_t read_bits_msb(const uint8_t *in, uint32_t *bit_pos, uint32_t n) {
+	uint32_t pos = *bit_pos;
+	*bit_pos = pos + n;
+	uint32_t val = 0U;
+	while (n--) {
+		val = (val << 1) | ((in[pos >> 3] >> (7U - (pos & 7U))) & 1U);
+		pos++;
+	}
+	return val;
+}
+
+static bool valid_heatshrink_app(const uint8_t *in, uint32_t in_len) {
+	uint8_t vec[8] = {0};
+	uint32_t bit_pos = 0U;
+	uint32_t total_bits = in_len << 3;
+	uint32_t polled = 0U;
+
+	while (bit_pos < total_bits) {
+		if (read_bits_msb(in, &bit_pos, 1U)) {
+			if (total_bits - bit_pos < 8U) {
+				break;
+			}
+			uint8_t c = (uint8_t)read_bits_msb(in, &bit_pos, 8U);
+			if (polled >= APP_FLASH_SIZE) {
+				return false;
+			}
+			if (polled < 8U) {
+				vec[polled] = c;
+			}
+			polled++;
+		} else {
+			if (total_bits - bit_pos < 18U) {
+				break;
+			}
+			uint32_t br = read_bits_msb(in, &bit_pos, 18U);
+			uint32_t neg_offset = (br >> 5) + 1U;
+			uint32_t count = (br & 31U) + 1U;
+			if (count > APP_FLASH_SIZE - polled) {
+				return false;
+			}
+			while (polled < 8U && count > 0U) {
+				vec[polled] = (neg_offset <= polled) ? vec[polled - neg_offset] : 0U;
+				polled++;
+				count--;
+			}
+			polled += count;
+		}
+	}
+
+	return valid_vectors(vec, ADDR_FLASH_SECTOR_0, polled);
+}
+
 static bool new_app_ready_for_bootloader(void) {
 	if (!bootloader_present()) {
 		return false;
@@ -282,11 +335,12 @@ static bool new_app_ready_for_bootloader(void) {
 	}
 
 	staged += 6U;
-	if (tag == 0U && !valid_vectors(staged, ADDR_FLASH_SECTOR_0, sz)) {
+	if (crc16((unsigned char *)staged, sz) != crc) {
 		return false;
 	}
 
-	return crc16((unsigned char *)staged, sz) == crc;
+	return (tag == 0U) ? valid_vectors(staged, ADDR_FLASH_SECTOR_0, sz) :
+			valid_heatshrink_app(staged, sz);
 }
 
 void flash_helper_jump_to_bootloader(void) {
