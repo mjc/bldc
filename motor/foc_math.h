@@ -77,12 +77,18 @@ typedef struct {
 	void(*fft_bin2_func)(float*, float*, float*);
 
 	int samples;
-	int table_fact;
+	uint8_t table_fact;
+	uint8_t ind;
+	bool is_samp_n;
+	bool ready;
+	uint8_t window_valid;
+	uint8_t sweep_reject_cnt;
+	uint8_t invalid_cnt;
+	bool sweep_fresh;
 	float buffer[32];
 	float buffer_current[32];
-	bool ready;
-	int ind;
-	bool is_samp_n;
+	uint32_t sweep_valid_mask;
+	uint32_t prev_valid_mask;
 	float sign_last_sample;
 	float cos_last, sin_last;
 	float prev_sample;
