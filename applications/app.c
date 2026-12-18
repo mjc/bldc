@@ -30,6 +30,7 @@
 #include "crc.h"
 #include "pwm_servo.h"
 #include "servo_dec.h"
+#include <stddef.h>
 
 // Private variables
 static app_configuration appconf = {0};
@@ -220,17 +221,14 @@ static void output_vt_cb(void *arg) {
  * Pointer to app_configuration or NULL for current appconf
  *
  * @return
- * CRC16 (with crc field in struct temporarily set to zero).
+ * CRC16 with the crc field treated as zero without mutating conf.
  */
-unsigned short app_calc_crc(app_configuration* conf) {
+unsigned short app_calc_crc(const app_configuration* conf) {
 	if (NULL == conf) {
 		conf = &appconf;
 	}
 
-	unsigned short crc_old = conf->crc;
-	conf->crc = 0;
-	unsigned short crc_new = crc16((uint8_t*)conf, sizeof(app_configuration));
-	conf->crc = crc_old;
-	return crc_new;
+	return crc16_zero_field(conf, sizeof(*conf),
+			offsetof(app_configuration, crc), sizeof(conf->crc));
 }
 

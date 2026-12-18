@@ -20,12 +20,15 @@
 #ifndef CRC_H_
 #define CRC_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 /*
  * Functions
  */
-unsigned short crc16_rolling(unsigned short cksum, unsigned char *buf, unsigned int len);
+unsigned short crc16_rolling(unsigned short cksum, const unsigned char *buf, unsigned int len);
+unsigned short crc16_zero_field(const void *buf, size_t len,
+		size_t zero_offset, size_t zero_len);
 unsigned short crc16(unsigned char *buf, unsigned int len);
 uint32_t crc32(uint32_t *buf, uint32_t len);
 void crc32_reset(void);

@@ -43,6 +43,7 @@
 #include "bms.h"
 #include "events.h"
 #include "timer.h"
+#include <stddef.h>
 #include "confgenerator.h"
 
 #include <math.h>
@@ -3087,10 +3088,10 @@ static THD_FUNCTION(fault_stop_thread, arg) {
  * true if motor2, false if motor1
  * 
  * @return
- * CRC16 (with crc field in struct temporarily set to zero).
+ * CRC16 with the crc field treated as zero without mutating conf.
  */
-unsigned mc_interface_calc_crc(mc_configuration* conf_in, bool is_motor_2) {
-	volatile mc_configuration* conf = conf_in;
+unsigned mc_interface_calc_crc(const mc_configuration* conf_in, bool is_motor_2) {
+	const volatile mc_configuration* conf = conf_in;
 
 	if (conf == NULL) {
 		if(is_motor_2) {
@@ -3104,9 +3105,6 @@ unsigned mc_interface_calc_crc(mc_configuration* conf_in, bool is_motor_2) {
 		}
 	}
 
-	unsigned crc_old = conf->crc;
-	conf->crc = 0;
-	unsigned crc_new = crc16((uint8_t*)conf, sizeof(mc_configuration));
-	conf->crc = crc_old;
-	return crc_new;
+	return crc16_zero_field((const void*)conf, sizeof(*conf),
+			offsetof(mc_configuration, crc), sizeof(conf->crc));
 }

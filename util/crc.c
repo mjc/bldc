@@ -53,10 +53,34 @@ const unsigned short crc16_tab[] = { 0x0000, 0x1021, 0x2042, 0x3063, 0x4084,
 		0x0cc1, 0xef1f, 0xff3e, 0xcf5d, 0xdf7c, 0xaf9b, 0xbfba, 0x8fd9, 0x9ff8,
 		0x6e17, 0x7e36, 0x4e55, 0x5e74, 0x2e93, 0x3eb2, 0x0ed1, 0x1ef0 };
 
-unsigned short crc16_rolling(unsigned short cksum, unsigned char *buf, unsigned int len) {
+unsigned short crc16_rolling(unsigned short cksum, const unsigned char *buf, unsigned int len) {
 	for (unsigned int i = 0; i < len; i++) {
 		cksum = crc16_tab[(((cksum >> 8) ^ *buf++) & 0xFF)] ^ (cksum << 8);
 	}
+	return cksum;
+}
+
+unsigned short crc16_zero_field(const void *buf, size_t len,
+		size_t zero_offset, size_t zero_len) {
+	const unsigned char *bytes = (const unsigned char *)buf;
+	size_t prefix_len = zero_offset < len ? zero_offset : len;
+	unsigned short cksum = crc16_rolling(0, bytes, prefix_len);
+
+	if (zero_offset < len) {
+		size_t remaining = len - zero_offset;
+		size_t zeros = zero_len < remaining ? zero_len : remaining;
+		static const unsigned char zero = 0;
+
+		for (size_t i = 0; i < zeros; i++) {
+			cksum = crc16_rolling(cksum, &zero, 1);
+		}
+
+		size_t tail_offset = zero_offset + zeros;
+		if (tail_offset < len) {
+			cksum = crc16_rolling(cksum, bytes + tail_offset, len - tail_offset);
+		}
+	}
+
 	return cksum;
 }
 
