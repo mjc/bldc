@@ -72,10 +72,6 @@ typedef struct {
 } mc_sample_t;
 
 typedef struct {
-	void(*fft_bin0_func)(float*, float*, float*);
-	void(*fft_bin1_func)(float*, float*, float*);
-	void(*fft_bin2_func)(float*, float*, float*);
-
 	int samples;
 	int table_fact;
 	float buffer[32];
