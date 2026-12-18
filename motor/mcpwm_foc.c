@@ -164,6 +164,21 @@ static void update_hfi_samples(foc_hfi_samples samples, volatile motor_all_state
 	utils_sys_unlock_cnt();
 }
 
+static void hfi_reset_state(hfi_state_t *hfi) {
+	hfi->ind = 0;
+	hfi->ready = false;
+	hfi->window_valid = 0;
+	hfi->sweep_reject_cnt = 0;
+	hfi->invalid_cnt = 0;
+	hfi->sweep_fresh = false;
+	hfi->sweep_valid_mask = 0;
+	hfi->prev_valid_mask = 0;
+	hfi->is_samp_n = false;
+	hfi->prev_sample = 0.0f;
+	hfi->prev_sample_d = 0.0f;
+	hfi->double_integrator = 0.0f;
+}
+
 #pragma GCC push_options
 #pragma GCC optimize ("Os")
 
@@ -3558,6 +3573,11 @@ void mcpwm_foc_adc_int_handler(void *p, uint32_t flags) {
 				if (motor_now->m_phase_observer_override) {
 					motor_now->m_hfi.est_done_cnt = 0;
 					motor_now->m_hfi.flip_cnt = 0;
+					motor_now->m_hfi.window_valid = 0;
+					motor_now->m_hfi.sweep_fresh = false;
+					motor_now->m_hfi.sweep_reject_cnt = 0;
+					motor_now->m_hfi.sweep_valid_mask = 0;
+					motor_now->m_hfi.prev_valid_mask = 0;
 
 					motor_now->m_min_rpm_hyst_timer = 0.0;
 					motor_now->m_min_rpm_timer = 0.0;
@@ -3769,12 +3789,7 @@ void mcpwm_foc_adc_int_handler(void *p, uint32_t flags) {
 		CURRENT_FILTER_ON();
 #endif
 
-		motor_now->m_hfi.ind = 0;
-		motor_now->m_hfi.ready = false;
-		motor_now->m_hfi.double_integrator = 0.0;
-		motor_now->m_hfi.is_samp_n = false;
-		motor_now->m_hfi.prev_sample = 0.0;
-		motor_now->m_hfi.prev_sample_d = 0.0;
+		hfi_reset_state(&motor_now->m_hfi);
 		state_now->id_target = 0.0;
 		state_now->id_override_hfi = false;
 		motor_now->m_hfi.angle = state_now->phase;
@@ -4217,7 +4232,6 @@ static THD_FUNCTION(timer_thread, arg) {
 }
 
 static void hfi_update(volatile motor_all_state_t *motor, float dt) {
-	(void)dt;
 	const mc_configuration *conf_now = motor->m_conf;
 	float rpm_abs = fabsf(RADPS2RPM_f(motor->m_speed_est_fast));
 
@@ -4258,12 +4272,15 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 #endif
 		} else {
 			if (conf_now->foc_hfi_amb_mode == FOC_AMB_MODE_SIX_VECTOR || est_done) {
+				int samples = motor->m_hfi.samples;
+				bool valid = motor->m_hfi.window_valid;
 				float real_bin0, imag_bin0, real_bin1, imag_bin1, real_bin2, imag_bin2;
 				motor->m_hfi.fft_bin0_func((float*)motor->m_hfi.buffer, &real_bin0, &imag_bin0);
 				motor->m_hfi.fft_bin1_func((float*)motor->m_hfi.buffer, &real_bin1, &imag_bin1);
 				motor->m_hfi.fft_bin2_func((float*)motor->m_hfi.buffer, &real_bin2, &imag_bin2);
 
 				float mag_eps = fabsf(real_bin0) * 1e-5f + 1e-12f;
+
 				float mag_bin_1 = NORM2_f(imag_bin1, real_bin1);
 				bool bin1_ok = mag_bin_1 > mag_eps;
 				float angle_bin_1 = 0.0f;
@@ -4272,18 +4289,19 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 				}
 
 				float mag_bin_2 = NORM2_f(imag_bin2, real_bin2);
-				if (mag_bin_2 > mag_eps) {
+				float angle_new = 0.0f;
+				bool update_angle = false;
+				if (valid && motor->m_hfi.window_valid && mag_bin_2 > mag_eps) {
+					motor->m_hfi.invalid_cnt = 0;
 					float angle_bin_2 = -utils_fast_atan2(imag_bin2, real_bin2) / 2.0f;
 
 					// Assuming this thread is much faster than it takes to fill the HFI buffer completely,
 					// we should lag 1/2 HFI buffer behind in phase. Compensate for that here.
-					float dt_sw;
-					if (conf_now->foc_control_sample_mode == FOC_CONTROL_SAMPLE_MODE_V0_V7) {
-						dt_sw = 1.0f / conf_now->foc_f_zv;
-					} else {
-						dt_sw = 1.0f / (conf_now->foc_f_zv / 2.0f);
+					float f_sw = conf_now->foc_f_zv;
+					if (conf_now->foc_control_sample_mode != FOC_CONTROL_SAMPLE_MODE_V0_V7) {
+						f_sw *= 0.5f;
 					}
-					angle_bin_2 += motor->m_pll_speed * ((float)motor->m_hfi.samples / 2.0f) * dt_sw;
+					angle_bin_2 += motor->m_pll_speed * ((float)samples * 0.5f) / f_sw;
 
 					if (fabsf(utils_angle_difference_rad(angle_bin_2 + M_PI, motor->m_hfi.angle)) <
 							fabsf(utils_angle_difference_rad(angle_bin_2, motor->m_hfi.angle))) {
@@ -4291,14 +4309,19 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 					}
 
 					if (motor->m_hfi.est_done_cnt < conf_now->foc_hfi_start_samples) {
-						motor->m_hfi.est_done_cnt++;
+						if (motor->m_hfi.sweep_fresh) {
+							motor->m_hfi.sweep_fresh = false;
+							motor->m_hfi.est_done_cnt++;
 
-						if (bin1_ok) {
-							if (fabsf(utils_angle_difference_rad(angle_bin_2, angle_bin_1)) > (M_PI / 2.0f)) {
-								motor->m_hfi.flip_cnt++;
-							} else {
-								motor->m_hfi.flip_cnt--;
+							if (bin1_ok) {
+								if (fabsf(utils_angle_difference_rad(angle_bin_2, angle_bin_1)) > (M_PI / 2.0f)) {
+									motor->m_hfi.flip_cnt++;
+								} else {
+									motor->m_hfi.flip_cnt--;
+								}
 							}
+						} else if (motor->m_hfi.est_done_cnt > 0) {
+							motor->m_hfi.est_done_cnt++;
 						}
 					}
 
@@ -4316,8 +4339,21 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 						}
 					}
 
-					motor->m_hfi.angle = angle_bin_2;
-					utils_norm_angle_rad((float*)&motor->m_hfi.angle);
+					angle_new = angle_bin_2;
+					update_angle = true;
+				} else if (est_done && motor->m_hfi.invalid_cnt < 32) {
+					// Advance the angle across brief skipped windows so rotating past pi/2
+					// does not flip the 180-degree ambiguity check on the next valid window.
+					// Bound coasting (~16 ms at 2 kHz) so m_hfi.angle -> m_pll_speed feedback
+					// cannot self-sustain when windows stay invalid.
+					motor->m_hfi.invalid_cnt++;
+					angle_new = motor->m_hfi.angle + motor->m_pll_speed * dt;
+					update_angle = true;
+				}
+
+				if (update_angle) {
+					utils_norm_angle_rad(&angle_new);
+					motor->m_hfi.angle = angle_new;
 				}
 
 				// As angle_bin_1 is based on saturation, it is only accurate when the motor current is low. It
@@ -4391,8 +4427,8 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 
 				// This version uses positive and negative D-current. For some reason the HFI is not as stable when
 				// running negative D-current.
-				if (motor->m_conf->foc_hfi_amb_mode == FOC_AMB_MODE_D_DOUBLE_PULSE) {
-					if (motor->m_hfi.est_done_cnt < (motor->m_conf->foc_hfi_start_samples * 0.2)) {
+				if (conf_now->foc_hfi_amb_mode == FOC_AMB_MODE_D_DOUBLE_PULSE) {
+					if (motor->m_hfi.est_done_cnt < (conf_now->foc_hfi_start_samples * 0.2)) {
 						motor->m_hfi.buffer[1] = 0.0;
 						motor->m_hfi.buffer[2] = 0.0;
 						motor->m_hfi.buffer[3] = 0.0;
@@ -4400,11 +4436,11 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 						motor->m_hfi.ind = 10;
 						motor->m_motor_state.id_override_hfi = true;
 						motor->m_motor_state.id_target = 0.0;
-					} else if (motor->m_hfi.est_done_cnt < (motor->m_conf->foc_hfi_start_samples * 0.5)) {
+					} else if (motor->m_hfi.est_done_cnt < (conf_now->foc_hfi_start_samples * 0.5)) {
 						motor->m_motor_state.id_override_hfi = true;
-						motor->m_motor_state.id_target = motor->m_conf->foc_hfi_amb_current;
+						motor->m_motor_state.id_target = conf_now->foc_hfi_amb_current;
 						motor->m_hfi.ind = 1;
-					} else if (motor->m_hfi.est_done_cnt < (motor->m_conf->foc_hfi_start_samples * 0.7)) {
+					} else if (motor->m_hfi.est_done_cnt < (conf_now->foc_hfi_start_samples * 0.7)) {
 						motor->m_motor_state.id_override_hfi = true;
 						motor->m_motor_state.id_target = 0.0;
 						motor->m_hfi.ind = 10;
@@ -4418,12 +4454,12 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 //							motor->m_hfi.angle = angle_new;
 //						}
 						motor->m_motor_state.id_override_hfi = true;
-						motor->m_motor_state.id_target = -motor->m_conf->foc_hfi_amb_current;
+						motor->m_motor_state.id_target = -conf_now->foc_hfi_amb_current;
 						motor->m_hfi.ind = 3;
 					}
 				} else {
 					// This version uses positive and zero D-current
-					if (motor->m_hfi.est_done_cnt < (motor->m_conf->foc_hfi_start_samples * 0.2)) {
+					if (motor->m_hfi.est_done_cnt < (conf_now->foc_hfi_start_samples * 0.2)) {
 						motor->m_hfi.buffer[1] = 0.0;
 						motor->m_hfi.buffer[2] = 0.0;
 						motor->m_hfi.buffer[3] = 0.0;
@@ -4431,9 +4467,9 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 						motor->m_hfi.ind = 10;
 						motor->m_motor_state.id_override_hfi = true;
 						motor->m_motor_state.id_target = 0.0;
-					} else if (motor->m_hfi.est_done_cnt < (motor->m_conf->foc_hfi_start_samples * 0.6)) {
+					} else if (motor->m_hfi.est_done_cnt < (conf_now->foc_hfi_start_samples * 0.6)) {
 						motor->m_motor_state.id_override_hfi = true;
-						motor->m_motor_state.id_target = motor->m_conf->foc_hfi_amb_current;
+						motor->m_motor_state.id_target = conf_now->foc_hfi_amb_current;
 						motor->m_hfi.ind = 1;
 					} else {
 						motor->m_motor_state.id_override_hfi = true;
@@ -4442,11 +4478,11 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 					}
 				}
 
-				if (motor->m_hfi.est_done_cnt < motor->m_conf->foc_hfi_start_samples) {
+				if (motor->m_hfi.est_done_cnt < conf_now->foc_hfi_start_samples) {
 					motor->m_hfi.est_done_cnt++;
 				}
 
-				if (motor->m_hfi.est_done_cnt >= motor->m_conf->foc_hfi_start_samples) {
+				if (motor->m_hfi.est_done_cnt >= conf_now->foc_hfi_start_samples) {
 					motor->m_motor_state.id_override_hfi = false;
 					motor->m_hfi.ind = 10;
 
@@ -4462,8 +4498,8 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 
 					// The single pulse version will only saturate if we are aligned. Therefore we offset
 					// the signal with 15% (could be a configurable number...) as a reasonable threshold.
-					if (motor->m_conf->foc_hfi_amb_mode == FOC_AMB_MODE_D_SINGLE_PULSE) {
-						diff += (float)motor->m_conf->foc_hfi_amb_tres / 100.0;
+					if (conf_now->foc_hfi_amb_mode == FOC_AMB_MODE_D_SINGLE_PULSE) {
+						diff += (float)conf_now->foc_hfi_amb_tres / 100.0;
 					}
 
 					// A flip has already been done in double pulse mode
@@ -4588,7 +4624,7 @@ static THD_FUNCTION(pid_thread, arg) {
  */
 static void control_current(motor_all_state_t *motor, float dt) {
 	volatile motor_state_t *state_m = &motor->m_motor_state;
-	volatile mc_configuration *conf_now = motor->m_conf;
+	const mc_configuration *conf_now = motor->m_conf;
 
 	float s = state_m->phase_sin;
 	float c = state_m->phase_cos;
@@ -4952,24 +4988,57 @@ static void control_current(motor_all_state_t *motor, float dt) {
 			}
 		} else {
 			if (motor->m_hfi.is_samp_n) {
-				float sample_now = (utils_tab_cos_32_1[motor->m_hfi.ind * motor->m_hfi.table_fact] * state_m->i_alpha +
-						utils_tab_sin_32_1[motor->m_hfi.ind * motor->m_hfi.table_fact] * state_m->i_beta);
+				int ind = motor->m_hfi.ind;
+				int samples = motor->m_hfi.samples;
+				int table_fact = motor->m_hfi.table_fact;
+				int tab_idx = ind * table_fact;
+				float sample_now = (utils_tab_cos_32_1[tab_idx] * state_m->i_alpha +
+						utils_tab_sin_32_1[tab_idx] * state_m->i_beta);
 				float di = (sample_now - motor->m_hfi.prev_sample);
 
-				motor->m_hfi.buffer_current[motor->m_hfi.ind] = di;
+				motor->m_hfi.buffer_current[ind] = di;
 
+				uint32_t bit = 1U << ind;
 				if (di > 0.01f && hfi_voltage > 0.0f) {
-					motor->m_hfi.buffer[motor->m_hfi.ind] = (conf_now->foc_f_zv * di) / hfi_voltage; //Changed to inverse of inductance. This is what is needed for the FFT, not the inductance itself. This is because the measurement has a dc offset, which will leak into other bins when the inverse is takes first.
+					motor->m_hfi.buffer[ind] = (conf_now->foc_f_zv * di) / hfi_voltage; //Changed to inverse of inductance. This is what is needed for the FFT, not the inductance itself. This is because the measurement has a dc offset, which will leak into other bins when the inverse is takes first.
+					motor->m_hfi.sweep_valid_mask |= bit;
+				} else if (++motor->m_hfi.sweep_reject_cnt > (samples >> 2)) {
+					motor->m_hfi.window_valid = 0;
+					motor->m_hfi.sweep_fresh = false;
+					motor->m_hfi.prev_valid_mask = 0;
+					motor->m_hfi.sweep_valid_mask = 0;
+				} else if ((motor->m_hfi.prev_valid_mask & bit) == 0) {
+					motor->m_hfi.window_valid = 0;
+					motor->m_hfi.sweep_fresh = false;
 				}
 
-				motor->m_hfi.ind++;
-				if (motor->m_hfi.ind == motor->m_hfi.samples) {
+				ind++;
+				if (ind == samples) {
+					ind = 0;
 					motor->m_hfi.ind = 0;
+					uint32_t sweep_mask = motor->m_hfi.sweep_valid_mask;
+					uint32_t full_mask = 0xFFFFFFFFU >> (32 - samples);
+					motor->m_hfi.sweep_reject_cnt = 0;
+					motor->m_hfi.sweep_valid_mask = 0;
+					if ((sweep_mask | motor->m_hfi.prev_valid_mask) == full_mask) {
+						uint8_t prev_wv = motor->m_hfi.window_valid;
+						motor->m_hfi.window_valid = (prev_wv < 2) ? (prev_wv + 1) : 2;
+						if (sweep_mask == full_mask || motor->m_hfi.est_done_cnt > 0 || prev_wv >= 1) {
+							motor->m_hfi.sweep_fresh = true;
+						}
+					} else {
+						motor->m_hfi.window_valid = 0;
+						motor->m_hfi.sweep_fresh = false;
+					}
+					motor->m_hfi.prev_valid_mask = sweep_mask;
 					motor->m_hfi.ready = true;
+				} else {
+					motor->m_hfi.ind = ind;
 				}
 
-				mod_alpha_v7 += hfi_voltage * utils_tab_cos_32_1[motor->m_hfi.ind * motor->m_hfi.table_fact] * voltage_normalize;
-				mod_beta_v7  += hfi_voltage * utils_tab_sin_32_1[motor->m_hfi.ind * motor->m_hfi.table_fact] * voltage_normalize;
+				tab_idx = ind * table_fact;
+				mod_alpha_v7 += hfi_voltage * utils_tab_cos_32_1[tab_idx] * voltage_normalize;
+				mod_beta_v7  += hfi_voltage * utils_tab_sin_32_1[tab_idx] * voltage_normalize;
 			} else {
 				motor->m_hfi.prev_sample = utils_tab_cos_32_1[motor->m_hfi.ind * motor->m_hfi.table_fact] * state_m->i_alpha +
 						utils_tab_sin_32_1[motor->m_hfi.ind * motor->m_hfi.table_fact] * state_m->i_beta;
@@ -5015,12 +5084,7 @@ static void control_current(motor_all_state_t *motor, float dt) {
 #else
 		CURRENT_FILTER_ON();
 #endif
-		motor->m_hfi.ind = 0;
-		motor->m_hfi.ready = false;
-		motor->m_hfi.is_samp_n = false;
-		motor->m_hfi.prev_sample = 0.0;
-		motor->m_hfi.prev_sample_d = 0.0;
-		motor->m_hfi.double_integrator = 0.0;
+		hfi_reset_state(&motor->m_hfi);
 	}
 
 	FOC_PROFILE_LINE_FINE();
