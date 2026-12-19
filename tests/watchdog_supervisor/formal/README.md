@@ -12,7 +12,7 @@ Formal verification suite for the rolling IWDG supervisor and slow-mode maintena
   - `wdt_recovering` / `wdt_recovery_baseline` wraparound and exact `last == baseline` coincidence,
   - stale slow-mode admission fail-closed halts and caller lock-state preservation,
   - multi-poll `IWDG->SR` clearing with zero kicks during register reconfiguration.
-- [`cbmc_sr_poll_proof.c`](cbmc_sr_poll_proof.c): CBMC k-induction (`k = 2`) proof on unmodified `timeout.c` verifying bounded termination of `iwdg_wait_sr_clear()` at `IWDG_SR_POLL_LIMIT` (`100000U`) when `IWDG->SR` stays stuck pre- or post-write, with one pre-loop reload and `chSysHalt("IWDG config timeout")`.
+- [`cbmc_sr_poll_proof.c`](cbmc_sr_poll_proof.c): CBMC bounded unwinding proof (`--unwindset iwdg_wait_sr_clear.0:100001 --unwinding-assertions`) on unmodified `timeout.c` verifying bounded termination of `iwdg_wait_sr_clear()` at `IWDG_SR_POLL_LIMIT` (`100000U`) when `IWDG->SR` stays stuck pre- or post-write, with one pre-loop reload and `chSysHalt("IWDG config timeout")`.
 
 ## Running
 
@@ -23,7 +23,7 @@ make -C tests/watchdog_supervisor/formal tlc-wedged
 make -C tests/watchdog_supervisor/formal tlc-burst-cex
 ```
 
-Requires `cbmc` / `goto-cc` / `goto-instrument` and `tlasany` / `tlc`.
+Requires `cbmc` and `tlasany` / `tlc`.
 
 ## Boundary Findings
 

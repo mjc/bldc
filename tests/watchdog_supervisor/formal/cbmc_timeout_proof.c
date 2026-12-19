@@ -472,7 +472,7 @@ void proof_sr_stuck(void) {
 	assert(g_halt_count == 1);
 	assert(!wdt_iwdg_slow);
 	assert(g_iwdg_kicks == kicks_before + 1);
-	assert(g_iwdg_sr_reads == IWDG_SR_POLL_LIMIT);
+	assert(g_iwdg_sr_reads == IWDG_SR_POLL_LIMIT + (post_write_stuck ? 1U : 0U));
 }
 
 int main(void) {

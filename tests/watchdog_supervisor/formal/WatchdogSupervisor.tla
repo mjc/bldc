@@ -395,8 +395,14 @@ Tick ==
     \* Healthy unblocked channels start feeding within FeedPeriod.
     /\ (~flashActive /\ ~halted /\ ~supReading) =>
          \A c \in Channels : (~wedged[c]) => (feedWait[c] < FeedPeriod[c])
-    \* Supervisor runs on its 1 ms period unless blocked by flash or halt.
-    /\ (~flashActive /\ ~halted) => (supDue > 0 /\ ~supReading)
+    \* Supervisor runs on its 1 ms period unless blocked by flash or halt;
+    \* allow a bounded 1-tick elapsed-time preemption between last-load and
+    \* now-read when every channel has >1 tick of slack (holds in 1 ms exact
+    \* configs, whereas scaled 5 ms ticks consume all of MCPWM's 10 ms margin).
+    /\ (~flashActive /\ ~halted) =>
+         \/ (~supReading /\ supDue > 0)
+         \/ (supReading /\ supPreemptDelta < 1 /\
+             \A c \in Channels : FeedPeriod[c] + 1 < Deadline[c])
     \* Bounded single flash operation duration (when not halted).
     /\ (flashActive /\ ~halted) => (flashElapsed < MaxFlashTicks)
     /\ IF iwdgRem <= 1
@@ -465,6 +471,11 @@ NoFalseReset ==
 \* an ISR legitimately fed it or recovery grace applied — wait: let's check!).
 NoKickWhenStoredStale ==
     ~kickedWhileStale
+
+\* Reachability audit invariant (expect violation under 1 ms exact configs with
+\* AllowIsrPreempt = TRUE): confirms supPreemptDelta > 0 is reachable.
+NoIsrPreemptElapsed ==
+    supPreemptDelta = 0
 
 \* Exclude unphysical Zeno traces where finite-time operations loop infinitely in 0 ticks.
 TimeProgress == []<><<Tick>>_vars
