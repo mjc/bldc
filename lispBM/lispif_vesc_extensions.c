@@ -3552,12 +3552,9 @@ static lbm_value ext_uart_read(lbm_value *args, lbm_uint argn) {
 }
 
 static i2c_bb_state i2c_cfg = {
-		HW_UART_RX_PORT, HW_UART_RX_PIN,
-		HW_UART_TX_PORT, HW_UART_TX_PIN,
-		I2C_BB_RATE_400K,
-		0,
-		0,
-		{{NULL, NULL}, NULL, NULL}
+		.sda_gpio = HW_UART_RX_PORT, .sda_pin = HW_UART_RX_PIN,
+		.scl_gpio = HW_UART_TX_PORT, .scl_pin = HW_UART_TX_PIN,
+		.rate = I2C_BB_RATE_400K,
 };
 static bool i2c_started = false;
 
@@ -3713,7 +3710,11 @@ static lbm_value ext_i2c_detect_addr(lbm_value *args, lbm_uint argn) {
 
 	uint8_t address = lbm_dec_as_u32(args[0]);
 
+	chMtxLock(&i2c_cfg.mutex);
+	i2c_cfg.has_error = false;
 	bool res = i2c_bb_write_byte(&i2c_cfg, true, true, address << 1);
+	i2c_cfg.has_error = false;
+	chMtxUnlock(&i2c_cfg.mutex);
 
 	return res ? ENC_SYM_NIL : ENC_SYM_TRUE;
 }

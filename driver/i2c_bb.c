@@ -55,6 +55,7 @@ void i2c_bb_init(i2c_bb_state *s) {
 	palSetPadMode(s->scl_gpio, s->scl_pin, PAL_MODE_OUTPUT_OPENDRAIN | PAL_STM32_PUDR_PULLUP);
 	s->has_started = false;
 	s->has_error = false;
+	s->reading = false;
 }
 
 void i2c_bb_restore_bus(i2c_bb_state *s) {
@@ -73,6 +74,8 @@ void i2c_bb_restore_bus(i2c_bb_state *s) {
 	}
 
 	s->has_started = false;
+	s->has_error = false;
+	s->reading = false;
 
 	i2c_start_cond(s);
 	i2c_stop_cond(s);
@@ -91,16 +94,14 @@ bool i2c_bb_tx_rx(i2c_bb_state *s, uint16_t addr, uint8_t *txbuf, size_t txbytes
 		i2c_bb_write_byte(s, true, false, addr << 1);
 
 		if (s->has_error) {
-			chMtxUnlock(&s->mutex);
-			return false;
+			goto done;
 		}
 
 		for (unsigned int i = 0;i < txbytes;i++) {
 			i2c_bb_write_byte(s, false, false, txbuf[i]);
 
 			if (s->has_error) {
-				chMtxUnlock(&s->mutex);
-				return false;
+				goto done;
 			}
 		}
 	}
@@ -109,19 +110,18 @@ bool i2c_bb_tx_rx(i2c_bb_state *s, uint16_t addr, uint8_t *txbuf, size_t txbytes
 		i2c_bb_write_byte(s, true, false, addr << 1 | 1);
 
 		if (s->has_error) {
-			chMtxUnlock(&s->mutex);
-			return false;
+			goto done;
 		}
 
 		for (unsigned int i = 0;i < rxbytes;i++) {
 			rxbuf[i] = i2c_bb_read_byte(s, i == (rxbytes - 1), false);
 			if (s->has_error) {
-				chMtxUnlock(&s->mutex);
-				return false;
+				goto done;
 			}
 		}
 	}
 
+done:
 	i2c_stop_cond(s);
 
 	bool ok = !s->has_error;
@@ -133,36 +133,57 @@ bool i2c_bb_tx_rx(i2c_bb_state *s, uint16_t addr, uint8_t *txbuf, size_t txbytes
 
 bool i2c_bb_write_byte(i2c_bb_state *s, bool send_start, bool send_stop, unsigned char byte) {
 	unsigned bit;
-	bool nack;
+	bool nack = true;
+
+	if (s->has_error) {
+		goto stop;
+	}
 
 	if (send_start) {
 		i2c_start_cond(s);
+		if (s->has_error) {
+			goto stop;
+		}
+		s->reading = (byte & 1) != 0;
 	}
 
 	for (bit = 0;bit < 8;bit++) {
 		i2c_write_bit(s, (byte & 0x80) != 0);
+		if (s->has_error) {
+			goto stop;
+		}
 		byte <<= 1;
 	}
 
 	nack = i2c_read_bit(s);
 
+stop:
 	if (send_stop) {
 		i2c_stop_cond(s);
 	}
 
-	return nack;
+	return s->has_error ? true : nack;
 }
 
 unsigned char i2c_bb_read_byte(i2c_bb_state *s, bool nack, bool send_stop) {
 	unsigned char byte = 0;
 	unsigned char bit;
 
+	if (s->has_error) {
+		goto stop;
+	}
+
 	for (bit = 0;bit < 8;bit++) {
 		byte = (byte << 1) | i2c_read_bit(s);
+		if (s->has_error) {
+			byte = 0;
+			goto stop;
+		}
 	}
 
 	i2c_write_bit(s, nack);
 
+stop:
 	if (send_stop) {
 		i2c_stop_cond(s);
 	}
@@ -171,23 +192,27 @@ unsigned char i2c_bb_read_byte(i2c_bb_state *s, bool nack, bool send_stop) {
 }
 
 static void i2c_start_cond(i2c_bb_state *s) {
+	if (s->has_error) {
+		return;
+	}
+
 	if (s->has_started) {
 		// if started, do a restart condition
 		SDA_HIGH();
 		i2c_delay(rate2secs(s));
-		SCL_HIGH();
-
-		if (!clock_stretch_timeout(s)) {
-			return;
-		}
-
-		// Repeated start setup time, minimum 4.7us
-		i2c_delay(rate2secs(s));
 	}
+
+	// SCL can still be held low after a timed-out STOP.
+	SCL_HIGH();
+	if (!clock_stretch_timeout(s)) {
+		return;
+	}
+	i2c_delay(rate2secs(s));
 
 	if (READ_SDA() == 0) {
 //		arbitration_lost();
 		s->has_error = true;
+		return;
 	}
 
 	// SCL is high, set SDA from 1 to 0.
@@ -200,27 +225,49 @@ static void i2c_start_cond(i2c_bb_state *s) {
 static void i2c_stop_cond(i2c_bb_state *s) {
 	SDA_LOW();
 	i2c_delay(rate2secs(s));
-
 	SCL_HIGH();
 
 	if (!clock_stretch_timeout(s)) {
+		SDA_HIGH();
+		s->has_started = false;
 		return;
 	}
 
-	// Stop bit setup time, minimum 4us
 	i2c_delay(rate2secs(s));
-
-	// SCL is high, set SDA from 0 to 1
 	SDA_HIGH();
-
 	i2c_delay(rate2secs(s));
 
 	if (READ_SDA() == 0) {
-//		arbitration_lost();
+		// A slave transmitting data may need the remaining bits and a NACK.
+		// A receiver holding ACK would treat nine more clocks as a write of 0xff.
 		s->has_error = true;
+		for (int i = 0; s->reading && i < 9; i++) {
+			SCL_LOW();
+			i2c_delay(rate2secs(s));
+			SCL_HIGH();
+			if (!clock_stretch_timeout(s)) {
+				s->has_started = false;
+				return;
+			}
+			i2c_delay(rate2secs(s));
+		}
+		// The falling edge also lets a receiver release its ACK before STOP.
+		SCL_LOW();
+		SDA_LOW();
+		i2c_delay(rate2secs(s));
+		SCL_HIGH();
+		if (!clock_stretch_timeout(s)) {
+			SDA_HIGH();
+			s->has_started = false;
+			return;
+		}
+		i2c_delay(rate2secs(s));
+		SDA_HIGH();
+		i2c_delay(rate2secs(s));
 	}
 
 	s->has_started = false;
+	s->reading = false;
 }
 
 static void i2c_write_bit(i2c_bb_state *s, bool bit) {
@@ -240,6 +287,7 @@ static void i2c_write_bit(i2c_bb_state *s, bool bit) {
 	i2c_delay(rate2secs(s));
 
 	if (!clock_stretch_timeout(s)) {
+		SDA_HIGH();
 		return;
 	}
 
