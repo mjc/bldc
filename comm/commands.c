@@ -81,8 +81,6 @@ static void(* volatile blocking_thread_reply_func)(unsigned char *data, unsigned
 static bool blocking_thread_is_can_reply = false;
 static uint8_t blocking_thread_can_id = 0;
 static uint8_t blocking_thread_can_send = 0;
-static uint32_t blocking_submitted_seq = 0;
-static uint32_t blocking_done_seq = 0;
 static void(* volatile send_func)(unsigned char *data, unsigned int len) = 0;
 static void(* volatile send_func_blocking)(unsigned char *data, unsigned int len) = 0;
 static void(* volatile send_func_nrf)(unsigned char *data, unsigned int len) = 0;
@@ -93,7 +91,6 @@ static disp_pos_mode display_position_mode;
 static mutex_t print_mutex;
 static mutex_t terminal_mutex;
 static mutex_t blocking_mutex;
-static condition_variable_t blocking_cond;
 static volatile int fw_version_sent_cnt = 0;
 static bool is_initialized = false;
 static int nrf_flags = 0;
@@ -168,7 +165,6 @@ static void __attribute__((noinline)) process_terminal_sync_self(
 	nested_reply_top = frame.prev;
 	send_func_blocking = frame.reply;
 	term_sync_state = TERM_SYNC_IDLE;
-	chCondBroadcast(&blocking_cond);
 	chMtxUnlock(&blocking_mutex);
 }
 
@@ -176,7 +172,6 @@ void commands_init(void) {
 	chMtxObjectInit(&print_mutex);
 	chMtxObjectInit(&terminal_mutex);
 	chMtxObjectInit(&blocking_mutex);
-	chCondObjectInit(&blocking_cond);
 	blocking_tp = chThdCreateStatic(blocking_thread_wa, sizeof(blocking_thread_wa),
 			NORMALPRIO, blocking_thread, NULL);
 	is_initialized = true;
@@ -1246,52 +1241,27 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 		unsigned int cmd_len = (len < PACKET_MAX_PL_LEN) ? len : (PACKET_MAX_PL_LEN - 1);
 
-		if (comm_can_is_process_thread() || comm_can_is_reply_func(reply_func)) {
-			bool queued = false;
-			chMtxLock(&blocking_mutex);
-			if (term_sync_state == TERM_SYNC_IDLE) {
-				if (cmd_len > 0) {
-					memcpy(term_sync_slot.cmd, data, cmd_len);
-				}
-				term_sync_slot.cmd[cmd_len] = '\0';
-				term_sync_slot.motor = mc_interface_get_motor_thread();
-				term_sync_slot.is_can_reply = comm_can_is_reply_func(reply_func);
-				comm_can_get_reply_target(reply_func, &term_sync_slot.can_id, &term_sync_slot.can_send);
-				term_sync_slot.reply_func = reply_func;
-				term_sync_state = TERM_SYNC_PENDING;
-				chEvtSignal(blocking_tp, (eventmask_t)1);
-				queued = true;
-			}
-			chMtxUnlock(&blocking_mutex);
-			if (!queued) {
-				commands_reply_warning(reply_func, "Warning: Terminal busy");
-			}
-			break;
-		}
-
+		bool queued = false;
 		chMtxLock(&blocking_mutex);
-		while (is_blocking) {
-			chCondWait(&blocking_cond);
-		}
-
-		blocking_thread_cmd_buffer[0] = COMM_TERMINAL_CMD;
-		if (cmd_len > 0) {
-			memcpy(blocking_thread_cmd_buffer + 1, data, cmd_len);
-		}
-		blocking_thread_cmd_buffer[cmd_len + 1] = '\0';
-		blocking_thread_cmd_len = cmd_len + 1;
-		is_blocking = true;
-		blocking_thread_motor = mc_interface_get_motor_thread();
-		blocking_thread_is_can_reply = false;
-		blocking_thread_reply_func = reply_func;
-
-		uint32_t target_seq = ++blocking_submitted_seq;
-		chEvtSignal(blocking_tp, (eventmask_t)1);
-
-		while ((int32_t)(blocking_done_seq - target_seq) < 0) {
-			chCondWait(&blocking_cond);
+		if (term_sync_state == TERM_SYNC_IDLE) {
+			if (cmd_len > 0) {
+				memcpy(term_sync_slot.cmd, data, cmd_len);
+			}
+			term_sync_slot.cmd[cmd_len] = '\0';
+			term_sync_slot.motor = mc_interface_get_motor_thread();
+			term_sync_slot.is_can_reply = comm_can_is_reply_func(reply_func);
+			if (term_sync_slot.is_can_reply) {
+				comm_can_get_reply_target(reply_func, &term_sync_slot.can_id, &term_sync_slot.can_send);
+			}
+			term_sync_slot.reply_func = reply_func;
+			term_sync_state = TERM_SYNC_PENDING;
+			chEvtSignal(blocking_tp, (eventmask_t)1);
+			queued = true;
 		}
 		chMtxUnlock(&blocking_mutex);
+		if (!queued) {
+			commands_reply_warning(reply_func, "Warning: Terminal busy");
+		}
 	} break;
 
 	case COMM_GET_IMU_DATA: {
@@ -2296,8 +2266,6 @@ static THD_FUNCTION(blocking_thread, arg) {
 
 	chMtxLock(&blocking_mutex);
 	is_blocking = false;
-	blocking_done_seq = blocking_submitted_seq;
-	chCondBroadcast(&blocking_cond);
 	chMtxUnlock(&blocking_mutex);
 
 	bool prefer_sync = true;
@@ -2313,10 +2281,16 @@ static THD_FUNCTION(blocking_thread, arg) {
 		}
 
 		if (can_run_sync && (!can_run_cmd || prefer_sync)) {
+			nested_reply_frame_t frame;
+			uint8_t prev_can_reply_id = active_can_reply_id;
+			uint8_t prev_can_reply_send = active_can_reply_send;
 			term_sync_state = TERM_SYNC_RUNNING;
 			prefer_sync = can_run_cmd ? false : true;
 			int sync_motor = term_sync_slot.motor;
-			if (term_sync_slot.is_can_reply) {
+			frame.reply = send_func_blocking;
+			frame.prev = nested_reply_top;
+			nested_reply_top = &frame;
+			if (term_sync_slot.is_can_reply && term_sync_slot.reply_func) {
 				active_can_reply_id = term_sync_slot.can_id;
 				active_can_reply_send = term_sync_slot.can_send;
 				send_func_blocking = can_sync_reply_wrapper;
@@ -2332,8 +2306,11 @@ static THD_FUNCTION(blocking_thread, arg) {
 			chMtxUnlock(&terminal_mutex);
 
 			chMtxLock(&blocking_mutex);
+			nested_reply_top = frame.prev;
+			send_func_blocking = frame.reply;
+			active_can_reply_id = prev_can_reply_id;
+			active_can_reply_send = prev_can_reply_send;
 			term_sync_state = TERM_SYNC_IDLE;
-			chCondBroadcast(&blocking_cond);
 			chMtxUnlock(&blocking_mutex);
 			continue;
 		}
@@ -2783,8 +2760,6 @@ static THD_FUNCTION(blocking_thread, arg) {
 
 		chMtxLock(&blocking_mutex);
 		is_blocking = false;
-		blocking_done_seq = blocking_submitted_seq;
-		chCondBroadcast(&blocking_cond);
 		chMtxUnlock(&blocking_mutex);
 	}
 }
