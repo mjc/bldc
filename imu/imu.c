@@ -97,6 +97,14 @@ static void imu_copy_vec3(float *out, const float *in) {
 	chSysRestoreStatusX(sts);
 }
 
+static void reset_att_and_vectors_locked(void) {
+	ahrs_init_attitude_info(&m_att);
+	m_att_gen++;
+	memset(m_accel, 0, sizeof(m_accel));
+	memset(m_gyro, 0, sizeof(m_gyro));
+	memset(m_mag, 0, sizeof(m_mag));
+}
+
 // Function pointers
 static void (*m_read_callback)(float *acc, float *gyro, float *mag, float dt) = NULL;
 
@@ -325,14 +333,10 @@ void imu_reset_orientation(void) {
 	imu_ready = false;
 	m_att_seeded = false;
 	init_time = chVTGetSystemTimeX();
-	ahrs_init_attitude_info(&m_att);
+	reset_att_and_vectors_locked();
 	ahrs_update_all_parameters(&m_att, 1.0, 10.0, 0.0, 2.0);
-	m_att_gen++;
 	m_fusion_reinit_pending = true;
 	m_fusion_yaw_pending = false;
-	memset(m_accel, 0, sizeof(m_accel));
-	memset(m_gyro, 0, sizeof(m_gyro));
-	memset(m_mag, 0, sizeof(m_mag));
 	chSysUnlock();
 }
 
@@ -668,8 +672,12 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	}
 
 	chSysLock();
-	if (m_att_gen == att_gen) {
+	bool published = (m_att_gen == att_gen);
+	if (published) {
 		m_att = att;
+		memcpy(m_accel, accel_f, sizeof(m_accel));
+		memcpy(m_gyro, gyro_f, sizeof(m_gyro));
+		memcpy(m_mag, mag_f, sizeof(m_mag));
 		if (mark_ready) {
 			imu_ready = true;
 		}
@@ -678,12 +686,9 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 			init_time = start_time;
 		}
 	}
-	memcpy(m_accel, accel_f, sizeof(m_accel));
-	memcpy(m_gyro, gyro_f, sizeof(m_gyro));
-	memcpy(m_mag, mag_f, sizeof(m_mag));
 	chSysUnlock();
 
-	if (m_read_callback) {
+	if (published && m_read_callback) {
 		m_read_callback(accel_f, gyro_rad, mag_f, dt);
 	}
 }
