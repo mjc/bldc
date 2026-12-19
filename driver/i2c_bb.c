@@ -275,19 +275,19 @@ static bool i2c_read_bit(i2c_bb_state *s) {
 }
 
 static NOINLINE bool clock_stretch_timeout(i2c_bb_state *s) {
-	uint32_t time_start = timer_time_now();
+	systime_t time_start = chVTGetSystemTimeX();
 
 	while (READ_SCL() == 0) {
-		float elapsed = timer_seconds_elapsed_since(time_start);
+		systime_t elapsed = chVTTimeElapsedSinceX(time_start);
 
-		if (elapsed > 0.01) {
+		if (elapsed > CH_CFG_ST_FREQUENCY / 100) {
 			s->has_error = true;
 			return false;
 		}
 
 		// Avoid excessive CPU usage if clock stretching takes too long. This lets other
 		// tasks run in-between.
-		if (elapsed > 0.0002) {
+		if (elapsed > CH_CFG_ST_FREQUENCY / 5000) {
 			chThdSleep(1);
 		}
 	}
