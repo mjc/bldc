@@ -94,8 +94,8 @@ bool i2c_bb_tx_rx(i2c_bb_state *s, uint16_t addr, uint8_t *txbuf, size_t txbytes
 	if (rxbytes > 0 && !s->has_error) {
 		nack |= i2c_bb_write_byte(s, true, false, addr << 1 | 1);
 
-		for (unsigned int i = 0;i < rxbytes && !s->has_error;i++) {
-			rxbuf[i] = i2c_bb_read_byte(s, i == (rxbytes - 1), false);
+		while (!s->has_error && rxbytes--) {
+			*rxbuf++ = i2c_bb_read_byte(s, rxbytes == 0, false);
 		}
 	}
 
