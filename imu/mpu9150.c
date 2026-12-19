@@ -89,11 +89,13 @@ static bool get_raw_mag(imu_device_t *dev, int16_t *mag) {
 	return write_reg(dev, MPU_MAG_ADDR, MPU9150_CNTL, 0x01);
 }
 
-static void reset_init_mpu(imu_device_t *dev) {
+static void reset_init_mpu(imu_device_t *dev, bool recover_transport) {
 	mpu_state_t *st = dev->priv;
 	st->configured = false;
 
-	transport_recover(dev->transport);
+	if (recover_transport) {
+		transport_recover(dev->transport);
+	}
 
 	bool ok =
 		// Set clock source to gyro x
@@ -121,10 +123,10 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	st->mag_cnt = MAG_DIV; // read the magnetometer on the first sample
 
 	dev->dev_addr = MPU_ADDR1;
-	reset_init_mpu(dev);
+	reset_init_mpu(dev, true);
 	if (!st->configured) {
 		dev->dev_addr = MPU_ADDR2;
-		reset_init_mpu(dev);
+		reset_init_mpu(dev, true);
 	}
 
 	uint8_t who = 0;
@@ -195,7 +197,7 @@ static bool read_sample(imu_device_t *dev, float accel[3], float gyro[3], float 
 
 static void on_read_fail(imu_device_t *dev) {
 	chThdSleepMicroseconds(FAIL_DELAY_US);
-	reset_init_mpu(dev);
+	reset_init_mpu(dev, false);
 }
 
 static const imu_device_interface_t mpu9150_interface = {
