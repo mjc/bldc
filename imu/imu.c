@@ -168,6 +168,10 @@ void imu_init(imu_config *set) {
 		set->type != m_settings.type || set->filter != m_settings.filter ||
 		set->use_magnetometer != m_settings.use_magnetometer;
 
+	if (imu_changed && imu_thread_is_current()) {
+		return;
+	}
+
 	m_settings = *set;
 
 	if (!imu_changed) {
@@ -254,6 +258,9 @@ void imu_init(imu_config *set) {
 			// same IMU to a different bus, so re-bind to the fallback transport
 			// and try once more.
 			commands_printf("IMU: no response on primary bus, trying fallback");
+			if (!imu_thread_stop()) {
+				return;
+			}
 			transport_deinit(&m_transport);
 			imu_fallback_transport_init();
 			com = IMU_FALLBACK_COM;
@@ -286,7 +293,12 @@ i2c_bb_state *imu_get_i2c(void) {
 }
 
 void imu_stop(void) {
-	imu_thread_stop();
+	if (imu_thread_is_current()) {
+		return;
+	}
+	if (!imu_thread_stop()) {
+		return;
+	}
 	transport_deinit(&m_transport);
 }
 
