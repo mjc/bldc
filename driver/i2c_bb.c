@@ -214,11 +214,7 @@ static void i2c_stop_cond(i2c_bb_state *s) {
 }
 
 static void i2c_write_bit(i2c_bb_state *s, bool bit) {
-	if (bit) {
-		SDA_HIGH();
-	} else {
-		SDA_LOW();
-	}
+	palWritePad(s->sda_gpio, s->sda_pin, (int)bit);
 
 	// SDA change propagation delay
 	i2c_delay(s);
