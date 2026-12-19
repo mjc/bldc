@@ -102,6 +102,13 @@ extern const float utils_tab_cos_32_1[];
 extern const float utils_tab_cos_32_2[];
 
 // Inline functions
+// NaN-ignoring max matching newlib fmaxf(); (NaN, NaN) returns a instead of b
+// (IEEE-754 leaves payload unspecified; no caller relies on it). Checking isnan(b)
+// instead of isnan(a) lets GCC fold it away for constant b (0.001f in foc_run_fw).
+static inline float utils_fmaxf(float a, float b) {
+	return (a > b || isnan(b)) ? a : b;
+}
+
 static inline void utils_step_towards(float *value, float goal, float step) {
     if (*value < goal) {
         if ((*value + step) < goal) {
