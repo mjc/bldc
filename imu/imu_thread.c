@@ -42,6 +42,9 @@
 static THD_FUNCTION(thread_func, arg);
 
 static stkalign_t m_wa[THD_WORKING_AREA_SIZE(1024) / sizeof(stkalign_t)];
+// Lock order: m_lifecycle_mtx -> m_dev_mtx. m_lifecycle_mtx serializes
+// set_device/start/stop and is never taken by thread_func or terminal commands.
+static MUTEX_DECL(m_lifecycle_mtx);
 static MUTEX_DECL(m_dev_mtx);
 static thread_t *m_thd = NULL;
 static imu_device_t *m_dev = NULL;
@@ -148,6 +151,7 @@ static systime_t loop_interval(uint16_t rate_hz) {
 }
 
 void imu_thread_set_device(imu_device_t *dev, uint16_t rate_hz, drdy_t *drdy) {
+	chMtxLock(&m_lifecycle_mtx);
 	chMtxLock(&m_dev_mtx);
 	m_dev = dev;
 	m_dev_ready = false;
@@ -178,9 +182,11 @@ void imu_thread_set_device(imu_device_t *dev, uint16_t rate_hz, drdy_t *drdy) {
 		m_cmds_registered = true;
 	}
 	chMtxUnlock(&m_dev_mtx);
+	chMtxUnlock(&m_lifecycle_mtx);
 }
 
 void imu_thread_start(void (*cb)(float *accel, float *gyro, float *mag, float dt)) {
+	chMtxLock(&m_lifecycle_mtx);
 	chMtxLock(&m_dev_mtx);
 	m_cb = cb;
 
@@ -199,6 +205,7 @@ void imu_thread_start(void (*cb)(float *accel, float *gyro, float *mag, float dt
 	m_thd = thd;
 	chSysUnlock();
 	chMtxUnlock(&m_dev_mtx);
+	chMtxUnlock(&m_lifecycle_mtx);
 }
 
 bool imu_thread_is_current(void) {
@@ -208,18 +215,15 @@ bool imu_thread_is_current(void) {
 	return is_cur;
 }
 
-void imu_thread_stop(void) {
+bool imu_thread_stop(void) {
+	if (imu_thread_is_current()) {
+		return false;
+	}
+
+	chMtxLock(&m_lifecycle_mtx);
 	chMtxLock(&m_dev_mtx);
 	m_dev_ready = false;
-	chSysLock();
 	thread_t *thd = m_thd;
-	if (thd == chThdGetSelfX()) {
-		chSysUnlock();
-		chMtxUnlock(&m_dev_mtx);
-		return;
-	}
-	m_thd = NULL;
-	chSysUnlock();
 	if (thd) {
 		chThdTerminate(thd);
 		if (m_drdy_active) {
@@ -233,6 +237,11 @@ void imu_thread_stop(void) {
 	}
 
 	chMtxLock(&m_dev_mtx);
+	// Clear m_thd only after chThdWait() so a worker callback still sees
+	// imu_thread_is_current() == true and cannot deadlock on m_lifecycle_mtx.
+	chSysLock();
+	m_thd = NULL;
+	chSysUnlock();
 	if (m_dev && m_drdy_active) {
 		m_dev->interface->enable_drdy_output(m_dev, false);
 		drdy_deinit(m_drdy);
@@ -243,6 +252,8 @@ void imu_thread_stop(void) {
 	m_drdy = NULL;
 	m_drdy_active = false;
 	chMtxUnlock(&m_dev_mtx);
+	chMtxUnlock(&m_lifecycle_mtx);
+	return true;
 }
 
 static THD_FUNCTION(thread_func, arg) {
