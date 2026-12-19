@@ -22,32 +22,27 @@
 
 // This is based on https://en.wikipedia.org/wiki/I%C2%B2C
 
+// Helpers
+static NOINLINE void i2c_write_pad(stm32_gpio_t *port, int pin, bool high) {
+	palWritePad(port, pin, (int)high);
+}
+
 // Macros
-#define SDA_LOW()				palClearPad(s->sda_gpio, s->sda_pin)
-#define SDA_HIGH()				palSetPad(s->sda_gpio, s->sda_pin)
-#define SCL_LOW()				palClearPad(s->scl_gpio, s->scl_pin)
-#define SCL_HIGH()				palSetPad(s->scl_gpio, s->scl_pin)
+#define SDA_LOW()				i2c_write_pad(s->sda_gpio, s->sda_pin, false)
+#define SDA_HIGH()				i2c_write_pad(s->sda_gpio, s->sda_pin, true)
+#define SCL_LOW()				i2c_write_pad(s->scl_gpio, s->scl_pin, false)
+#define SCL_HIGH()				i2c_write_pad(s->scl_gpio, s->scl_pin, true)
 #define READ_SDA()				palReadPad(s->sda_gpio, s->sda_pin)
 #define READ_SCL()				palReadPad(s->scl_gpio, s->scl_pin)
 
 // Private functions
-static void i2c_start_cond(i2c_bb_state *s);
+static NOINLINE void i2c_start_cond(i2c_bb_state *s);
 static void i2c_stop_cond(i2c_bb_state *s);
 static void i2c_write_bit(i2c_bb_state *s, bool bit);
 static bool i2c_read_bit(i2c_bb_state *s);
 static bool clock_stretch_timeout(i2c_bb_state *s);
-static void i2c_delay(float seconds);
+static NOINLINE void i2c_delay(i2c_bb_state *s);
 
-static inline float rate2secs(i2c_bb_state *s) {
-	switch (s->rate) {
-	case I2C_BB_RATE_100K: return 3.5e-6;
-	case I2C_BB_RATE_200K: return 1.0e-6;
-	case I2C_BB_RATE_400K: return 2.5e-7;
-	case I2C_BB_RATE_700K: return 0.0;
-	}
-
-	return 1.0e-6;
-}
 
 void i2c_bb_init(i2c_bb_state *s) {
 	chMtxObjectInit(&s->mutex);
@@ -113,8 +108,8 @@ bool i2c_bb_tx_rx(i2c_bb_state *s, uint16_t addr, uint8_t *txbuf, size_t txbytes
 			return false;
 		}
 
-		for (unsigned int i = 0;i < rxbytes;i++) {
-			rxbuf[i] = i2c_bb_read_byte(s, i == (rxbytes - 1), false);
+		while (rxbytes--) {
+			*rxbuf++ = i2c_bb_read_byte(s, rxbytes == 0, false);
 			if (s->has_error) {
 				chMtxUnlock(&s->mutex);
 				return false;
@@ -131,7 +126,7 @@ bool i2c_bb_tx_rx(i2c_bb_state *s, uint16_t addr, uint8_t *txbuf, size_t txbytes
 	return ok;
 }
 
-bool i2c_bb_write_byte(i2c_bb_state *s, bool send_start, bool send_stop, unsigned char byte) {
+NOINLINE bool i2c_bb_write_byte(i2c_bb_state *s, bool send_start, bool send_stop, unsigned char byte) {
 	unsigned bit;
 	bool nack;
 
@@ -174,7 +169,7 @@ static void i2c_start_cond(i2c_bb_state *s) {
 	if (s->has_started) {
 		// if started, do a restart condition
 		SDA_HIGH();
-		i2c_delay(rate2secs(s));
+		i2c_delay(s);
 		SCL_HIGH();
 
 		if (!clock_stretch_timeout(s)) {
@@ -182,7 +177,7 @@ static void i2c_start_cond(i2c_bb_state *s) {
 		}
 
 		// Repeated start setup time, minimum 4.7us
-		i2c_delay(rate2secs(s));
+		i2c_delay(s);
 	}
 
 	if (READ_SDA() == 0) {
@@ -192,14 +187,14 @@ static void i2c_start_cond(i2c_bb_state *s) {
 
 	// SCL is high, set SDA from 1 to 0.
 	SDA_LOW();
-	i2c_delay(rate2secs(s));
+	i2c_delay(s);
 	SCL_LOW();
 	s->has_started = true;
 }
 
 static void i2c_stop_cond(i2c_bb_state *s) {
 	SDA_LOW();
-	i2c_delay(rate2secs(s));
+	i2c_delay(s);
 
 	SCL_HIGH();
 
@@ -208,12 +203,12 @@ static void i2c_stop_cond(i2c_bb_state *s) {
 	}
 
 	// Stop bit setup time, minimum 4us
-	i2c_delay(rate2secs(s));
+	i2c_delay(s);
 
 	// SCL is high, set SDA from 0 to 1
 	SDA_HIGH();
 
-	i2c_delay(rate2secs(s));
+	i2c_delay(s);
 
 	if (READ_SDA() == 0) {
 //		arbitration_lost();
@@ -224,20 +219,16 @@ static void i2c_stop_cond(i2c_bb_state *s) {
 }
 
 static void i2c_write_bit(i2c_bb_state *s, bool bit) {
-	if (bit) {
-		SDA_HIGH();
-	} else {
-		SDA_LOW();
-	}
+	i2c_write_pad(s->sda_gpio, s->sda_pin, bit);
 
 	// SDA change propagation delay
-	i2c_delay(rate2secs(s));
+	i2c_delay(s);
 
 	// Set SCL high to indicate a new valid SDA value is available
 	SCL_HIGH();
 
 	// Wait for SDA value to be read by slave, minimum of 4us for standard mode
-	i2c_delay(rate2secs(s));
+	i2c_delay(s);
 
 	if (!clock_stretch_timeout(s)) {
 		return;
@@ -262,7 +253,7 @@ static bool i2c_read_bit(i2c_bb_state *s) {
 	SDA_HIGH();
 
 	// Wait for SDA value to be written by slave, minimum of 4us for standard mode
-	i2c_delay(rate2secs(s));
+	i2c_delay(s);
 
 	// Set SCL high to indicate a new valid SDA value is available
 	SCL_HIGH();
@@ -272,7 +263,7 @@ static bool i2c_read_bit(i2c_bb_state *s) {
 	}
 
 	// Wait for SDA value to be written by slave, minimum of 4us for standard mode
-	i2c_delay(rate2secs(s));
+	i2c_delay(s);
 
 	// SCL is high, read out bit
 	bit = READ_SDA();
@@ -283,18 +274,20 @@ static bool i2c_read_bit(i2c_bb_state *s) {
 	return bit;
 }
 
-static bool clock_stretch_timeout(i2c_bb_state *s) {
-	uint32_t time_start = timer_time_now();
+static NOINLINE bool clock_stretch_timeout(i2c_bb_state *s) {
+	systime_t time_start = chVTGetSystemTimeX();
 
 	while (READ_SCL() == 0) {
-		if (timer_seconds_elapsed_since(time_start) > 0.01) {
+		systime_t elapsed = chVTTimeElapsedSinceX(time_start);
+
+		if (elapsed > CH_CFG_ST_FREQUENCY / 100) {
 			s->has_error = true;
 			return false;
 		}
 
 		// Avoid excessive CPU usage if clock stretching takes too long. This lets other
 		// tasks run in-between.
-		if (timer_seconds_elapsed_since(time_start) > 0.0002) {
+		if (elapsed > CH_CFG_ST_FREQUENCY / 5000) {
 			chThdSleep(1);
 		}
 	}
@@ -302,6 +295,13 @@ static bool clock_stretch_timeout(i2c_bb_state *s) {
 	return true;
 }
 
-static void i2c_delay(float seconds) {
-	timer_sleep(seconds);
+static NOINLINE void i2c_delay(i2c_bb_state *s) {
+	static const float secs[] = {
+		[I2C_BB_RATE_100K] = 3.5e-6f,
+		[I2C_BB_RATE_200K] = 1.0e-6f,
+		[I2C_BB_RATE_400K] = 2.5e-7f,
+		[I2C_BB_RATE_700K] = 0.0f,
+	};
+
+	timer_sleep(secs[s->rate]);
 }
