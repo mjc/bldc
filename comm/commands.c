@@ -73,10 +73,14 @@ static thread_t *blocking_tp;
 
 // Private variables
 static char print_buffer[PRINT_BUFFER_SIZE];
-static uint8_t blocking_thread_cmd_buffer[PACKET_MAX_PL_LEN];
+static uint8_t blocking_thread_cmd_buffer[PACKET_MAX_PL_LEN + 1];
 static volatile unsigned int blocking_thread_cmd_len = 0;
-static volatile bool is_blocking = false;
+static volatile bool is_blocking = true;
 static volatile int blocking_thread_motor = 1;
+static void(* volatile blocking_thread_reply_func)(unsigned char *data, unsigned int len) = 0;
+static bool blocking_thread_is_can_reply = false;
+static uint8_t blocking_thread_can_id = 0;
+static uint8_t blocking_thread_can_send = 0;
 static void(* volatile send_func)(unsigned char *data, unsigned int len) = 0;
 static void(* volatile send_func_blocking)(unsigned char *data, unsigned int len) = 0;
 static void(* volatile send_func_nrf)(unsigned char *data, unsigned int len) = 0;
@@ -86,14 +90,90 @@ static void(* volatile hwdata_func)(unsigned char *data, unsigned int len) = 0;
 static disp_pos_mode display_position_mode;
 static mutex_t print_mutex;
 static mutex_t terminal_mutex;
+static mutex_t blocking_mutex;
 static volatile int fw_version_sent_cnt = 0;
 static bool is_initialized = false;
 static int nrf_flags = 0;
 
+typedef enum {
+	TERM_SYNC_IDLE = 0,
+	TERM_SYNC_PENDING,
+	TERM_SYNC_RUNNING,
+} term_sync_state_t;
+
+typedef struct {
+	char cmd[PACKET_MAX_PL_LEN + 1];
+	void(*reply_func)(unsigned char *data, unsigned int len);
+	int motor;
+	bool is_can_reply;
+	uint8_t can_id;
+	uint8_t can_send;
+} term_sync_job_t;
+static term_sync_job_t term_sync_slot;
+static term_sync_state_t term_sync_state = TERM_SYNC_IDLE;
+static uint8_t active_can_reply_id = 0;
+static uint8_t active_can_reply_send = 0;
+typedef struct nested_reply_frame {
+	void (*reply)(unsigned char *data, unsigned int len);
+	struct nested_reply_frame *prev;
+} nested_reply_frame_t;
+static nested_reply_frame_t *nested_reply_top = NULL;
+
+static void can_sync_reply_wrapper(unsigned char *data, unsigned int len) {
+	comm_can_send_buffer(active_can_reply_id, data, len, active_can_reply_send);
+}
+
+static void commands_reply_warning(
+		void(*reply_func)(unsigned char *data, unsigned int len),
+		const char *msg);
+
+static void __attribute__((noinline)) process_terminal_sync_self(
+		const uint8_t *data, unsigned int len,
+		void(*reply_func)(unsigned char *data, unsigned int len)) {
+	unsigned int cmd_len = (len <= PACKET_MAX_PL_LEN) ? len : PACKET_MAX_PL_LEN;
+
+	nested_reply_frame_t frame;
+	chMtxLock(&blocking_mutex);
+	if (term_sync_state != TERM_SYNC_IDLE) {
+		chMtxUnlock(&blocking_mutex);
+		commands_reply_warning(reply_func, "Warning: Terminal busy");
+		return;
+	}
+	term_sync_state = TERM_SYNC_RUNNING;
+	if (cmd_len > 0) {
+		memcpy(term_sync_slot.cmd, data, cmd_len);
+	}
+	term_sync_slot.cmd[cmd_len] = '\0';
+	frame.reply = send_func_blocking;
+	frame.prev = nested_reply_top;
+	nested_reply_top = &frame;
+	send_func_blocking = reply_func;
+	chMtxUnlock(&blocking_mutex);
+
+	// ChibiOS mutexes here are non-recursive; avoid deadlocking if a terminal
+	// callback on blocking_thread invokes COMM_TERMINAL_CMD_SYNC.
+	bool lock_mtx = (terminal_mutex.m_owner != chThdGetSelfX());
+	if (lock_mtx) {
+		chMtxLock(&terminal_mutex);
+	}
+	terminal_process_string(term_sync_slot.cmd);
+	if (lock_mtx) {
+		chMtxUnlock(&terminal_mutex);
+	}
+
+	chMtxLock(&blocking_mutex);
+	nested_reply_top = frame.prev;
+	send_func_blocking = frame.reply;
+	term_sync_state = TERM_SYNC_IDLE;
+	chMtxUnlock(&blocking_mutex);
+}
+
 void commands_init(void) {
 	chMtxObjectInit(&print_mutex);
 	chMtxObjectInit(&terminal_mutex);
-	chThdCreateStatic(blocking_thread_wa, sizeof(blocking_thread_wa), NORMALPRIO, blocking_thread, NULL);
+	chMtxObjectInit(&blocking_mutex);
+	blocking_tp = chThdCreateStatic(blocking_thread_wa, sizeof(blocking_thread_wa),
+			NORMALPRIO, blocking_thread, NULL);
 	is_initialized = true;
 }
 
@@ -111,8 +191,9 @@ bool commands_is_initialized(void) {
  * The data length.
  */
 void commands_send_packet(unsigned char *data, unsigned int len) {
-	if (send_func) {
-		send_func(data, len);
+	void (*reply)(unsigned char *data, unsigned int len) = send_func;
+	if (reply) {
+		reply(data, len);
 	}
 }
 
@@ -126,8 +207,9 @@ void commands_send_packet(unsigned char *data, unsigned int len) {
  * The data length.
  */
 void commands_send_packet_can_last(unsigned char *data, unsigned int len) {
-	if (send_func_can_fwd) {
-		send_func_can_fwd(data, len);
+	void (*reply)(unsigned char *data, unsigned int len) = send_func_can_fwd;
+	if (reply) {
+		reply(data, len);
 	}
 }
 
@@ -146,8 +228,9 @@ void commands_send_packet_can_last(unsigned char *data, unsigned int len) {
  * The data length.
  */
 void commands_send_packet_nrf(unsigned char *data, unsigned int len) {
-	if (send_func_nrf) {
-		send_func_nrf(data, len);
+	void (*reply)(unsigned char *data, unsigned int len) = send_func_nrf;
+	if (reply) {
+		reply(data, len);
 	}
 }
 
@@ -161,8 +244,9 @@ void commands_send_packet_nrf(unsigned char *data, unsigned int len) {
  * The data length.
  */
 void commands_send_packet_last_blocking(unsigned char *data, unsigned int len) {
-	if (send_func_blocking) {
-		send_func_blocking(data, len);
+	void (*reply)(unsigned char *data, unsigned int len) = send_func_blocking;
+	if (reply) {
+		reply(data, len);
 	}
 }
 
@@ -170,19 +254,49 @@ void commands_unregister_reply_func(void(*reply_func)(unsigned char *data, unsig
 	if (send_func == reply_func) {
 		send_func = NULL;
 	}
-	if (send_func_blocking == reply_func) {
-		send_func_blocking = NULL;
-	}
 	if (send_func_nrf == reply_func) {
 		send_func_nrf = NULL;
 	}
 	if (send_func_can_fwd == reply_func) {
 		send_func_can_fwd = NULL;
 	}
+
+	chMtxLock(&blocking_mutex);
+	if (send_func_blocking == reply_func) {
+		send_func_blocking = NULL;
+	}
+	if (blocking_thread_reply_func == reply_func) {
+		blocking_thread_reply_func = NULL;
+	}
+	for (nested_reply_frame_t *f = nested_reply_top; f != NULL; f = f->prev) {
+		if (f->reply == reply_func) {
+			f->reply = NULL;
+		}
+	}
+	if (term_sync_state == TERM_SYNC_PENDING && term_sync_slot.reply_func == reply_func) {
+		term_sync_slot.reply_func = NULL;
+	}
+	chMtxUnlock(&blocking_mutex);
 }
 
 static void send_func_dummy(unsigned char *data, unsigned int len) {
 	(void)data; (void)len;
+}
+
+static void commands_reply_warning(
+		void(*reply_func)(unsigned char *data, unsigned int len),
+		const char *msg) {
+	if (!reply_func || !msg) {
+		return;
+	}
+	uint8_t send_buffer[64];
+	send_buffer[0] = COMM_PRINT;
+	int len = snprintf((char*)(send_buffer + 1), sizeof(send_buffer) - 1, "%s", msg);
+	if (len > 0) {
+		unsigned int total = (len < (int)(sizeof(send_buffer) - 1)) ?
+				(unsigned int)(len + 1) : (unsigned int)sizeof(send_buffer);
+		reply_func(send_buffer, total);
+	}
 }
 
 /**
@@ -1115,12 +1229,40 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		}
 	} break;
 
-	case COMM_TERMINAL_CMD_SYNC:
-		data[len] = '\0';
-		chMtxLock(&terminal_mutex);
-		terminal_process_string((char*)data);
-		chMtxUnlock(&terminal_mutex);
-		break;
+	case COMM_TERMINAL_CMD_SYNC: {
+		if (!is_initialized) {
+			break;
+		}
+
+		if (chThdGetSelfX() == blocking_tp) {
+			process_terminal_sync_self(data, len, reply_func);
+			break;
+		}
+
+		unsigned int cmd_len = (len < PACKET_MAX_PL_LEN) ? len : (PACKET_MAX_PL_LEN - 1);
+
+		bool queued = false;
+		chMtxLock(&blocking_mutex);
+		if (term_sync_state == TERM_SYNC_IDLE) {
+			if (cmd_len > 0) {
+				memcpy(term_sync_slot.cmd, data, cmd_len);
+			}
+			term_sync_slot.cmd[cmd_len] = '\0';
+			term_sync_slot.motor = mc_interface_get_motor_thread();
+			term_sync_slot.is_can_reply = comm_can_is_reply_func(reply_func);
+			if (term_sync_slot.is_can_reply) {
+				comm_can_get_reply_target(reply_func, &term_sync_slot.can_id, &term_sync_slot.can_send);
+			}
+			term_sync_slot.reply_func = reply_func;
+			term_sync_state = TERM_SYNC_PENDING;
+			chEvtSignal(blocking_tp, (eventmask_t)1);
+			queued = true;
+		}
+		chMtxUnlock(&blocking_mutex);
+		if (!queued) {
+			commands_reply_warning(reply_func, "Warning: Terminal busy");
+		}
+	} break;
 
 	case COMM_GET_IMU_DATA: {
 		int32_t ind = 0;
@@ -1709,14 +1851,24 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 	case COMM_GET_IMU_CALIBRATION:
 	case COMM_BM_MEM_WRITE:
 	case COMM_CAN_UPDATE_BAUD_ALL:
-		if (!is_blocking) {
+		if (!is_initialized) {
+			break;
+		}
+
+		chMtxLock(&blocking_mutex);
+		if (!is_blocking && len < PACKET_MAX_PL_LEN) {
 			memcpy(blocking_thread_cmd_buffer, data - 1, len + 1);
 			blocking_thread_cmd_len = len + 1;
 			is_blocking = true;
 			blocking_thread_motor = mc_interface_get_motor_thread();
-			send_func_blocking = reply_func;
+			blocking_thread_is_can_reply = comm_can_is_reply_func(reply_func);
+			if (blocking_thread_is_can_reply) {
+				comm_can_get_reply_target(reply_func, &blocking_thread_can_id, &blocking_thread_can_send);
+			}
+			blocking_thread_reply_func = reply_func;
 			chEvtSignal(blocking_tp, (eventmask_t)1);
 		}
+		chMtxUnlock(&blocking_mutex);
 		break;
 
 	default:
@@ -2112,12 +2264,69 @@ static THD_FUNCTION(blocking_thread, arg) {
 	lispif_init();
 #endif
 
+	chMtxLock(&blocking_mutex);
+	is_blocking = false;
+	chMtxUnlock(&blocking_mutex);
+
+	bool prefer_sync = true;
+
 	for(;;) {
-		is_blocking = false;
+		chMtxLock(&blocking_mutex);
+		bool can_run_sync = (term_sync_state == TERM_SYNC_PENDING);
+		bool can_run_cmd = is_blocking;
+		if (!can_run_sync && !can_run_cmd) {
+			chMtxUnlock(&blocking_mutex);
+			chEvtWaitAny((eventmask_t) 1);
+			continue;
+		}
 
-		chEvtWaitAny((eventmask_t) 1);
+		if (can_run_sync && (!can_run_cmd || prefer_sync)) {
+			nested_reply_frame_t frame;
+			uint8_t prev_can_reply_id = active_can_reply_id;
+			uint8_t prev_can_reply_send = active_can_reply_send;
+			term_sync_state = TERM_SYNC_RUNNING;
+			prefer_sync = can_run_cmd ? false : true;
+			int sync_motor = term_sync_slot.motor;
+			frame.reply = send_func_blocking;
+			frame.prev = nested_reply_top;
+			nested_reply_top = &frame;
+			if (term_sync_slot.is_can_reply && term_sync_slot.reply_func) {
+				active_can_reply_id = term_sync_slot.can_id;
+				active_can_reply_send = term_sync_slot.can_send;
+				send_func_blocking = can_sync_reply_wrapper;
+			} else {
+				send_func_blocking = term_sync_slot.reply_func;
+			}
+			chMtxUnlock(&blocking_mutex);
 
-		mc_interface_select_motor_thread(blocking_thread_motor);
+			mc_interface_select_motor_thread(sync_motor);
+
+			chMtxLock(&terminal_mutex);
+			terminal_process_string(term_sync_slot.cmd);
+			chMtxUnlock(&terminal_mutex);
+
+			chMtxLock(&blocking_mutex);
+			nested_reply_top = frame.prev;
+			send_func_blocking = frame.reply;
+			active_can_reply_id = prev_can_reply_id;
+			active_can_reply_send = prev_can_reply_send;
+			term_sync_state = TERM_SYNC_IDLE;
+			chMtxUnlock(&blocking_mutex);
+			continue;
+		}
+
+		prefer_sync = true;
+		if (blocking_thread_is_can_reply) {
+			active_can_reply_id = blocking_thread_can_id;
+			active_can_reply_send = blocking_thread_can_send;
+			send_func_blocking = can_sync_reply_wrapper;
+		} else {
+			send_func_blocking = blocking_thread_reply_func;
+		}
+		int cmd_motor = blocking_thread_motor;
+		chMtxUnlock(&blocking_mutex);
+
+		mc_interface_select_motor_thread(cmd_motor);
 
 		uint8_t *data = blocking_thread_cmd_buffer;
 		unsigned int len = blocking_thread_cmd_len;
@@ -2155,9 +2364,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 			ind += 8;
 			send_buffer[ind++] = detect_hall_res;
 
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 
 		case COMM_DETECT_MOTOR_R_L: {
@@ -2191,9 +2398,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 			buffer_append_float32(send_buffer, r, 1e6, &ind);
 			buffer_append_float32(send_buffer, l, 1e3, &ind);
 			buffer_append_float32(send_buffer, ld_lq_diff, 1e3, &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 
 			mempools_free_mcconf(mcconf);
 			mempools_free_mcconf(mcconf_old);
@@ -2216,9 +2421,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 			ind = 0;
 			send_buffer[ind++] = COMM_DETECT_MOTOR_FLUX_LINKAGE;
 			buffer_append_float32(send_buffer, linkage, 1e7, &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 
 		case COMM_DETECT_ENCODER: {
@@ -2251,9 +2454,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 				buffer_append_float32(send_buffer, ratio, 1e6, &ind);
 				send_buffer[ind++] = inverted;
 
-				if (send_func_blocking) {
-					send_func_blocking(send_buffer, ind);
-				}
+				commands_send_packet_last_blocking(send_buffer, ind);
 
 				mempools_free_mcconf(mcconf);
 				mempools_free_mcconf(mcconf_old);
@@ -2264,9 +2465,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 				buffer_append_float32(send_buffer, 0.0, 1e6, &ind);
 				send_buffer[ind++] = false;
 
-				if (send_func_blocking) {
-					send_func_blocking(send_buffer, ind);
-				}
+				commands_send_packet_last_blocking(send_buffer, ind);
 			}
 		} break;
 
@@ -2298,9 +2497,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 				ind += 8;
 				send_buffer[ind++] = res ? 0 : 1;
 
-				if (send_func_blocking) {
-					send_func_blocking(send_buffer, ind);
-				}
+				commands_send_packet_last_blocking(send_buffer, ind);
 
 				mempools_free_mcconf(mcconf_old);
 			} else {
@@ -2309,9 +2506,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 				memset(send_buffer, 255, 8);
 				ind += 8;
 				send_buffer[ind++] = 0;
-				if (send_func_blocking) {
-					send_func_blocking(send_buffer, ind);
-				}
+				commands_send_packet_last_blocking(send_buffer, ind);
 			}
 
 			mempools_free_mcconf(mcconf);
@@ -2357,9 +2552,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 			buffer_append_float32(send_buffer, enc_offset, 1e6, &ind);
 			buffer_append_float32(send_buffer, enc_ratio, 1e6, &ind);
 			send_buffer[ind++] = enc_inverted;
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 
 		case COMM_DETECT_APPLY_ALL_FOC: {
@@ -2377,12 +2570,13 @@ static THD_FUNCTION(blocking_thread, arg) {
 			ind = 0;
 			send_buffer[ind++] = COMM_DETECT_APPLY_ALL_FOC;
 			buffer_append_int16(send_buffer, res, &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 
 		case COMM_TERMINAL_CMD:
+			if (len >= PACKET_MAX_PL_LEN) {
+				len = PACKET_MAX_PL_LEN - 1;
+			}
 			data[len] = '\0';
 			chMtxLock(&terminal_mutex);
 			terminal_process_string((char*)data);
@@ -2400,9 +2594,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 				}
 			}
 
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 
 #if HAS_BLACKMAGIC
@@ -2410,18 +2602,14 @@ static THD_FUNCTION(blocking_thread, arg) {
 			int32_t ind = 0;
 			send_buffer[ind++] = packet_id;
 			buffer_append_int16(send_buffer, bm_connect(), &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 
 		case COMM_BM_ERASE_FLASH_ALL: {
 			int32_t ind = 0;
 			send_buffer[ind++] = packet_id;
 			buffer_append_int16(send_buffer, bm_erase_flash_all(), &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 
 		case COMM_BM_WRITE_FLASH_LZO:
@@ -2442,18 +2630,14 @@ static THD_FUNCTION(blocking_thread, arg) {
 			ind = 0;
 			send_buffer[ind++] = packet_id;
 			buffer_append_int16(send_buffer, res, &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 
 		case COMM_BM_REBOOT: {
 			int32_t ind = 0;
 			send_buffer[ind++] = packet_id;
 			buffer_append_int16(send_buffer, bm_reboot(), &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 
 		case COMM_BM_HALT_REQ: {
@@ -2461,9 +2645,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 
 			int32_t ind = 0;
 			send_buffer[ind++] = packet_id;
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 
 		case COMM_BM_DISCONNECT: {
@@ -2472,9 +2654,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 
 			int32_t ind = 0;
 			send_buffer[ind++] = packet_id;
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 
 		case COMM_BM_MAP_PINS_DEFAULT: {
@@ -2482,9 +2662,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 			int32_t ind = 0;
 			send_buffer[ind++] = packet_id;
 			buffer_append_int16(send_buffer, 1, &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 
 		case COMM_BM_MAP_PINS_NRF5X: {
@@ -2498,9 +2676,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 #else
 			buffer_append_int16(send_buffer, 0, &ind);
 #endif
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 
 		case COMM_BM_MEM_READ: {
@@ -2517,9 +2693,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 			ind = 0;
 			send_buffer[ind++] = packet_id;
 			buffer_append_int16(send_buffer, res, &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind + read_len);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind + read_len);
 		} break;
 
 		case COMM_BM_MEM_WRITE: {
@@ -2531,9 +2705,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 			ind = 0;
 			send_buffer[ind++] = packet_id;
 			buffer_append_int16(send_buffer, res, &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 #endif
 		case COMM_GET_IMU_CALIBRATION: {
@@ -2554,9 +2726,7 @@ static THD_FUNCTION(blocking_thread, arg) {
 			buffer_append_float32(send_buffer, imu_cal[7], 1e6, &ind);
 			buffer_append_float32(send_buffer, imu_cal[8], 1e6, &ind);
 
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 
 		case COMM_CAN_UPDATE_BAUD_ALL: {
@@ -2581,13 +2751,15 @@ static THD_FUNCTION(blocking_thread, arg) {
 			ind = 0;
 			send_buffer[ind++] = packet_id;
 			send_buffer[ind++] = baud != CAN_BAUD_INVALID;
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
+			commands_send_packet_last_blocking(send_buffer, ind);
 		} break;
 
 		default:
 			break;
 		}
+
+		chMtxLock(&blocking_mutex);
+		is_blocking = false;
+		chMtxUnlock(&blocking_mutex);
 	}
 }
