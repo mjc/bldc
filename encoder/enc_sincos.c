@@ -92,7 +92,7 @@ float enc_sincos_read_deg(ENCSINCOS_config_t *cfg) {
 		PROFILE_LINE();
 		float delay_comp = ((1.0 - cfg->filter_constant) * RPM2RADPS_f(mcpwm_foc_get_rpm_fast()) * timestep) / (cfg->filter_constant * cfg->ratio);
 		PROFILE_LINE();
-		float angle = RAD2DEG_f(utils_fast_atan2(sin, cos) + delay_comp * cfg->delay_comp_sign) + 180.0;
+		float angle = RAD2DEG_f(atan2f(sin, cos) + delay_comp * cfg->delay_comp_sign) + 180.0;
 		PROFILE_LINE();
 		utils_norm_angle(&angle);
 		PROFILE_LINE();
