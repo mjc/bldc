@@ -5960,6 +5960,8 @@ static THD_FUNCTION(event_thread, arg) {
 		}
 		chMtxUnlock(&rmsg_mutex);
 
+		lispif_reap_lib_threads();
+
 		chThdSleepMilliseconds(1);
 	}
 }
@@ -6711,6 +6713,7 @@ static bool dynamic_loader(const char *str, const char **code) {
 
 void lispif_load_vesc_extensions(bool main_found) {
 	lispif_stop_lib();
+	lispif_start_lib();
 
 	if (event_tp == NULL) {
 		chMtxObjectInit(&rmsg_mutex);
