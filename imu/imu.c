@@ -71,6 +71,9 @@ static uint32_t m_att_gen;
 static bool m_fusion_reinit_pending;
 static bool m_fusion_yaw_pending;
 static float m_fusion_yaw_deg;
+static bool m_cal_override = false;
+static float m_cal_rot_roll = 0.0f;
+static float m_cal_gyro_offsets[3] = {0};
 static Biquad acc_x_biquad, acc_y_biquad, acc_z_biquad, gyro_x_biquad, gyro_y_biquad, gyro_z_biquad;
 
 // Private functions
@@ -95,6 +98,14 @@ static void imu_copy_vec3(float *out, const float *in) {
 	syssts_t sts = chSysGetStatusAndLockX();
 	memcpy(out, in, sizeof(float) * 3);
 	chSysRestoreStatusX(sts);
+}
+
+static void reset_att_and_vectors_locked(void) {
+	ahrs_init_attitude_info(&m_att);
+	m_att_gen++;
+	memset(m_accel, 0, sizeof(m_accel));
+	memset(m_gyro, 0, sizeof(m_gyro));
+	memset(m_mag, 0, sizeof(m_mag));
 }
 
 // Function pointers
@@ -308,14 +319,10 @@ void imu_reset_orientation(void) {
 	imu_ready = false;
 	m_att_seeded = false;
 	init_time = chVTGetSystemTimeX();
-	ahrs_init_attitude_info(&m_att);
 	ahrs_update_all_parameters(&m_att, 1.0, 10.0, 0.0, 2.0);
-	m_att_gen++;
+	reset_att_and_vectors_locked();
 	m_fusion_reinit_pending = true;
 	m_fusion_yaw_pending = false;
-	memset(m_accel, 0, sizeof(m_accel));
-	memset(m_gyro, 0, sizeof(m_gyro));
-	memset(m_mag, 0, sizeof(m_mag));
 	chSysUnlock();
 }
 
@@ -424,24 +431,14 @@ void imu_get_quaternions(float *q) {
 }
 
 void imu_get_calibration(float yaw, float *imu_cal) {
-	// Backup current settings
-	imu_config backup = m_settings;
-
-	// Override settings atomically against imu_thread
+	// Override calibration fields separately from m_settings so concurrent
+	// imu_init() updates (e.g. biquad cutoffs) are never rolled back.
 	chSysLock();
-	m_settings.sample_rate_hz = 1000;
-	m_settings.mode = AHRS_MODE_MADGWICK;
-	ahrs_update_all_parameters(&m_att, 1.0, 10.0, 0.0, 2.0);
-	m_att_gen++;
-	m_settings.rot_roll = 0;
-	m_settings.rot_pitch = 0;
-	m_settings.rot_yaw = 0;
-	m_settings.accel_offsets[0] = 0;
-	m_settings.accel_offsets[1] = 0;
-	m_settings.accel_offsets[2] = 0;
-	m_settings.gyro_offsets[0] = 0;
-	m_settings.gyro_offsets[1] = 0;
-	m_settings.gyro_offsets[2] = 0;
+	m_cal_override = true;
+	m_cal_rot_roll = 0.0f;
+	memset(m_cal_gyro_offsets, 0, sizeof(m_cal_gyro_offsets));
+	ahrs_update_all_parameters(&m_att, 1.0f, 10.0f, 0.0f, 2.0f);
+	reset_att_and_vectors_locked();
 	chSysUnlock();
 
 	// Sample gyro for offsets
@@ -460,11 +457,8 @@ void imu_get_calibration(float yaw, float *imu_cal) {
 
 	// Set gyro offsets and reset AHRS, then wait 1.5 seconds to settle
 	chSysLock();
-	m_settings.gyro_offsets[0] = original_gyro_offsets[0];
-	m_settings.gyro_offsets[1] = original_gyro_offsets[1];
-	m_settings.gyro_offsets[2] = original_gyro_offsets[2];
-	ahrs_init_attitude_info(&m_att);
-	m_att_gen++;
+	memcpy(m_cal_gyro_offsets, original_gyro_offsets, sizeof(m_cal_gyro_offsets));
+	reset_att_and_vectors_locked();
 	chSysUnlock();
 	chThdSleepMilliseconds(1500);
 
@@ -484,10 +478,9 @@ void imu_get_calibration(float yaw, float *imu_cal) {
 
 	// Publish roll rotation/offsets, reset AHRS, and wait 1.5 seconds to settle
 	chSysLock();
-	m_settings.rot_roll = rot_roll;
-	memcpy(m_settings.gyro_offsets, rotated_gyro, sizeof(rotated_gyro));
-	ahrs_init_attitude_info(&m_att);
-	m_att_gen++;
+	m_cal_rot_roll = rot_roll;
+	memcpy(m_cal_gyro_offsets, rotated_gyro, sizeof(m_cal_gyro_offsets));
+	reset_att_and_vectors_locked();
 	chSysUnlock();
 	chThdSleepMilliseconds(1500);
 
@@ -515,18 +508,18 @@ void imu_get_calibration(float yaw, float *imu_cal) {
 	imu_cal[7] = rotated_gyro[1];
 	imu_cal[8] = rotated_gyro[2];
 
-	// Restore settings and reset AHRS atomically against imu_thread
+	// Clear calibration overrides and reset AHRS atomically against imu_thread
 	chSysLock();
-	m_settings = backup;
+	m_cal_override = false;
 	ahrs_update_all_parameters(
 			&m_att,
 			m_settings.accel_confidence_decay,
 			m_settings.mahony_kp,
 			m_settings.mahony_ki,
 			m_settings.madgwick_beta);
-	ahrs_init_attitude_info(&m_att);
-	m_att_gen++;
+	reset_att_and_vectors_locked();
 	m_fusion_reinit_pending = true;
+	m_fusion_yaw_pending = false;
 	chSysUnlock();
 }
 
@@ -553,6 +546,14 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	bool seeded = m_att_seeded;
 	systime_t start_time = init_time;
 	imu_config settings = m_settings;
+	if (m_cal_override) {
+		settings.mode = AHRS_MODE_MADGWICK;
+		settings.rot_roll = m_cal_rot_roll;
+		settings.rot_pitch = 0.0f;
+		settings.rot_yaw = 0.0f;
+		memset(settings.accel_offsets, 0, sizeof(settings.accel_offsets));
+		memcpy(settings.gyro_offsets, m_cal_gyro_offsets, sizeof(settings.gyro_offsets));
+	}
 	bool fusion_reinit = m_fusion_reinit_pending;
 	m_fusion_reinit_pending = false;
 	bool fusion_yaw = m_fusion_yaw_pending;
@@ -758,8 +759,12 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	}
 
 	chSysLock();
-	if (m_att_gen == att_gen) {
+	bool published = (m_att_gen == att_gen);
+	if (published) {
 		m_att = att;
+		memcpy(m_accel, accel_f, sizeof(m_accel));
+		memcpy(m_gyro, gyro_f, sizeof(m_gyro));
+		memcpy(m_mag, mag_f, sizeof(m_mag));
 		if (mark_ready) {
 			imu_ready = true;
 		}
@@ -768,12 +773,9 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 			init_time = start_time;
 		}
 	}
-	memcpy(m_accel, accel_f, sizeof(m_accel));
-	memcpy(m_gyro, gyro_f, sizeof(m_gyro));
-	memcpy(m_mag, mag_f, sizeof(m_mag));
 	chSysUnlock();
 
-	if (m_read_callback) {
+	if (published && m_read_callback) {
 		m_read_callback(accel_f, gyro_rad, mag_f, dt);
 	}
 }
