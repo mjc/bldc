@@ -186,14 +186,14 @@ void comm_can_init(void) {
 
 	canard_driver_init();
 
+	process_tp = chThdCreateStatic(cancom_process_thread_wa, sizeof(cancom_process_thread_wa), NORMALPRIO,
+			cancom_process_thread, NULL);
 	chThdCreateStatic(cancom_read_thread_wa, sizeof(cancom_read_thread_wa), NORMALPRIO + 1,
 			cancom_read_thread, NULL);
 	chThdCreateStatic(cancom_status_thread_wa, sizeof(cancom_status_thread_wa), NORMALPRIO,
 			cancom_status_thread, NULL);
 	chThdCreateStatic(cancom_status_thread_2_wa, sizeof(cancom_status_thread_2_wa), NORMALPRIO,
 			cancom_status_thread_2, NULL);
-	chThdCreateStatic(cancom_process_thread_wa, sizeof(cancom_process_thread_wa), NORMALPRIO,
-			cancom_process_thread, NULL);
 #ifdef HW_HAS_DUAL_MOTORS
 	chThdCreateStatic(cancom_status_internal_thread_wa, sizeof(cancom_status_internal_thread_wa),
 			NORMALPRIO, cancom_status_internal_thread, NULL);
@@ -1371,7 +1371,6 @@ static THD_FUNCTION(cancom_process_thread, arg) {
 	(void)arg;
 
 	chRegSetThreadName("CAN process");
-	process_tp = chThdGetSelfX();
 
 	for(;;) {
 		chEvtWaitAny((eventmask_t)1);
