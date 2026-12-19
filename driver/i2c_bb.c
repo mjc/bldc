@@ -31,7 +31,7 @@
 #define READ_SCL()				palReadPad(s->scl_gpio, s->scl_pin)
 
 // Private functions
-static void i2c_start_cond(i2c_bb_state *s);
+static NOINLINE void i2c_start_cond(i2c_bb_state *s);
 static void i2c_stop_cond(i2c_bb_state *s);
 static void i2c_write_bit(i2c_bb_state *s, bool bit);
 static bool i2c_read_bit(i2c_bb_state *s);
