@@ -39,14 +39,14 @@ static bool clock_stretch_timeout(i2c_bb_state *s);
 static void i2c_delay(float seconds);
 
 static inline float rate2secs(i2c_bb_state *s) {
-	switch (s->rate) {
-	case I2C_BB_RATE_100K: return 3.5e-6;
-	case I2C_BB_RATE_200K: return 1.0e-6;
-	case I2C_BB_RATE_400K: return 2.5e-7;
-	case I2C_BB_RATE_700K: return 0.0;
-	}
+	static const float secs[] = {
+		[I2C_BB_RATE_100K] = 3.5e-6f,
+		[I2C_BB_RATE_200K] = 1.0e-6f,
+		[I2C_BB_RATE_400K] = 2.5e-7f,
+		[I2C_BB_RATE_700K] = 0.0f,
+	};
 
-	return 1.0e-6;
+	return secs[s->rate];
 }
 
 void i2c_bb_init(i2c_bb_state *s) {
