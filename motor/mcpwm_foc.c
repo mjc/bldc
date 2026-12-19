@@ -139,25 +139,16 @@ static void update_hfi_samples(foc_hfi_samples samples, volatile motor_all_state
 	case HFI_SAMPLES_8:
 		motor->m_hfi.samples = 8;
 		motor->m_hfi.table_fact = 4;
-		motor->m_hfi.fft_bin0_func = utils_fft8_bin0;
-		motor->m_hfi.fft_bin1_func = utils_fft8_bin1;
-		motor->m_hfi.fft_bin2_func = utils_fft8_bin2;
 		break;
 
 	case HFI_SAMPLES_16:
 		motor->m_hfi.samples = 16;
 		motor->m_hfi.table_fact = 2;
-		motor->m_hfi.fft_bin0_func = utils_fft16_bin0;
-		motor->m_hfi.fft_bin1_func = utils_fft16_bin1;
-		motor->m_hfi.fft_bin2_func = utils_fft16_bin2;
 		break;
 
 	case HFI_SAMPLES_32:
 		motor->m_hfi.samples = 32;
 		motor->m_hfi.table_fact = 1;
-		motor->m_hfi.fft_bin0_func = utils_fft32_bin0;
-		motor->m_hfi.fft_bin1_func = utils_fft32_bin1;
-		motor->m_hfi.fft_bin2_func = utils_fft32_bin2;
 		break;
 	}
 
@@ -1477,8 +1468,9 @@ float mcpwm_foc_get_est_res(void) {
 float mcpwm_foc_get_est_ind(void) {
 	float real_bin0, imag_bin0;
 	float real_bin2, imag_bin2;
-	get_motor_now()->m_hfi.fft_bin0_func((float*)get_motor_now()->m_hfi.buffer, &real_bin0, &imag_bin0); // real_bin0 contains the average of the inverse of the inductance
-	get_motor_now()->m_hfi.fft_bin2_func((float*)get_motor_now()->m_hfi.buffer, &real_bin2, &imag_bin2); // real_bin2 (cosine) and imag_bin2 (sine) contain the magnitude of the measured 2nd harmonic. Note: dual sided and length normalized FFT, so signal magnitude is twice the bin value.
+	volatile motor_all_state_t *motor = get_motor_now();
+	utils_fft_bin0((const float*)motor->m_hfi.buffer, &real_bin0, &imag_bin0, motor->m_hfi.samples); // real_bin0 contains the average of the inverse of the inductance
+	utils_fft_bin2((const float*)motor->m_hfi.buffer, &real_bin2, &imag_bin2, motor->m_hfi.samples); // real_bin2 (cosine) and imag_bin2 (sine) contain the magnitude of the measured 2nd harmonic. Note: dual sided and length normalized FFT, so signal magnitude is twice the bin value.
 	float offset = real_bin0;
 	float amplitude = NORM2_f(real_bin2, imag_bin2) * 2.0;
 	float Ld_est = 1.0 / (offset + amplitude);
@@ -2003,9 +1995,9 @@ int mcpwm_foc_measure_inductance(float duty, int samples, float *curr, float *ld
 		float real_bin2, imag_bin2;
 		float real_bin0_i, imag_bin0_i;
 
-		motor->m_hfi.fft_bin0_func((float*)motor->m_hfi.buffer, &real_bin0, &imag_bin0); // real_bin0 contains the average of the inverse of the inductance
-		motor->m_hfi.fft_bin2_func((float*)motor->m_hfi.buffer, &real_bin2, &imag_bin2); // real_bin2 (cosine) and imag_bin2 (sine) contain the magnitude of the measured 2nd harmonic. Note: dual sided and length normalized FFT, so signal magnitude is twice the bin value.
-		motor->m_hfi.fft_bin0_func((float*)motor->m_hfi.buffer_current, &real_bin0_i, &imag_bin0_i); // real_bin0_i contains the average delta current
+		utils_fft_bin0((const float*)motor->m_hfi.buffer, &real_bin0, &imag_bin0, motor->m_hfi.samples); // real_bin0 contains the average of the inverse of the inductance
+		utils_fft_bin2((const float*)motor->m_hfi.buffer, &real_bin2, &imag_bin2, motor->m_hfi.samples); // real_bin2 (cosine) and imag_bin2 (sine) contain the magnitude of the measured 2nd harmonic. Note: dual sided and length normalized FFT, so signal magnitude is twice the bin value.
+		utils_fft_bin0((const float*)motor->m_hfi.buffer_current, &real_bin0_i, &imag_bin0_i, motor->m_hfi.samples); // real_bin0_i contains the average delta current
 
 		//l_sum += real_bin0;
 		//i_sum += real_bin0_i;
@@ -4258,8 +4250,8 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 		} else {
 			if (motor->m_conf->foc_hfi_amb_mode == FOC_AMB_MODE_SIX_VECTOR || est_done) {
 				float real_bin1, imag_bin1, real_bin2, imag_bin2;
-				motor->m_hfi.fft_bin1_func((float*)motor->m_hfi.buffer, &real_bin1, &imag_bin1);
-				motor->m_hfi.fft_bin2_func((float*)motor->m_hfi.buffer, &real_bin2, &imag_bin2);
+				utils_fft_bin1((const float*)motor->m_hfi.buffer, &real_bin1, &imag_bin1, motor->m_hfi.samples);
+				utils_fft_bin2((const float*)motor->m_hfi.buffer, &real_bin2, &imag_bin2, motor->m_hfi.samples);
 
 				float mag_bin_1 = NORM2_f(imag_bin1, real_bin1);
 				float angle_bin_1 = -utils_fast_atan2(imag_bin1, real_bin1);
@@ -4319,7 +4311,7 @@ static void hfi_update(volatile motor_all_state_t *motor, float dt) {
 						hfi_plot_div = 0;
 
 						float real_bin0, imag_bin0;
-						motor->m_hfi.fft_bin0_func((float*)motor->m_hfi.buffer, &real_bin0, &imag_bin0);
+						utils_fft_bin0((const float*)motor->m_hfi.buffer, &real_bin0, &imag_bin0, motor->m_hfi.samples);
 						float offset = real_bin0;
 						float amplitude = NORM2_f(real_bin2, imag_bin2) * 2.0;
 						float Ld_est = 1.0 / (offset + amplitude);
