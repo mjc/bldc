@@ -39,7 +39,7 @@ bool shutdown_sample_button(void) {
 // Private variables
 bool volatile m_button_pressed = false;
 static volatile float m_inactivity_time = 0.0;
-static THD_WORKING_AREA(shutdown_thread_wa, 256);
+static THD_WORKING_AREA(shutdown_thread_wa, 512);
 static mutex_t m_sample_mutex;
 static volatile bool m_init_done = false;
 static volatile bool m_sampling_disabled = false;
@@ -233,8 +233,9 @@ static THD_FUNCTION(shutdown_thread, arg) {
 				shutdown_reset_timer();
 				// If at least 1km was done then we can store data 
 				if((mc_interface_get_odometer() - odometer_old) >= 1000) {
-					conf_general_store_backup_data();
-					odometer_old = mc_interface_get_odometer();
+					if (conf_general_store_backup_data()) {
+						odometer_old = mc_interface_get_odometer();
+					}
 				}
 			}
 		}
@@ -287,7 +288,7 @@ static THD_FUNCTION(shutdown_thread, arg) {
 
 // Private variables
 static volatile float m_inactivity_time = 0.0;
-static THD_WORKING_AREA(shutdown_thread_wa, 128);
+static THD_WORKING_AREA(shutdown_thread_wa, 512);
 
 // Private functions
 static THD_FUNCTION(shutdown_thread, arg);
@@ -342,8 +343,9 @@ static THD_FUNCTION(shutdown_thread, arg) {
 				// Example, i stop for 4 miutes after 3,4km and the firmware
 				// stores parameters, if i stop for 20s or after 600m no.
 				if((mc_interface_get_odometer()-odometer_old) >= 1000) {
-					conf_general_store_backup_data();
-					odometer_old = mc_interface_get_odometer();
+					if (conf_general_store_backup_data()) {
+						odometer_old = mc_interface_get_odometer();
+					}
 				}
 			}
 		}
