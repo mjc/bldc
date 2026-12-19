@@ -2579,11 +2579,34 @@ static volatile motor_if_state_t *motor_now(void) {
 #endif
 }
 
+// Fast 2^(-n/4) via 4-entry fractional table and IEEE-754 exponent subtraction.
+// Exact to 0 ULP for 0 <= n < 504 (normal float32 range); clamps n <= 0 to 1.0f.
+static inline float fast_pow2_neg_quarter(int n) {
+	if (n <= 0) {
+		return 1.0f;
+	}
+	if (n >= 504) {
+		return 0.0f;
+	}
+	static const float frac[4] = {
+		1.0f,
+		0.840896415f, // 2^(-1/4)
+		0.707106781f, // 2^(-2/4)
+		0.594603558f, // 2^(-3/4)
+	};
+	uint32_t bits;
+	memcpy(&bits, &frac[n & 3], sizeof(bits));
+	bits -= (uint32_t)(n >> 2) << 23;
+	float res;
+	memcpy(&res, &bits, sizeof(res));
+	return res;
+}
+
 static void run_timer_tasks(volatile motor_if_state_t *motor) {
 	bool is_motor_1 = motor == &m_motor_1;
 	mc_interface_select_motor_thread(is_motor_1 ? 1 : 2);
 
-	float voltage_fc = powf(2.0, -(float)motor->m_conf.m_batt_filter_const * 0.25);
+	float voltage_fc = fast_pow2_neg_quarter(motor->m_conf.m_batt_filter_const);
 	if (UTILS_AGE_S(0) < 10) {
 		// Run the filter faster in the beginning to avoid convergence latency at boot
 		voltage_fc = 0.01;
