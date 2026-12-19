@@ -123,7 +123,7 @@ void drv8301_set_oc_mode(drv8301_oc_mode mode) {
 
 void drv8301_set_current_amp_gain(int gain) {
     int reg = drv8301_read_reg(3);
-    reg &= ~(0x03 << 4);
+    reg &= ~(0x03 << 2);
 
     switch(gain) {
     case 10:
@@ -140,7 +140,7 @@ void drv8301_set_current_amp_gain(int gain) {
         break;
     default:
         //gain not supported
-        break;
+        return;
     }
 
     drv8301_write_reg(3, reg);

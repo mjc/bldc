@@ -144,7 +144,7 @@ void drv8320s_set_oc_mode(drv8301_oc_mode mode) {
  */
 unsigned long drv8320s_read_faults(void) {
 	unsigned long r0 = drv8320s_read_reg(0);
-	int r1 = drv8320s_read_reg(1);
+	unsigned long r1 = drv8320s_read_reg(1);
 	return r0 | (r1 << 16);
 }
 
@@ -157,98 +157,54 @@ void drv8320s_reset_faults(void) {
 	drv8320s_write_reg(2, reg);
 }
 
+typedef struct {
+	unsigned long mask;
+	const char *label;
+} drv8320s_fault_flag_t;
+
+static const drv8320s_fault_flag_t m_fault_flags[] = {
+	{ DRV8320S_FAULT_FET_LC_OC, " FETLC_OC |" },
+	{ DRV8320S_FAULT_FET_HC_OC, " FETHC_OC |" },
+	{ DRV8320S_FAULT_FET_LB_OC, " FETLB_OC |" },
+	{ DRV8320S_FAULT_FET_HB_OC, " FETHB_OC |" },
+	{ DRV8320S_FAULT_FET_LA_OC, " FETLA_OC |" },
+	{ DRV8320S_FAULT_FET_HA_OC, " FETHA_OC |" },
+	{ DRV8320S_FAULT_OTSD,      " OTSD |" },
+	{ DRV8320S_FAULT_UVLO,      " UVLO |" },
+	{ DRV8320S_FAULT_GDF,       " GDF |" },
+	{ DRV8320S_FAULT_VDS_OCP,   " VDS OCP |" },
+	{ DRV8320S_FAULT_FAULT,     " FAULT |" },
+	{ DRV8320S_FAULT_VGS_LC,    " FETLC VGS |" },
+	{ DRV8320S_FAULT_VGS_HC,    " FETHC VGS |" },
+	{ DRV8320S_FAULT_VGS_LB,    " FETLB VGS |" },
+	{ DRV8320S_FAULT_VGS_HB,    " FETHB VGS |" },
+	{ DRV8320S_FAULT_VGS_LA,    " FETLA VGS |" },
+	{ DRV8320S_FAULT_VGS_HA,    " FETHA VGS |" },
+	{ DRV8320S_FAULT_CPUV,      " CPU V |" },
+	{ DRV8320S_FAULT_OTW,       " OTW |" },
+	{ DRV8320S_FAULT_SC_OC,     " AMP C OC |" },
+	{ DRV8320S_FAULT_SB_OC,     " AMP B OC |" },
+	{ DRV8320S_FAULT_SA_OC,     " AMP A OC |" },
+};
+
 char* drv8320s_faults_to_string(unsigned long faults) {
 	if (faults == 0) {
 		strcpy(m_fault_print_buffer, "No DRV8320S faults");
 	} else {
-		strcpy(m_fault_print_buffer, "|");
+		size_t pos = 0;
+		m_fault_print_buffer[pos++] = '|';
+		m_fault_print_buffer[pos] = '\0';
 
-		if (faults & DRV8320S_FAULT_FET_LC_OC) {
-			strcat(m_fault_print_buffer, " FETLC_OC |");
-		}
-
-		if (faults & DRV8320S_FAULT_FET_HC_OC) {
-			strcat(m_fault_print_buffer, " FETHC_OC |");
-		}
-
-		if (faults & DRV8320S_FAULT_FET_LB_OC) {
-			strcat(m_fault_print_buffer, " FETLB_OC |");
-		}
-
-		if (faults & DRV8320S_FAULT_FET_HB_OC) {
-			strcat(m_fault_print_buffer, " FETHB_OC |");
-		}
-
-		if (faults & DRV8320S_FAULT_FET_LA_OC) {
-			strcat(m_fault_print_buffer, " FETLA_OC |");
-		}
-
-		if (faults & DRV8320S_FAULT_FET_HA_OC) {
-			strcat(m_fault_print_buffer, " FETHA_OC |");
-		}
-
-		if (faults & DRV8320S_FAULT_OTSD) {
-			strcat(m_fault_print_buffer, " OTSD |");
-		}
-
-		if (faults & DRV8320S_FAULT_UVLO) {
-			strcat(m_fault_print_buffer, " UVLO |");
-		}
-
-		if (faults & DRV8320S_FAULT_GDF) {
-			strcat(m_fault_print_buffer, " GDF |");
-		}
-
-		if (faults & DRV8320S_FAULT_VDS_OCP) {
-			strcat(m_fault_print_buffer, " VDS OCP |");
-		}
-
-		if (faults & DRV8320S_FAULT_FAULT) {
-			strcat(m_fault_print_buffer, " FAULT |");
-		}
-
-		if (faults & DRV8320S_FAULT_VGS_LC) {
-			strcat(m_fault_print_buffer, " FETLC VGS |");
-		}
-
-		if (faults & DRV8320S_FAULT_VGS_HC) {
-			strcat(m_fault_print_buffer, " FETHC VGS |");
-		}
-
-		if (faults & DRV8320S_FAULT_VGS_LB) {
-			strcat(m_fault_print_buffer, " FETLB VGS |");
-		}
-
-		if (faults & DRV8320S_FAULT_VGS_HB) {
-			strcat(m_fault_print_buffer, " FETHB VGS |");
-		}
-
-		if (faults & DRV8320S_FAULT_VGS_LA) {
-			strcat(m_fault_print_buffer, " FETLA VGS |");
-		}
-
-		if (faults & DRV8320S_FAULT_VGS_HA) {
-			strcat(m_fault_print_buffer, " FETHA VGS |");
-		}
-
-		if (faults & DRV8320S_FAULT_CPUV) {
-			strcat(m_fault_print_buffer, " CPU V |");
-		}
-
-		if (faults & DRV8320S_FAULT_OTW) {
-			strcat(m_fault_print_buffer, " OTW |");
-		}
-
-		if (faults & DRV8320S_FAULT_SC_OC) {
-			strcat(m_fault_print_buffer, " AMP C OC |");
-		}
-
-		if (faults & DRV8320S_FAULT_SB_OC) {
-			strcat(m_fault_print_buffer, " AMP B OC |");
-		}
-
-		if (faults & DRV8320S_FAULT_SA_OC) {
-			strcat(m_fault_print_buffer, " AMP A OC |");
+		for (size_t i = 0; i < sizeof(m_fault_flags) / sizeof(m_fault_flags[0]); i++) {
+			if (faults & m_fault_flags[i].mask) {
+				size_t len = strlen(m_fault_flags[i].label);
+				if (len > sizeof(m_fault_print_buffer) - 1 - pos) {
+					break;
+				}
+				memcpy(m_fault_print_buffer + pos, m_fault_flags[i].label, len);
+				pos += len;
+				m_fault_print_buffer[pos] = '\0';
+			}
 		}
 	}
 
