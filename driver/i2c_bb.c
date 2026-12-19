@@ -22,11 +22,16 @@
 
 // This is based on https://en.wikipedia.org/wiki/I%C2%B2C
 
+// Helpers
+static NOINLINE void i2c_write_pad(stm32_gpio_t *port, int pin, bool high) {
+	palWritePad(port, pin, (int)high);
+}
+
 // Macros
-#define SDA_LOW()				palClearPad(s->sda_gpio, s->sda_pin)
-#define SDA_HIGH()				palSetPad(s->sda_gpio, s->sda_pin)
-#define SCL_LOW()				palClearPad(s->scl_gpio, s->scl_pin)
-#define SCL_HIGH()				palSetPad(s->scl_gpio, s->scl_pin)
+#define SDA_LOW()				i2c_write_pad(s->sda_gpio, s->sda_pin, false)
+#define SDA_HIGH()				i2c_write_pad(s->sda_gpio, s->sda_pin, true)
+#define SCL_LOW()				i2c_write_pad(s->scl_gpio, s->scl_pin, false)
+#define SCL_HIGH()				i2c_write_pad(s->scl_gpio, s->scl_pin, true)
 #define READ_SDA()				palReadPad(s->sda_gpio, s->sda_pin)
 #define READ_SCL()				palReadPad(s->scl_gpio, s->scl_pin)
 
@@ -214,7 +219,7 @@ static void i2c_stop_cond(i2c_bb_state *s) {
 }
 
 static void i2c_write_bit(i2c_bb_state *s, bool bit) {
-	palWritePad(s->sda_gpio, s->sda_pin, (int)bit);
+	i2c_write_pad(s->sda_gpio, s->sda_pin, bit);
 
 	// SDA change propagation delay
 	i2c_delay(s);
