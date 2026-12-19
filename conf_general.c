@@ -493,27 +493,39 @@ CONF_TEXT2 void conf_general_read_app_configuration(app_configuration *conf) {
  * A pointer to the configuration that should be stored.
  */
 CONF_TEXT2 bool conf_general_store_app_configuration(app_configuration *conf) {
+	chMtxLock(&m_eeprom_mtx);
+
+	app_configuration *snap = mempools_alloc_appconf();
+	if (snap == NULL) {
+		chMtxUnlock(&m_eeprom_mtx);
+		return false;
+	}
+
+	*snap = *conf;
+
 	// Some hardware does not have USB and/or UART broken out. On that hardware we always boot with
 	// VESC CAN mode to make it harder to lock yourself out of the device.
 #ifdef HW_BOOT_VESC_CAN
-	CAN_MODE can_mode_before = conf->can_mode;
-	conf->can_mode = CAN_MODE_VESC;
+	snap->can_mode = CAN_MODE_VESC;
 #endif
 
-	conf->crc = app_calc_crc(conf);
+	snap->crc = app_calc_crc(snap);
 
-	bool is_ok = store_halfwords_transaction(EEPROM_BASE_APPCONF,
-			(const uint8_t *)conf, sizeof(app_configuration) / 2);
+	bool is_ok = store_halfwords_transaction_locked(EEPROM_BASE_APPCONF,
+			(const uint8_t *)snap, sizeof(app_configuration) / 2);
 
-#ifdef HW_BOOT_VESC_CAN
-	conf->can_mode = can_mode_before;
-#endif
+	uint8_t controller_id = snap->controller_id;
+	CAN_BAUD can_baud_rate = snap->can_baud_rate;
+
+	mempools_free_appconf(snap);
+	chMtxUnlock(&m_eeprom_mtx);
+
 	if (!is_ok) {
 		return false;
 	}
 
-	g_backup.can_id = conf->controller_id;
-	g_backup.can_baud = conf->can_baud_rate;
+	g_backup.can_id = controller_id;
+	g_backup.can_baud = can_baud_rate;
 	conf_general_store_backup_data();
 
 	return is_ok;
