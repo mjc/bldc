@@ -567,6 +567,7 @@ static void *worker_eeprom_sim(void *arg) {
 static void *worker_timeout_spam(void *arg) {
 	(void)arg;
 	while (!atomic_load(&g_stress_stop)) {
+		utils_sys_lock_cnt();
 		mc_interface_unlock();
 		mc_interface_select_motor_thread(1);
 		mc_interface_set_brake_current(15.0f);
@@ -575,6 +576,7 @@ static void *worker_timeout_spam(void *arg) {
 		mc_interface_set_brake_current(15.0f);
 #endif
 		mc_interface_ignore_input_both(20);
+		utils_sys_unlock_cnt();
 		usleep(50);
 	}
 	return NULL;
@@ -583,6 +585,7 @@ static void *worker_timeout_spam(void *arg) {
 static void *worker_drive_spam(void *arg) {
 	(void)arg;
 	while (!atomic_load(&g_stress_stop)) {
+		utils_sys_lock_cnt();
 		mc_interface_select_motor_thread(1);
 		mc_interface_set_current(12.0f);
 		mc_interface_set_duty(0.25f);
@@ -591,6 +594,7 @@ static void *worker_drive_spam(void *arg) {
 		mc_interface_set_current(12.0f);
 		mc_interface_set_duty(0.25f);
 #endif
+		utils_sys_unlock_cnt();
 		usleep(50);
 	}
 	return NULL;
