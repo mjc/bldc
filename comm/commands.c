@@ -332,53 +332,66 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 	case COMM_WRITE_NEW_APP_DATA_ALL_CAN_LZO:
 	case COMM_WRITE_NEW_APP_DATA_ALL_CAN:
-		if (packet_id == COMM_WRITE_NEW_APP_DATA_ALL_CAN_LZO) {
-			uint8_t *send_buffer_global = mempools_get_packet_buffer();
-			memcpy(send_buffer_global, data + 6, len - 6);
-			int32_t ind = 4;
-			lzo_uint decompressed_len = buffer_get_uint16(data, &ind);
-			lzo1x_decompress_safe(send_buffer_global, len - 6, data + 4, &decompressed_len, NULL);
-			mempools_free_packet_buffer(send_buffer_global);
-			len = decompressed_len + 4;
-		}
-
-		if (nrf_driver_ext_nrf_running()) {
-			nrf_driver_pause(2000);
-		}
-
-		data[-1] = COMM_WRITE_NEW_APP_DATA;
-
-		comm_can_send_buffer(255, data - 1, len + 1, 2);
-		/* Falls through. */
-		/* no break */
 	case COMM_WRITE_NEW_APP_DATA_LZO:
 	case COMM_WRITE_NEW_APP_DATA: {
-		if (packet_id == COMM_WRITE_NEW_APP_DATA_LZO) {
-			uint8_t *send_buffer_global = mempools_get_packet_buffer();
-			memcpy(send_buffer_global, data + 6, len - 6);
-			int32_t ind = 4;
-			lzo_uint decompressed_len = buffer_get_uint16(data, &ind);
-			lzo1x_decompress_safe(send_buffer_global, len - 6, data + 4, &decompressed_len, NULL);
-			mempools_free_packet_buffer(send_buffer_global);
-			len = decompressed_len + 4;
+		uint8_t send_buffer[6] = {COMM_WRITE_NEW_APP_DATA, 0};
+
+		if (len >= 4U && len < PACKET_MAX_PL_LEN) {
+			int32_t ind = 0;
+			uint32_t new_app_offset = buffer_get_uint32(data, &ind);
+			memcpy(send_buffer + 2, data, 4);
+
+			uint8_t *lzo_buf = NULL;
+			uint8_t *payload = data + 4;
+			unsigned int payload_len = len - 4U;
+			bool ok = true;
+
+			if (packet_id == COMM_WRITE_NEW_APP_DATA_ALL_CAN_LZO ||
+					packet_id == COMM_WRITE_NEW_APP_DATA_LZO) {
+				ok = false;
+				if (len >= 6U) {
+					lzo_uint expected_len = buffer_get_uint16(data, &ind);
+					lzo_uint out_len = expected_len;
+					if (expected_len <= (PACKET_MAX_PL_LEN - 5U)) {
+						lzo_buf = mempools_get_packet_buffer();
+						if (lzo1x_decompress_safe(data + 6, len - 6U,
+								lzo_buf + 5, &out_len, NULL) == LZO_E_OK &&
+								out_len == expected_len) {
+							payload = lzo_buf + 5;
+							payload_len = out_len;
+							ok = true;
+						}
+					}
+				}
+			}
+
+			if (ok) {
+				if (nrf_driver_ext_nrf_running()) {
+					nrf_driver_pause(2000);
+				}
+
+				if (packet_id == COMM_WRITE_NEW_APP_DATA_ALL_CAN_LZO ||
+						packet_id == COMM_WRITE_NEW_APP_DATA_ALL_CAN) {
+					uint8_t *can_buf = payload - 5;
+					can_buf[0] = COMM_WRITE_NEW_APP_DATA;
+					if (lzo_buf) {
+						memcpy(can_buf + 1, data, 4);
+					}
+					comm_can_send_buffer(255, can_buf, payload_len + 5U, 2);
+				}
+
+				uint16_t flash_res = flash_helper_write_new_app_data(
+						new_app_offset, payload, payload_len);
+				send_buffer[1] = flash_res == FLASH_COMPLETE ? 1 : 0;
+				SHUTDOWN_RESET();
+			}
+
+			if (lzo_buf) {
+				mempools_free_packet_buffer(lzo_buf);
+			}
 		}
 
-		int32_t ind = 0;
-		uint32_t new_app_offset = buffer_get_uint32(data, &ind);
-
-		if (nrf_driver_ext_nrf_running()) {
-			nrf_driver_pause(2000);
-		}
-		uint16_t flash_res = flash_helper_write_new_app_data(new_app_offset, data + ind, len - ind);
-
-		SHUTDOWN_RESET();
-
-		ind = 0;
-		uint8_t send_buffer[50];
-		send_buffer[ind++] = COMM_WRITE_NEW_APP_DATA;
-		send_buffer[ind++] = flash_res == FLASH_COMPLETE ? 1 : 0;
-		buffer_append_uint32(send_buffer, new_app_offset, &ind);
-		reply_func(send_buffer, ind);
+		reply_func(send_buffer, 6);
 	} break;
 
 	case COMM_GET_VALUES:
