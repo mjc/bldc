@@ -22,7 +22,9 @@
 #include "ch.h"
 
 #define ICM20948_I2C_ADDR1	0x68
+#define ICM20948_I2C_ADDR2	0x69
 
+static bool m_is_spi;
 static bool m_configured;
 
 static bool read_reg(imu_device_t *dev, uint8_t reg, uint8_t *rx, size_t len) {
@@ -40,15 +42,23 @@ static bool reset_init_icm(imu_device_t *dev) {
 
 	chThdSleep(1);
 
-	// Set clock source to auto
+	// Set clock source to auto and clear SLEEP before accessing Bank 2.
 	bool ok =
 		write_reg(dev, ICM20948_BANK_SEL, 0 << 4) &&
-		write_reg(dev, ICM20948_PWR_MGMT_1, 1) &&
-		// Set accelerometer to +-16 G and disable lp filter
-		write_reg(dev, ICM20948_BANK_SEL, 2 << 4) &&
-		write_reg(dev, ICM20948_ACCEL_CONFIG, 0b00000110) &&
-		// Set gyro to +-2000 dps and disable lp filter
-		write_reg(dev, ICM20948_GYRO_CONFIG_1, 0b00000110);
+		(!m_is_spi || write_reg(dev, ICM20948_USER_CTRL, ICM20948_USER_CTRL_I2C_IF_DIS)) &&
+		write_reg(dev, ICM20948_PWR_MGMT_1, 1);
+
+	if (ok) {
+		// Wait at least 100 us after clearing SLEEP before Bank 2 writes.
+		// At 10 kHz systick, chThdSleep(1) can wake in (0, 100] us.
+		chThdSleep(2);
+		ok =
+			// Set accelerometer to +-16 G and disable lp filter
+			write_reg(dev, ICM20948_BANK_SEL, 2 << 4) &&
+			write_reg(dev, ICM20948_ACCEL_CONFIG, 0b00000110) &&
+			// Set gyro to +-2000 dps and disable lp filter
+			write_reg(dev, ICM20948_GYRO_CONFIG_1, 0b00000110);
+	}
 
 	// Always attempt to restore Bank 0 even if an earlier Bank 2 write failed,
 	// so the sensor is not left on Bank 2.
@@ -63,8 +73,28 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	(void)filter;
 	(void)use_mag;
 
-	dev->dev_addr = ICM20948_I2C_ADDR1;
-	return reset_init_icm(dev);
+	m_configured = false;
+
+	dev->dev_addr = m_is_spi ? 0 : ICM20948_I2C_ADDR1;
+	reset_init_icm(dev);
+
+	uint8_t who = 0;
+	if (!read_reg(dev, ICM20948_WHO_AM_I, &who, 1) || who != ICM20948_WHO_AM_I_VAL) {
+		if (!m_is_spi) {
+			dev->dev_addr = ICM20948_I2C_ADDR2;
+			reset_init_icm(dev);
+			who = 0;
+			if (!read_reg(dev, ICM20948_WHO_AM_I, &who, 1) || who != ICM20948_WHO_AM_I_VAL) {
+				m_configured = false;
+				return false;
+			}
+		} else {
+			m_configured = false;
+			return false;
+		}
+	}
+
+	return true;
 }
 
 static bool read_sample(imu_device_t *dev, float accel[3], float gyro[3], float mag[3]) {
@@ -106,6 +136,7 @@ static const imu_device_interface_t icm20948_interface = {
 	.on_read_fail = on_read_fail,
 };
 
-imu_device_t icm20948_device(transport_t *transport) {
+imu_device_t icm20948_device(transport_t *transport, bool is_spi) {
+	m_is_spi = is_spi;
 	return (imu_device_t){ .interface = &icm20948_interface, .transport = transport };
 }
