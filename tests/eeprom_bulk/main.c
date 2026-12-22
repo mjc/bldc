@@ -247,7 +247,7 @@ void timeout_flash_unlock(int ignore_ms) {
 	assert_sole_owner();
 	assert(mock.flash_locked);
 	assert(mock.flash_unlocked);
-	assert(ignore_ms == 100);
+	assert(ignore_ms == 100 || ignore_ms == 5000);
 	mock.last_unlock_ignore_ms = ignore_ms;
 	mock.flash_unlocked = false;
 	mock.timeout_unlock_calls++;
@@ -387,6 +387,73 @@ unsigned mc_interface_calc_crc(mc_configuration *conf, bool is_motor_2) {
 	(void)conf;
 	(void)is_motor_2;
 	return 0x5678U;
+}
+
+#ifdef HW_HAS_DUAL_MOTORS
+static mc_configuration mock_mcconf_pool;
+static bool mock_mcconf_pool_in_use = false;
+
+mc_configuration *mempools_alloc_mcconf(void) {
+	assert(!mock_mcconf_pool_in_use);
+	mock_mcconf_pool_in_use = true;
+	return &mock_mcconf_pool;
+}
+
+void mempools_free_mcconf(mc_configuration *conf) {
+	assert(conf == &mock_mcconf_pool);
+	mock_mcconf_pool_in_use = false;
+}
+
+void confgenerator_set_defaults_mcconf(mc_configuration *conf) {
+	memset(conf, 0, sizeof(*conf));
+}
+
+void terminal_add_fault_data(fault_data *data) {
+	(void)data;
+}
+
+static void test_dual_motor_stored_f_zv_mirroring(void) {
+	mock_reset();
+	mc_configuration m0, m1, rb0, rb1;
+	memset(&m0, 0, sizeof(m0));
+	memset(&m1, 0, sizeof(m1));
+	m0.foc_f_zv = 20000.0f;
+	m1.foc_f_zv = 20000.0f;
+	m0.l_current_max = 50.0f;
+	m1.l_current_max = 80.0f;
+
+	assert(conf_general_store_mc_configuration(&m0, false));
+	assert(conf_general_store_mc_configuration(&m1, true));
+	assert(!mock_mcconf_pool_in_use);
+
+	// Updating motor 1's PWM frequency must mirror foc_f_zv to motor 2 while
+	// preserving motor 2's l_current_max.
+	m0.foc_f_zv = 30000.0f;
+	assert(conf_general_store_mc_configuration(&m0, false));
+	assert(!mock_mcconf_pool_in_use);
+
+	conf_general_read_mc_configuration(&rb0, false);
+	conf_general_read_mc_configuration(&rb1, true);
+	assert(rb0.foc_f_zv == 30000.0f && rb0.l_current_max == 50.0f);
+	assert(rb1.foc_f_zv == 30000.0f && rb1.l_current_max == 80.0f);
+}
+#endif
+
+static void test_store_appconf_failure_preserves_backup(void) {
+	mock_reset();
+	g_backup.can_id = 42U;
+	g_backup.can_baud = CAN_BAUD_500K;
+
+	app_configuration app;
+	memset(&app, 0, sizeof(app));
+	app.controller_id = 99U;
+	app.can_baud_rate = CAN_BAUD_1M;
+
+	mock.fail_write_call_index = 1;
+	mock.fail_write_status = FLASH_ERROR_PROGRAM;
+	assert(!conf_general_store_app_configuration(&app));
+	assert(g_backup.can_id == 42U);
+	assert(g_backup.can_baud == CAN_BAUD_500K);
 }
 
 // Bridges for test_c_if_abi.c without cross-TU eeprom_var union pointer aliasing
@@ -805,7 +872,7 @@ static void test_native_lib_capability_fallback(void) {
 		raw[i] = make_pattern(i + 50U).as_u32;
 	}
 
-	// Unmodified 7.00 VESC_IF (store_eeprom_vars == NULL) -> fallback to per-var store
+	// Legacy VESC_IF without bulk store (store_eeprom_vars == NULL) -> fallback to per-var store
 	mock_reset();
 	assert(test_c_if_native_capability_store(false, raw, 30, 8));
 	assert(mock.timeout_lock_calls == 8);
@@ -1113,6 +1180,10 @@ int main(void) {
 	test_native_lib_capability_fallback();
 	test_concurrent_maintenance_serialization();
 	test_dcache_and_backup_staging();
+	test_store_appconf_failure_preserves_backup();
+#ifdef HW_HAS_DUAL_MOTORS
+	test_dual_motor_stored_f_zv_mirroring();
+#endif
 
 	printf("All eeprom_bulk tests passed (vesc_c_if size=%zu B, store_eeprom_vars offset=%zu).\n",
 			test_c_if_size(), test_c_if_store_eeprom_vars_offset());

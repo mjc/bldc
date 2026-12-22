@@ -1,4 +1,5 @@
 TARGET = test_eeprom_bulk
+TARGET_DUAL = test_eeprom_bulk_dual
 CC = gcc
 TOP = ../..
 
@@ -24,7 +25,7 @@ DEPS = $(OBJS:.o=.d)
 
 .PHONY: default all clean run
 
-default: $(TARGET)
+default: $(TARGET) $(TARGET_DUAL)
 all: default
 
 %.o: %.c
@@ -33,13 +34,26 @@ all: default
 %.o: $(TOP)/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
+%_dual.o: %.c
+	$(CC) $(CFLAGS) -DHW_HAS_DUAL_MOTORS -c $< -o $@
+
+%_dual.o: $(TOP)/%.c
+	$(CC) $(CFLAGS) -DHW_HAS_DUAL_MOTORS -c $< -o $@
+
+DUAL_OBJS = $(OBJS:.o=_dual.o)
+DUAL_DEPS = $(DUAL_OBJS:.o=.d)
+
 $(TARGET): $(OBJS)
 	$(CC) $(OBJS) $(LDFLAGS) $(LIBS) -o $@
 
-run: $(TARGET)
+$(TARGET_DUAL): $(DUAL_OBJS)
+	$(CC) $(DUAL_OBJS) $(LDFLAGS) $(LIBS) -o $@
+
+run: $(TARGET) $(TARGET_DUAL)
 	./$(TARGET)
+	./$(TARGET_DUAL)
 
 clean:
-	rm -rf $(OBJS) $(DEPS) $(TARGET) $(TARGET).dSYM
+	rm -rf $(OBJS) $(DEPS) $(DUAL_OBJS) $(DUAL_DEPS) $(TARGET) $(TARGET_DUAL) $(TARGET).dSYM $(TARGET_DUAL).dSYM
 
--include $(DEPS)
+-include $(DEPS) $(DUAL_DEPS)

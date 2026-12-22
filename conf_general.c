@@ -516,6 +516,10 @@ CONF_TEXT2 bool conf_general_store_app_configuration(app_configuration *conf) {
 	// flash_mtx is released before conf_general_store_backup_data() acquires it.
 	eeprom_unlock();
 
+	if (!is_ok) {
+		return false;
+	}
+
 	g_backup.can_id = conf->controller_id;
 	g_backup.can_baud = conf->can_baud_rate;
 	conf_general_store_backup_data();
