@@ -10,13 +10,7 @@ CFLAGS += -I. -I$(TOP) -I$(TOP)/driver -I$(TOP)/motor -I$(TOP)/util
 CFLAGS += -I$(TOP)/comm -I$(TOP)/encoder -I$(TOP)/applications
 CFLAGS += -I$(TOP)/imu -I$(TOP)/lispBM -I$(TOP)/lispBM/c_libs
 
-ifeq ($(shell uname -s),Darwin)
-GC_LDFLAGS = -Wl,-dead_strip
-else
-GC_LDFLAGS = -Wl,--gc-sections
-endif
-
-LDFLAGS = -pthread -fsanitize=address,undefined $(GC_LDFLAGS)
+LDFLAGS = -pthread -fsanitize=address,undefined -Wl,--gc-sections
 LIBS = -lm
 
 SRCS = main.c test_c_if_abi.c $(TOP)/conf_general.c
@@ -54,6 +48,6 @@ run: $(TARGET) $(TARGET_DUAL)
 	./$(TARGET_DUAL)
 
 clean:
-	rm -rf $(OBJS) $(DEPS) $(DUAL_OBJS) $(DUAL_DEPS) $(TARGET) $(TARGET_DUAL) $(TARGET).dSYM $(TARGET_DUAL).dSYM
+	rm -f $(OBJS) $(DEPS) $(DUAL_OBJS) $(DUAL_DEPS) $(TARGET) $(TARGET_DUAL)
 
 -include $(DEPS) $(DUAL_DEPS)
