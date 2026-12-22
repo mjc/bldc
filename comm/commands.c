@@ -28,7 +28,6 @@
 #include "buffer.h"
 #include "terminal.h"
 #include "hw.h"
-#include "mcpwm.h"
 #include "mcpwm_foc.h"
 #include "app.h"
 #include "timeout.h"
@@ -43,9 +42,6 @@
 #include "confgenerator.h"
 #include "imu.h"
 #include "shutdown.h"
-#if HAS_BLACKMAGIC
-#include "bm_if.h"
-#endif
 #include "minilzo.h"
 #include "mempools.h"
 #include "bms.h"
@@ -53,10 +49,12 @@
 #include "crc.h"
 #ifdef USE_LISPBM
 #include "lispif.h"
+#include "lbm_bc_format.h"
 #endif
 #include "main.h"
 #include "conf_custom.h"
 #include "comm_usb.h"
+#include "hfi_foc.h"
 
 #include <math.h>
 #include <string.h>
@@ -68,14 +66,14 @@
 
 // Threads
 static THD_FUNCTION(blocking_thread, arg);
-static THD_WORKING_AREA(blocking_thread_wa, 3000);
+__attribute__((section(".ram4"))) static THD_WORKING_AREA(blocking_thread_wa, 3000);
 static thread_t *blocking_tp;
 
 // Private variables
 static char print_buffer[PRINT_BUFFER_SIZE];
-static uint8_t blocking_thread_cmd_buffer[PACKET_MAX_PL_LEN];
+static uint8_t blocking_thread_cmd_buffer[PACKET_MAX_PL_LEN + 1];
 static volatile unsigned int blocking_thread_cmd_len = 0;
-static volatile bool is_blocking = false;
+static volatile bool is_blocking = true;
 static volatile int blocking_thread_motor = 1;
 static void(* volatile send_func)(unsigned char *data, unsigned int len) = 0;
 static void(* volatile send_func_blocking)(unsigned char *data, unsigned int len) = 0;
@@ -83,6 +81,8 @@ static void(* volatile send_func_nrf)(unsigned char *data, unsigned int len) = 0
 static void(* volatile send_func_can_fwd)(unsigned char *data, unsigned int len) = 0;
 static void(* volatile appdata_func)(unsigned char *data, unsigned int len) = 0;
 static void(* volatile hwdata_func)(unsigned char *data, unsigned int len) = 0;
+static void(* volatile command_func)(unsigned char *data, unsigned int len,
+		void(*reply_func)(unsigned char *data, unsigned int len)) = 0;
 static disp_pos_mode display_position_mode;
 static mutex_t print_mutex;
 static mutex_t terminal_mutex;
@@ -230,7 +230,7 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 	switch (packet_id) {
 	case COMM_FW_VERSION: {
 		int32_t ind = 0;
-		uint8_t send_buffer[65];
+		uint8_t send_buffer[80];
 		send_buffer[ind++] = COMM_FW_VERSION;
 		send_buffer[ind++] = FW_VERSION_MAJOR;
 		send_buffer[ind++] = FW_VERSION_MINOR;
@@ -289,6 +289,7 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		ind += strlen(FW_NAME) + 1;
 
 		buffer_append_uint32(send_buffer, main_calc_hw_crc(), &ind);
+		send_buffer[ind++] = LBM_BC_FORMAT_VERSION;
 
 		fw_version_sent_cnt++;
 
@@ -521,15 +522,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 	case COMM_SET_DETECT: {
 		int32_t ind = 0;
 		display_position_mode = data[ind++];
-
-		if (mc_interface_get_configuration()->motor_type == MOTOR_TYPE_BLDC) {
-			if (display_position_mode == DISP_POS_MODE_NONE) {
-				mc_interface_release_motor();
-			} else if (display_position_mode == DISP_POS_MODE_INDUCTANCE) {
-				mcpwm_set_detect();
-				timeout_reset();
-			}
-		}
 	} break;
 
 	case COMM_SET_SERVO_POS: {
@@ -547,9 +539,7 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 			utils_truncate_number(&mcconf->l_current_max_scale , 0.0, 1.0);
 			utils_truncate_number(&mcconf->l_current_min_scale , 0.0, 1.0);
 
-#if defined(HW_HAS_DUAL_MOTORS) & !defined(HW_SET_SINGLE_MOTOR)
-			mcconf->motor_type = MOTOR_TYPE_FOC;
-#endif
+			mc_interface_sanitize_configuration(mcconf);
 
 			mcconf->lo_current_max = mcconf->l_current_max * mcconf->l_current_max_scale;
 			mcconf->lo_current_min = mcconf->l_current_min * mcconf->l_current_min_scale;
@@ -572,7 +562,33 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 			}
 
 			commands_apply_mcconf_hw_limits(mcconf);
-			conf_general_store_mc_configuration(mcconf, mc_interface_get_motor_thread() == 2);
+			// An unusable HFI setup would leave a motor that does not start.
+			if (!hfi_foc_config_ok(mcconf, FAC_CURRENT)) {
+				commands_printf("Not written: LC-HFI needs FOC, V0 sampling at 20 to %d kHz, "
+						"detected motor parameters, a valid fit and enough drive current for the probe",
+						HFI_FOC_MAX_KHZ);
+				mempools_free_mcconf(mcconf);
+				break;
+			}
+#ifdef HW_HAS_DUAL_MOTORS
+			// Both motors share the PWM timer, so the other motor gets this rate too.
+			int motor_this = mc_interface_get_motor_thread();
+			mc_interface_select_motor_thread(motor_this == 2 ? 1 : 2);
+			const volatile mc_configuration *other = mc_interface_get_configuration();
+			mc_interface_select_motor_thread(motor_this);
+			if (other->foc_sensor_mode == FOC_SENSOR_MODE_LC_HFI &&
+					mcconf->foc_f_zv != other->foc_f_zv &&
+					!hfi_foc_supported(other, mcconf->foc_f_zv)) {
+				commands_printf("Not written: LC-HFI on the other motor cannot use this PWM frequency");
+				mempools_free_mcconf(mcconf);
+				break;
+			}
+#endif
+			if (!conf_general_store_mc_configuration(mcconf, mc_interface_get_motor_thread() == 2)) {
+				commands_printf("Not written: could not store the motor configuration");
+				mempools_free_mcconf(mcconf);
+				break;
+			}
 			mc_interface_set_configuration(mcconf);
 			chThdSleepMilliseconds(200);
 
@@ -672,24 +688,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		commands_send_appconf(packet_id, appconf, reply_func);
 
 		mempools_free_appconf(appconf);
-	} break;
-
-	case COMM_SAMPLE_PRINT: {
-		uint16_t sample_len;
-		uint8_t decimation;
-		debug_sampling_mode mode;
-
-		int32_t ind = 0;
-		mode = data[ind++];
-		sample_len = buffer_get_uint16(data, &ind);
-		decimation = data[ind++];
-
-		bool raw = false;
-		if (len > (uint32_t)ind) {
-			raw = data[ind++];
-		}
-
-		mc_interface_sample_print_data(mode, sample_len, decimation, raw, send_func);
 	} break;
 
 	case COMM_REBOOT:
@@ -1504,7 +1502,7 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 		if (adc_5_8) {
 			send_buffer[ind++] = 2;
-			buffer_append_float32_auto(send_buffer, UTILS_AGE_S(adc_1_4->rx_time), &ind);
+			buffer_append_float32_auto(send_buffer, UTILS_AGE_S(adc_5_8->rx_time), &ind);
 			buffer_append_float16(send_buffer, adc_5_8->adc_voltages[0], 1e2, &ind);
 			buffer_append_float16(send_buffer, adc_5_8->adc_voltages[1], 1e2, &ind);
 			buffer_append_float16(send_buffer, adc_5_8->adc_voltages[2], 1e2, &ind);
@@ -1513,7 +1511,7 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 		if (digital_in) {
 			send_buffer[ind++] = 3;
-			buffer_append_float32_auto(send_buffer, UTILS_AGE_S(adc_1_4->rx_time), &ind);
+			buffer_append_float32_auto(send_buffer, UTILS_AGE_S(digital_in->rx_time), &ind);
 			buffer_append_uint32(send_buffer, (digital_in->inputs >> 32) & 0xFFFFFFFF, &ind);
 			buffer_append_uint32(send_buffer, (digital_in->inputs >> 0) & 0xFFFFFFFF, &ind);
 		}
@@ -1648,7 +1646,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 			size_t str_len = strlen(str);
 			if (str_len > max_len) {
 				str_len = max_len;
-				return;
 			}
 			
 			memcpy(&buffer[*index], str, str_len);
@@ -1689,9 +1686,7 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 	// own thread. If other blocking commands come before the previous one has
 	// finished, they are discarded.
 	case COMM_TERMINAL_CMD:
-	case COMM_DETECT_MOTOR_PARAM:
 	case COMM_DETECT_MOTOR_R_L:
-	case COMM_DETECT_MOTOR_FLUX_LINKAGE:
 	case COMM_DETECT_ENCODER:
 	case COMM_DETECT_HALL_FOC:
 	case COMM_DETECT_MOTOR_FLUX_LINKAGE_OPENLOOP:
@@ -1708,18 +1703,29 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 	case COMM_BM_MEM_READ:
 	case COMM_GET_IMU_CALIBRATION:
 	case COMM_BM_MEM_WRITE:
-	case COMM_CAN_UPDATE_BAUD_ALL:
-		if (!is_blocking) {
+	case COMM_CAN_UPDATE_BAUD_ALL: {
+		if (len >= PACKET_MAX_PL_LEN) {
+			break;
+		}
+		// USB and CAN can arrive together. Claim the one slot before
+		// copying a packet.
+		chSysLock();
+		bool busy = is_blocking;
+		is_blocking = true;
+		chSysUnlock();
+		if (!busy) {
 			memcpy(blocking_thread_cmd_buffer, data - 1, len + 1);
 			blocking_thread_cmd_len = len + 1;
-			is_blocking = true;
 			blocking_thread_motor = mc_interface_get_motor_thread();
 			send_func_blocking = reply_func;
 			chEvtSignal(blocking_tp, (eventmask_t)1);
 		}
-		break;
+	} break;
 
 	default:
+		if (command_func) {
+			command_func(data - 1, len + 1, reply_func);
+		}
 		break;
 	}
 }
@@ -1755,7 +1761,7 @@ int commands_printf_lisp(const char* format, ...) {
 
 	print_buffer[0] = COMM_LISP_PRINT;
 	int offset = 1;
-	size_t prefix_len = sprintf(print_buffer + offset, lispif_print_prefix(), "%s");
+	size_t prefix_len = sprintf(print_buffer + offset, "%s", lispif_print_prefix());
 	offset += prefix_len;
 
 	len = vsnprintf(
@@ -1865,7 +1871,24 @@ void commands_set_hw_data_handler(void(*func)(unsigned char *data, unsigned int 
 	hwdata_func = func;
 }
 
+// Packages handle the commands that the firmware does not, such as COMM_SAMPLE_PRINT
+bool commands_set_command_handler(void(*func)(unsigned char *data, unsigned int len,
+		void(*reply_func)(unsigned char *data, unsigned int len))) {
+	if (utils_is_func_valid(func)) {
+		command_func = func;
+		return true;
+	} else {
+		command_func = 0;
+	}
+
+	return false;
+}
+
 void commands_send_app_data(unsigned char *data, unsigned int len) {
+	if (len > (PACKET_MAX_PL_LEN - 1)) {
+		len = PACKET_MAX_PL_LEN - 1;
+	}
+
 	int32_t index = 0;
 	uint8_t *send_buffer_global = mempools_get_packet_buffer();
 	send_buffer_global[index++] = COMM_CUSTOM_APP_DATA;
@@ -1955,7 +1978,7 @@ void commands_apply_mcconf_hw_limits(mc_configuration *mcconf) {
 	utils_truncate_number(&mcconf->l_current_max_scale, 0.0, 1.0);
 	utils_truncate_number(&mcconf->l_current_min_scale, 0.0, 1.0);
 	utils_truncate_number(&mcconf->l_erpm_start, 0.0, 1.0);
-	utils_truncate_number(&mcconf->foc_overmod_factor, 1.0, 1.5);
+	utils_truncate_number(&mcconf->foc_overmod_factor, 1.0, HW_LIM_FOC_OVERMOD);
 
 	float ctrl_loop_freq = 0.0;
 
@@ -2123,43 +2146,18 @@ static THD_FUNCTION(blocking_thread, arg) {
 		unsigned int len = blocking_thread_cmd_len;
 
 		COMM_PACKET_ID packet_id;
-		static uint8_t send_buffer[512];
+		// Reuse the command buffer for the reply: is_blocking holds off new
+		// requests until the loop restarts, and every case finishes reading
+		// data before writing send_buffer.
+		_Static_assert(sizeof(blocking_thread_cmd_buffer) >= 512,
+				"blocking_thread_cmd_buffer must fit blocking replies");
+		uint8_t *send_buffer = blocking_thread_cmd_buffer;
 
 		packet_id = data[0];
 		data++;
 		len--;
 
 		switch (packet_id) {
-		case COMM_DETECT_MOTOR_PARAM: {
-			int32_t ind = 0;
-			float detect_current = buffer_get_float32(data, 1e3, &ind);
-			float detect_min_rpm = buffer_get_float32(data, 1e3, &ind);
-			float detect_low_duty = buffer_get_float32(data, 1e3, &ind);
-			float detect_cycle_int_limit;
-			float detect_coupling_k;
-			int8_t detect_hall_table[8];
-			int detect_hall_res;
-
-			if (!conf_general_detect_motor_param(detect_current, detect_min_rpm,
-												 detect_low_duty, &detect_cycle_int_limit, &detect_coupling_k,
-												 detect_hall_table, &detect_hall_res)) {
-				detect_cycle_int_limit = 0.0;
-				detect_coupling_k = 0.0;
-			}
-
-			ind = 0;
-			send_buffer[ind++] = COMM_DETECT_MOTOR_PARAM;
-			buffer_append_int32(send_buffer, (int32_t)(detect_cycle_int_limit * 1000.0), &ind);
-			buffer_append_int32(send_buffer, (int32_t)(detect_coupling_k * 1000.0), &ind);
-			memcpy(send_buffer + ind, detect_hall_table, 8);
-			ind += 8;
-			send_buffer[ind++] = detect_hall_res;
-
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
-		} break;
-
 		case COMM_DETECT_MOTOR_R_L: {
 			mc_configuration *mcconf = mempools_alloc_mcconf();
 			*mcconf = *mc_interface_get_configuration();
@@ -2197,28 +2195,6 @@ static THD_FUNCTION(blocking_thread, arg) {
 
 			mempools_free_mcconf(mcconf);
 			mempools_free_mcconf(mcconf_old);
-		} break;
-
-		case COMM_DETECT_MOTOR_FLUX_LINKAGE: {
-			int32_t ind = 0;
-			float current = buffer_get_float32(data, 1e3, &ind);
-			float min_rpm = buffer_get_float32(data, 1e3, &ind);
-			float duty = buffer_get_float32(data, 1e3, &ind);
-			float resistance = buffer_get_float32(data, 1e6, &ind);
-
-			float linkage;
-			bool res = conf_general_measure_flux_linkage(current, duty, min_rpm, resistance, &linkage);
-
-			if (!res) {
-				linkage = 0.0;
-			}
-
-			ind = 0;
-			send_buffer[ind++] = COMM_DETECT_MOTOR_FLUX_LINKAGE;
-			buffer_append_float32(send_buffer, linkage, 1e7, &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
 		} break;
 
 		case COMM_DETECT_ENCODER: {
@@ -2306,9 +2282,9 @@ static THD_FUNCTION(blocking_thread, arg) {
 			} else {
 				int32_t ind = 0;
 				send_buffer[ind++] = COMM_DETECT_HALL_FOC;
-				memset(send_buffer, 255, 8);
+				memset(send_buffer + ind, 255, 8);
 				ind += 8;
-				send_buffer[ind++] = 0;
+				send_buffer[ind++] = 1;
 				if (send_func_blocking) {
 					send_func_blocking(send_buffer, ind);
 				}
@@ -2405,137 +2381,6 @@ static THD_FUNCTION(blocking_thread, arg) {
 			}
 		} break;
 
-#if HAS_BLACKMAGIC
-		case COMM_BM_CONNECT: {
-			int32_t ind = 0;
-			send_buffer[ind++] = packet_id;
-			buffer_append_int16(send_buffer, bm_connect(), &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
-		} break;
-
-		case COMM_BM_ERASE_FLASH_ALL: {
-			int32_t ind = 0;
-			send_buffer[ind++] = packet_id;
-			buffer_append_int16(send_buffer, bm_erase_flash_all(), &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
-		} break;
-
-		case COMM_BM_WRITE_FLASH_LZO:
-		case COMM_BM_WRITE_FLASH: {
-			if (packet_id == COMM_BM_WRITE_FLASH_LZO) {
-				memcpy(send_buffer, data + 6, len - 6);
-				int32_t ind = 4;
-				lzo_uint decompressed_len = buffer_get_uint16(data, &ind);
-				lzo1x_decompress_safe(send_buffer, len - 6, data + 4, &decompressed_len, NULL);
-				len = decompressed_len + 4;
-			}
-
-			int32_t ind = 0;
-			uint32_t addr = buffer_get_uint32(data, &ind);
-
-			int res = bm_write_flash(addr, data + ind, len - ind);
-
-			ind = 0;
-			send_buffer[ind++] = packet_id;
-			buffer_append_int16(send_buffer, res, &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
-		} break;
-
-		case COMM_BM_REBOOT: {
-			int32_t ind = 0;
-			send_buffer[ind++] = packet_id;
-			buffer_append_int16(send_buffer, bm_reboot(), &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
-		} break;
-
-		case COMM_BM_HALT_REQ: {
-			bm_halt_req();
-
-			int32_t ind = 0;
-			send_buffer[ind++] = packet_id;
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
-		} break;
-
-		case COMM_BM_DISCONNECT: {
-			bm_disconnect();
-			bm_leave_nrf_debug_mode();
-
-			int32_t ind = 0;
-			send_buffer[ind++] = packet_id;
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
-		} break;
-
-		case COMM_BM_MAP_PINS_DEFAULT: {
-			bm_default_swd_pins();
-			int32_t ind = 0;
-			send_buffer[ind++] = packet_id;
-			buffer_append_int16(send_buffer, 1, &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
-		} break;
-
-		case COMM_BM_MAP_PINS_NRF5X: {
-			int32_t ind = 0;
-			send_buffer[ind++] = packet_id;
-
-#ifdef NRF5x_SWDIO_GPIO
-			buffer_append_int16(send_buffer, 1, &ind);
-			bm_change_swd_pins(NRF5x_SWDIO_GPIO, NRF5x_SWDIO_PIN,
-					NRF5x_SWCLK_GPIO, NRF5x_SWCLK_PIN);
-#else
-			buffer_append_int16(send_buffer, 0, &ind);
-#endif
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
-		} break;
-
-		case COMM_BM_MEM_READ: {
-			int32_t ind = 0;
-			uint32_t addr = buffer_get_uint32(data, &ind);
-			uint16_t read_len = buffer_get_uint16(data, &ind);
-
-			if (read_len > sizeof(send_buffer) - 3) {
-				read_len = sizeof(send_buffer) - 3;
-			}
-
-			int res = bm_mem_read(addr, send_buffer + 3, read_len);
-
-			ind = 0;
-			send_buffer[ind++] = packet_id;
-			buffer_append_int16(send_buffer, res, &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind + read_len);
-			}
-		} break;
-
-		case COMM_BM_MEM_WRITE: {
-			int32_t ind = 0;
-			uint32_t addr = buffer_get_uint32(data, &ind);
-
-			int res = bm_mem_write(addr, data + ind, len - ind);
-
-			ind = 0;
-			send_buffer[ind++] = packet_id;
-			buffer_append_int16(send_buffer, res, &ind);
-			if (send_func_blocking) {
-				send_func_blocking(send_buffer, ind);
-			}
-		} break;
-#endif
 		case COMM_GET_IMU_CALIBRATION: {
 			int32_t ind = 0;
 			float yaw = buffer_get_float32(data, 1e3, &ind);
