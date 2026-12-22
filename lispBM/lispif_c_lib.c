@@ -28,7 +28,11 @@
 #include "comm_can.h"
 #include "lispif.h"
 #include "lispbm.h"
+#include "lbm_bc_format.h"
+#include "eval_bc.h"
+#include "extensions/lbm_dyn_lib.h"
 #include "utils.h"
+#include "foc_raw.h" // Types of the raw drive in vesc_c_if.h
 #include "c_libs/vesc_c_if.h"
 #include "worker.h"
 #include "app.h"
@@ -90,6 +94,18 @@ static THD_FUNCTION(lib_thd, arg) {
 	lib_thd_info *t = (lib_thd_info*)arg;
 	chRegSetThreadName(t->name);
 	t->func(t->arg);
+
+	// The thread_t lives in w_mem, so remove it from the list before freeing it. Otherwise
+	// lispif_stop_lib reads it after it has been reused and may wait for it forever.
+	// The slot is cleared rather than removed so that a running lispif_stop_lib loop does
+	// not skip an entry.
+	chSysLock();
+	for (size_t i = 0;i < lib_running_threads_cnt;i++) {
+		if (lib_running_threads[i] == chThdGetSelfX()) {
+			lib_running_threads[i] = NULL;
+		}
+	}
+	chSysUnlock();
 
 	// TODO: Lock system here?
 	lbm_free(t->w_mem);
@@ -257,6 +273,18 @@ static bool get_gpio(VESC_PIN io, stm32_gpio_t **port, uint32_t *pin, bool *is_a
 		res = true;
 #endif
 		break;
+	case VESC_PIN_NRF_SWDIO:
+#ifdef NRF5x_SWDIO_GPIO
+		*port = NRF5x_SWDIO_GPIO; *pin = NRF5x_SWDIO_PIN;
+		res = true;
+#endif
+		break;
+	case VESC_PIN_NRF_SWCLK:
+#ifdef NRF5x_SWCLK_GPIO
+		*port = NRF5x_SWCLK_GPIO; *pin = NRF5x_SWCLK_PIN;
+		res = true;
+#endif
+		break;
 	}
 
 	return res;
@@ -417,6 +445,11 @@ static void wait_uart_tx_task(void *arg) {
 }
 
 static bool lib_uart_write(const uint8_t *data, uint32_t size) {
+	// sdWrite copies one byte before checking the count, so a zero count wraps around
+	if (size == 0) {
+		return true;
+	}
+
 	if (uart_cfg.cr3 & USART_CR3_HDSEL) {
 		HW_UART_DEV.usart->CR1 &= ~USART_CR1_RE;
 		sdWrite(&HW_UART_DEV, data, size);
@@ -451,8 +484,6 @@ static float lib_get_cfg_float(CFG_PARAM p) {
 		case CFG_PARAM_l_min_erpm: res = mcconf->l_min_erpm; break;
 		case CFG_PARAM_l_max_erpm: res = mcconf->l_max_erpm; break;
 		case CFG_PARAM_l_erpm_start: res = mcconf->l_erpm_start; break;
-		case CFG_PARAM_l_max_erpm_fbrake: res = mcconf->l_max_erpm_fbrake; break;
-		case CFG_PARAM_l_max_erpm_fbrake_cc: res = mcconf->l_max_erpm_fbrake_cc; break;
 		case CFG_PARAM_l_min_vin: res = mcconf->l_min_vin; break;
 		case CFG_PARAM_l_max_vin: res = mcconf->l_max_vin; break;
 		case CFG_PARAM_l_battery_cut_start: res = mcconf->l_battery_cut_start; break;
@@ -538,8 +569,6 @@ static bool lib_set_cfg_float(CFG_PARAM p, float value) {
 		case CFG_PARAM_l_min_erpm: mcconf->l_min_erpm = value; changed_mc = 1; res = true; break;
 		case CFG_PARAM_l_max_erpm: mcconf->l_max_erpm = value; changed_mc = 1; res = true; break;
 		case CFG_PARAM_l_erpm_start: mcconf->l_erpm_start = value; changed_mc = 1; res = true; break;
-		case CFG_PARAM_l_max_erpm_fbrake: mcconf->l_max_erpm_fbrake = value; changed_mc = 1; res = true; break;
-		case CFG_PARAM_l_max_erpm_fbrake_cc: mcconf->l_max_erpm_fbrake_cc = value; changed_mc = 1; res = true; break;
 		case CFG_PARAM_l_min_vin: mcconf->l_min_vin = value; changed_mc = 1; res = true; break;
 		case CFG_PARAM_l_max_vin: mcconf->l_max_vin = value; changed_mc = 1; res = true; break;
 		case CFG_PARAM_l_battery_cut_start: mcconf->l_battery_cut_start = value; changed_mc = 1; res = true; break;
@@ -1078,6 +1107,34 @@ lbm_value ext_load_native_lib(lbm_value *args, lbm_uint argn) {
 		// 7.00
 		cif.cif.foc_set_fw_override = mcpwm_foc_set_fw_override;
 
+#ifdef LBM_USE_BYTECODE
+		cif.cif.lbm_bc_format = LBM_BC_FORMAT_VERSION;
+		cif.cif.lbm_bc_create = lbm_bc_create;
+#endif
+		cif.cif.lbm_global_env_lookup = lbm_global_env_lookup;
+		cif.cif.lbm_create_lisp_array = lbm_heap_allocate_lisp_array;
+		cif.cif.lbm_get_name_by_symbol = lbm_get_name_by_symbol;
+		cif.cif.lbm_dyn_lib_find = lbm_dyn_lib_find;
+
+		// 8.00
+		cif.cif.foc_set_id_override = mcpwm_foc_set_id_override;
+		cif.cif.foc_get_id_raw = mcpwm_foc_get_id;
+		cif.cif.foc_get_iq_raw = mcpwm_foc_get_iq;
+		cif.cif.foc_update_openloop_phase = mc_interface_update_openloop_phase;
+		cif.cif.mc_isr_motor = mcpwm_foc_isr_motor;
+		cif.cif.foc_get_vd_raw = mcpwm_foc_get_vd_raw;
+		cif.cif.foc_get_vq_raw = mcpwm_foc_get_vq_raw;
+		cif.cif.foc_raw_info = foc_raw_info;
+		cif.cif.foc_raw_start = foc_raw_start;
+		cif.cif.foc_raw_set = foc_raw_set;
+		cif.cif.foc_raw_state = foc_raw_state;
+		cif.cif.foc_raw_stop = foc_raw_stop;
+		cif.cif.mc_get_phase_currents = mc_interface_get_phase_currents;
+		cif.cif.mc_get_phase_voltages = mc_interface_get_phase_voltages;
+		cif.cif.foc_get_phase = mcpwm_foc_get_phase;
+		cif.cif.mc_get_state = mc_interface_get_state;
+		cif.cif.set_command_handler = commands_set_command_handler;
+
 		lib_init_done = true;
 	}
 
@@ -1153,8 +1210,9 @@ void lispif_stop_lib(void) {
 	}
 
 	for (size_t i = 0;i < lib_running_threads_cnt;i++) {
-		if (!chThdTerminatedX(lib_running_threads[i])) {
-			lib_request_terminate(lib_running_threads[i]);
+		thread_t *thd = lib_running_threads[i];
+		if (thd != NULL && !chThdTerminatedX(thd)) {
+			lib_request_terminate(thd);
 		}
 	}
 

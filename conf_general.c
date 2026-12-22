@@ -17,18 +17,20 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
     */
 
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize ("Os")
+#endif
 
 #include "conf_general.h"
 #include "ch.h"
 #include "eeprom.h"
-#include "mcpwm.h"
 #include "mcpwm_foc.h"
 #include "mc_interface.h"
 #include "utils_math.h"
 #include "utils_sys.h"
 #include "stm32f4xx_conf.h"
 #include "timeout.h"
+#include "timer.h"
 #include "commands.h"
 #include "encoder/encoder.h"
 #include "comm_can.h"
@@ -43,6 +45,17 @@
 #include <string.h>
 #include <math.h>
 
+#ifdef NO_STM32
+#define CONF_TEXT2
+#define CONF_RAM4
+#if defined(__APPLE__)
+#define sincosf(x, s, c) __sincosf((x), (s), (c))
+#endif
+#else
+#define CONF_TEXT2 __attribute__((section(".text2")))
+#define CONF_RAM4 __attribute__((section(".ram4")))
+#endif
+
 //#define TEST_BAD_MC_CRC
 //#define TEST_BAD_APP_CRC
 
@@ -55,66 +68,116 @@
 #define EEPROM_BASE_BACKUP		6000
 
 // Global variables
-uint16_t VirtAddVarTab[NB_OF_VAR];
 bool conf_general_permanent_nrf_found = false;
-__attribute__((section(".ram4"))) volatile backup_data g_backup;
+CONF_RAM4 volatile backup_data g_backup;
+static MUTEX_DECL(m_eeprom_mtx);
+static backup_data m_backup_staging;
+static app_configuration m_appconf_staging;
+static bool m_dcache_was_enabled = false;
+
+static void eeprom_dcache_reset(void) {
+	FLASH_DataCacheReset();
+	// ST StdPeriph FLASH_DataCacheReset() sets FLASH_ACR_DCRST without
+	// clearing it; clear DCRST while DCEN is 0 before re-enabling D-cache.
+	FLASH->ACR &= ~FLASH_ACR_DCRST;
+}
+
+static void eeprom_dcache_suspend(void) {
+	m_dcache_was_enabled = (FLASH->ACR & FLASH_ACR_DCEN) != 0U;
+	if (m_dcache_was_enabled) {
+		FLASH_DataCacheCmd(DISABLE);
+		eeprom_dcache_reset();
+	}
+}
+
+static void eeprom_dcache_resume(void) {
+	if (m_dcache_was_enabled) {
+		eeprom_dcache_reset();
+		FLASH_DataCacheCmd(ENABLE);
+		m_dcache_was_enabled = false;
+	} else {
+		bool dcen = (FLASH->ACR & FLASH_ACR_DCEN) != 0U;
+		if (dcen) {
+			FLASH_DataCacheCmd(DISABLE);
+		}
+		eeprom_dcache_reset();
+		if (dcen) {
+			FLASH_DataCacheCmd(ENABLE);
+		}
+	}
+}
+
+#ifdef HW_HAS_DUAL_MOTORS
+// Cache only the rates in valid EEPROM records. A live timer change can
+// precede a save, so the running configuration is not authoritative here.
+static float stored_f_zv[2];
+#endif
 
 // Private functions
 static bool read_eeprom_var(eeprom_var *v, int address, uint16_t base);
 static bool store_eeprom_var(eeprom_var *v, int address, uint16_t base);
 
-__attribute__((section(".text2"))) void conf_general_init(void) {
-	// First, make sure that all relevant virtual addresses are assigned for page swapping.
-	memset(VirtAddVarTab, 0, sizeof(VirtAddVarTab));
-
-	int ind = 0;
-	for (unsigned int i = 0;i < (sizeof(mc_configuration) / 2);i++) {
-		VirtAddVarTab[ind++] = EEPROM_BASE_MCCONF + i;
-	}
-
+/**
+ * The virtual address of a variable in the emulated EEPROM. The EEPROM
+ * emulation uses this to find all variables when it swaps pages.
+ *
+ * @param ind
+ * The number of the variable, from 0 to NB_OF_VAR - 1. The variables of
+ * the blocks below are numbered one after the other.
+ *
+ * @return
+ * The virtual address, or 0 if there is no variable with that number.
+ */
+uint16_t VirtAddVar(uint16_t ind) {
+	static const struct {
+		uint16_t base;
+		uint16_t len;
+	} blocks[] = {
+			{EEPROM_BASE_MCCONF, sizeof(mc_configuration) / 2},
 #ifdef HW_HAS_DUAL_MOTORS
-	// The configuration of the second motor also has to survive page swaps. NB_OF_VAR already
-	// reserves room for it.
-	for (unsigned int i = 0;i < (sizeof(mc_configuration) / 2);i++) {
-		VirtAddVarTab[ind++] = EEPROM_BASE_MCCONF_2 + i;
-	}
+			// NB_OF_VAR already reserves room for the configuration of the second motor
+			{EEPROM_BASE_MCCONF_2, sizeof(mc_configuration) / 2},
 #endif
+			{EEPROM_BASE_APPCONF, sizeof(app_configuration) / 2},
+			{EEPROM_BASE_HW, EEPROM_VARS_HW * 2},
+			{EEPROM_BASE_CUSTOM, EEPROM_VARS_CUSTOM * 2},
+			{EEPROM_BASE_BACKUP, sizeof(backup_data) / 2},
+	};
 
-	for (unsigned int i = 0;i < (sizeof(app_configuration) / 2);i++) {
-		VirtAddVarTab[ind++] = EEPROM_BASE_APPCONF + i;
+	for (unsigned int i = 0;i < (sizeof(blocks) / sizeof(blocks[0]));i++) {
+		if (ind < blocks[i].len) {
+			return blocks[i].base + ind;
+		}
+
+		ind -= blocks[i].len;
 	}
 
-	for (unsigned int i = 0;i < (EEPROM_VARS_HW * 2);i++) {
-		VirtAddVarTab[ind++] = EEPROM_BASE_HW + i;
-	}
+	return 0;
+}
 
-	for (unsigned int i = 0;i < (EEPROM_VARS_CUSTOM * 2);i++) {
-		VirtAddVarTab[ind++] = EEPROM_BASE_CUSTOM + i;
-	}
-
-	for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
-		VirtAddVarTab[ind++] = EEPROM_BASE_BACKUP + i;
-	}
-
+CONF_TEXT2 void conf_general_init(void) {
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
-	EE_Init();
+	eeprom_dcache_suspend();
+	uint16_t ee_init_status = EE_Init();
+	eeprom_dcache_resume();
 	FLASH_Lock();
 
-	// Read backup data
-	bool is_ok = true;
-	backup_data backup_tmp;
-	uint8_t *data_addr = (uint8_t*)&backup_tmp;
+	// Read backup data into static staging buffer to avoid overflowing main()'s 1024 B stack.
+	bool is_ok = (ee_init_status == FLASH_COMPLETE);
+	uint8_t *data_addr = (uint8_t*)&m_backup_staging;
 	uint16_t var;
 
-	for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
-		if (EE_ReadVariable(EEPROM_BASE_BACKUP + i, &var) == 0) {
-			data_addr[2 * i] = (var >> 8) & 0xFF;
-			data_addr[2 * i + 1] = var & 0xFF;
-		} else {
-			is_ok = false;
-			break;
+	if (is_ok) {
+		for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
+			if (EE_ReadVariable(EEPROM_BASE_BACKUP + i, &var) == 0) {
+				data_addr[2 * i] = (var >> 8) & 0xFF;
+				data_addr[2 * i + 1] = var & 0xFF;
+			} else {
+				is_ok = false;
+				break;
+			}
 		}
 	}
 
@@ -125,38 +188,38 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
 		// and recover the valid values one by one.
 
 		if (g_backup.odometer_init_flag == BACKUP_VAR_INIT_CODE) {
-			backup_tmp.odometer = g_backup.odometer;
+			m_backup_staging.odometer = g_backup.odometer;
 		}
 
 		if (g_backup.runtime_init_flag == BACKUP_VAR_INIT_CODE) {
-			backup_tmp.runtime = g_backup.runtime;
+			m_backup_staging.runtime = g_backup.runtime;
 		}
 
 		if (g_backup.hw_config_init_flag == BACKUP_VAR_INIT_CODE) {
-			memcpy((void*)backup_tmp.hw_config, (uint8_t*)g_backup.hw_config, sizeof(g_backup.hw_config));
+			memcpy((void*)m_backup_staging.hw_config, (uint8_t*)g_backup.hw_config, sizeof(g_backup.hw_config));
 		}
 
 		if (g_backup.enc_corr_init_flag == BACKUP_VAR_INIT_CODE) {
-			memcpy((void*)backup_tmp.enc_corr, (uint8_t*)g_backup.enc_corr, sizeof(g_backup.enc_corr));
-			backup_tmp.enc_corr_en = g_backup.enc_corr_en;
+			memcpy((void*)m_backup_staging.enc_corr, (uint8_t*)g_backup.enc_corr, sizeof(g_backup.enc_corr));
+			m_backup_staging.enc_corr_en = g_backup.enc_corr_en;
 		}
 
 		if (g_backup.can_init_flag == BACKUP_VAR_INIT_CODE) {
-			backup_tmp.can_baud = g_backup.can_baud;
-			backup_tmp.can_id = g_backup.can_id;
+			m_backup_staging.can_baud = g_backup.can_baud;
+			m_backup_staging.can_id = g_backup.can_id;
 		} else {
-			backup_tmp.can_baud = APPCONF_CAN_BAUD_RATE;
-			backup_tmp.can_id = HW_DEFAULT_ID;
+			m_backup_staging.can_baud = APPCONF_CAN_BAUD_RATE;
+			m_backup_staging.can_id = HW_DEFAULT_ID;
 		}
 	}
 
-	backup_tmp.odometer_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.runtime_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.hw_config_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.enc_corr_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.can_init_flag = BACKUP_VAR_INIT_CODE;
+	m_backup_staging.odometer_init_flag = BACKUP_VAR_INIT_CODE;
+	m_backup_staging.runtime_init_flag = BACKUP_VAR_INIT_CODE;
+	m_backup_staging.hw_config_init_flag = BACKUP_VAR_INIT_CODE;
+	m_backup_staging.enc_corr_init_flag = BACKUP_VAR_INIT_CODE;
+	m_backup_staging.can_init_flag = BACKUP_VAR_INIT_CODE;
 
-	g_backup = backup_tmp;
+	g_backup = m_backup_staging;
 	conf_general_store_backup_data();
 }
 
@@ -167,40 +230,114 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
  * a page swap might longer than the capacitors have voltage left, which could make cause the motor and
  * app config to get lost.
  */
-__attribute__((section(".text2"))) bool conf_general_store_backup_data(void) {
-	mc_interface_ignore_input_both(5000);
-	mc_interface_release_motor_override_both();
+static uint32_t count_changed_halfwords(uint16_t base, const uint8_t *bytes, unsigned int num_halfwords) {
+	uint32_t changed = 0;
+	for (unsigned int i = 0; i < num_halfwords; i++) {
+		uint16_t var = ((uint16_t)bytes[2 * i] << 8) | (uint16_t)bytes[2 * i + 1];
+		uint16_t old_val = 0;
+		if (EE_ReadVariable((uint16_t)(base + i), &old_val) != 0 || old_val != var) {
+			changed++;
+		}
+	}
+	return changed;
+}
 
-	if (!mc_interface_wait_for_motor_release_both(3.0)) {
+static bool store_halfwords_transaction_locked(uint16_t base, const uint8_t *bytes,
+		unsigned int num_halfwords) {
+	if (num_halfwords == 0U) {
+		return true;
+	}
+	if (bytes == NULL) {
+		return false;
+	}
+	// Read-only preflight: skip motor release, scheduler lock, IWDG slow mode,
+	// and flash unlock completely only when no transfer is pending and every
+	// stored halfword is already identical.
+	bool pending_transfer = EE_HasPendingTransfer();
+	uint32_t needed = pending_transfer ? num_halfwords :
+			count_changed_halfwords(base, bytes, num_halfwords);
+	if (needed == 0U) {
+		return true;
+	}
+
+	if (!timeout_flash_lock()) {
 		return false;
 	}
 
-	utils_sys_lock_cnt();
-	timeout_configure_IWDT_slowest();
-
 	bool is_ok = true;
-	uint8_t *data_addr = (uint8_t*)&g_backup;
-	uint16_t var;
+	eeprom_dcache_suspend();
 
-	FLASH_Unlock();
-	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
-
-	for (unsigned int i = 0;i < (sizeof(backup_data) / 2);i++) {
-		var = (data_addr[2 * i] << 8) & 0xFF00;
-		var |= data_addr[2 * i + 1] & 0xFF;
-
-		if (EE_WriteVariable(EEPROM_BASE_BACKUP + i, var) != FLASH_COMPLETE) {
+	// Recover any pending page transfer before computing the final diff and
+	// capacity reservation so committed RECEIVE_DATA records are included.
+	bool recheck_needed = pending_transfer || EE_HasPendingTransfer();
+	if (EE_RecoverPending() != FLASH_COMPLETE) {
+		is_ok = false;
+	}
+	if (is_ok && recheck_needed) {
+		needed = count_changed_halfwords(base, bytes, num_halfwords);
+	}
+	if (is_ok && needed > 0U && !EE_HasSpaceFor(needed)) {
+		if (EE_Compact() != FLASH_COMPLETE || !EE_HasSpaceFor(needed)) {
 			is_ok = false;
-			break;
 		}
 	}
 
-	FLASH_Lock();
-	timeout_configure_IWDT();
-	mc_interface_ignore_input_both(100);
-	utils_sys_unlock_cnt();
+	if (is_ok && needed > 0U) {
+		for (unsigned int i = 0; i < num_halfwords; i++) {
+			uint16_t var = ((uint16_t)bytes[2 * i] << 8) | (uint16_t)bytes[2 * i + 1];
+			if (EE_WriteVariableNoTransfer((uint16_t)(base + i), var) != FLASH_COMPLETE) {
+				is_ok = false;
+				break;
+			}
+		}
+	}
 
+	eeprom_dcache_resume();
+	timeout_flash_unlock(is_ok ? 100 : 5000);
+
+	return is_ok;
+}
+
+static bool store_halfwords_transaction(uint16_t base, const uint8_t *bytes, unsigned int num_halfwords) {
+	chMtxLock(&m_eeprom_mtx);
+	bool is_ok = store_halfwords_transaction_locked(base, bytes, num_halfwords);
+	chMtxUnlock(&m_eeprom_mtx);
+	return is_ok;
+}
+uint32_t conf_general_eeprom_free_slots(void) {
+	chMtxLock(&m_eeprom_mtx);
+	uint32_t free_slots = EE_GetFreeSlots();
+	chMtxUnlock(&m_eeprom_mtx);
+	return free_slots;
+}
+
+bool conf_general_eeprom_compact(void) {
+	chMtxLock(&m_eeprom_mtx);
+
+	if (!timeout_flash_lock()) {
+		chMtxUnlock(&m_eeprom_mtx);
+		return false;
+	}
+
+	eeprom_dcache_suspend();
+
+	bool is_ok = (EE_Compact() == FLASH_COMPLETE);
+
+	eeprom_dcache_resume();
+	timeout_flash_unlock(is_ok ? 100 : 5000);
+	chMtxUnlock(&m_eeprom_mtx);
+
+	return is_ok;
+}
+
+CONF_TEXT2 bool conf_general_store_backup_data(void) {
+	chMtxLock(&m_eeprom_mtx);
+	// Stage via static storage under m_eeprom_mtx so callers with small stacks
+	// (such as shutdown_thread's 512 B stack) do not allocate backup_data on stack.
+	m_backup_staging = g_backup;
+	bool is_ok = store_halfwords_transaction_locked(EEPROM_BASE_BACKUP,
+			(const uint8_t *)&m_backup_staging, sizeof(m_backup_staging) / 2);
+	chMtxUnlock(&m_eeprom_mtx);
 	return is_ok;
 }
 
@@ -216,11 +353,14 @@ __attribute__((section(".text2"))) bool conf_general_store_backup_data(void) {
  * @return
  * true for success, false if variable was not found.
  */
-__attribute__((section(".text2"))) bool conf_general_read_eeprom_var_hw(eeprom_var *v, int address) {
+CONF_TEXT2 bool conf_general_read_eeprom_var_hw(eeprom_var *v, int address) {
 	if (address < 0 || address >= EEPROM_VARS_HW) {
 		return false;
 	}
-	return read_eeprom_var(v, address, EEPROM_BASE_HW);
+	chMtxLock(&m_eeprom_mtx);
+	bool is_ok = read_eeprom_var(v, address, EEPROM_BASE_HW);
+	chMtxUnlock(&m_eeprom_mtx);
+	return is_ok;
 }
 
 /**
@@ -235,11 +375,14 @@ __attribute__((section(".text2"))) bool conf_general_read_eeprom_var_hw(eeprom_v
  * @return
  * true for success, false if variable was not found.
  */
-__attribute__((section(".text2"))) bool conf_general_read_eeprom_var_custom(eeprom_var *v, int address) {
+CONF_TEXT2 bool conf_general_read_eeprom_var_custom(eeprom_var *v, int address) {
 	if (address < 0 || address >= EEPROM_VARS_CUSTOM) {
 		return false;
 	}
-	return read_eeprom_var(v, address, EEPROM_BASE_CUSTOM);
+	chMtxLock(&m_eeprom_mtx);
+	bool is_ok = read_eeprom_var(v, address, EEPROM_BASE_CUSTOM);
+	chMtxUnlock(&m_eeprom_mtx);
+	return is_ok;
 }
 
 /**
@@ -254,7 +397,7 @@ __attribute__((section(".text2"))) bool conf_general_read_eeprom_var_custom(eepr
  * @return
  * true for success, false if something went wrong.
  */
-__attribute__((section(".text2"))) bool conf_general_store_eeprom_var_hw(eeprom_var *v, int address) {
+CONF_TEXT2 bool conf_general_store_eeprom_var_hw(eeprom_var *v, int address) {
 	if (address < 0 || address >= EEPROM_VARS_HW) {
 		return false;
 	}
@@ -273,14 +416,14 @@ __attribute__((section(".text2"))) bool conf_general_store_eeprom_var_hw(eeprom_
  * @return
  * true for success, false if something went wrong.
  */
-__attribute__((section(".text2"))) bool conf_general_store_eeprom_var_custom(eeprom_var *v, int address) {
+CONF_TEXT2 bool conf_general_store_eeprom_var_custom(eeprom_var *v, int address) {
 	if (address < 0 || address >= EEPROM_VARS_CUSTOM) {
 		return false;
 	}
 	return store_eeprom_var(v, address, EEPROM_BASE_CUSTOM);
 }
 
-__attribute__((section(".text2"))) static bool read_eeprom_var(eeprom_var *v, int address, uint16_t base) {
+CONF_TEXT2 static bool read_eeprom_var(eeprom_var *v, int address, uint16_t base) {
 	bool is_ok = true;
 	uint16_t var0, var1;
 
@@ -295,43 +438,18 @@ __attribute__((section(".text2"))) static bool read_eeprom_var(eeprom_var *v, in
 	return is_ok;
 }
 
-__attribute__((section(".text2"))) static bool store_eeprom_var(eeprom_var *v, int address, uint16_t base) {
-	bool is_ok = true;
-	uint16_t var0, var1;
-
-	var0 = v->as_u32 >> 16;
-	var1 = v->as_u32 & 0xFFFF;
-
-	mc_interface_ignore_input_both(5000);
-	mc_interface_release_motor_override_both();
-
-	if (!mc_interface_wait_for_motor_release_both(3.0)) {
-		return 100;
+CONF_TEXT2 static bool store_eeprom_var(eeprom_var *v, int address, uint16_t base) {
+	if (v == NULL) {
+		return false;
 	}
 
-	utils_sys_lock_cnt();
-	timeout_configure_IWDT_slowest();
+	uint8_t buf[4];
+	buf[0] = (uint8_t)(v->as_u32 >> 24);
+	buf[1] = (uint8_t)(v->as_u32 >> 16);
+	buf[2] = (uint8_t)(v->as_u32 >> 8);
+	buf[3] = (uint8_t)(v->as_u32);
 
-	FLASH_Unlock();
-	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
-
-	if (EE_WriteVariable(base + address * 2, var0) != FLASH_COMPLETE) {
-		is_ok = false;
-	}
-
-	if (is_ok) {
-		if (EE_WriteVariable(base + address * 2 + 1, var1) != FLASH_COMPLETE) {
-			is_ok = false;
-		}
-	}
-
-	FLASH_Lock();
-	timeout_configure_IWDT();
-	mc_interface_ignore_input_both(100);
-	utils_sys_unlock_cnt();
-
-	return is_ok;
+	return store_halfwords_transaction((uint16_t)(base + address * 2), buf, 2);
 }
 
 /**
@@ -340,10 +458,12 @@ __attribute__((section(".text2"))) static bool store_eeprom_var(eeprom_var *v, i
  * @param conf
  * A pointer to a app_configuration struct to write the read configuration to.
  */
-__attribute__((section(".text2"))) void conf_general_read_app_configuration(app_configuration *conf) {
+CONF_TEXT2 void conf_general_read_app_configuration(app_configuration *conf) {
 	bool is_ok = true;
 	uint8_t *conf_addr = (uint8_t*)conf;
 	uint16_t var;
+
+	chMtxLock(&m_eeprom_mtx);
 
 	for (unsigned int i = 0;i < (sizeof(app_configuration) / 2);i++) {
 		if (EE_ReadVariable(EEPROM_BASE_APPCONF + i, &var) == 0) {
@@ -359,12 +479,9 @@ __attribute__((section(".text2"))) void conf_general_read_app_configuration(app_
 #ifdef TEST_BAD_APP_CRC
 	conf->crc++;
 #endif
-	if(conf->crc != app_calc_crc(conf)) {
+	bool crc_mismatch = (conf->crc != app_calc_crc(conf));
+	if (crc_mismatch) {
 		is_ok = false;
-//		mc_interface_fault_stop(FAULT_CODE_FLASH_CORRUPTION_APP_CFG, false, false);
-		fault_data f;
-		f.fault = FAULT_CODE_FLASH_CORRUPTION_APP_CFG;
-		terminal_add_fault_data(&f);
 	}
 
 	// Set the default configuration
@@ -372,6 +489,15 @@ __attribute__((section(".text2"))) void conf_general_read_app_configuration(app_
 		confgenerator_set_defaults_appconf(conf);
 		conf->can_baud_rate = g_backup.can_baud;
 		conf->controller_id = g_backup.can_id;
+	}
+
+	chMtxUnlock(&m_eeprom_mtx);
+
+	if (crc_mismatch) {
+//		mc_interface_fault_stop(FAULT_CODE_FLASH_CORRUPTION_APP_CFG, false, false);
+		fault_data f = {0};
+		f.fault = FAULT_CODE_FLASH_CORRUPTION_APP_CFG;
+		terminal_add_fault_data(&f);
 	}
 }
 
@@ -381,67 +507,38 @@ __attribute__((section(".text2"))) void conf_general_read_app_configuration(app_
  * @param conf
  * A pointer to the configuration that should be stored.
  */
-__attribute__((section(".text2"))) bool conf_general_store_app_configuration(app_configuration *conf) {
-	mc_interface_ignore_input_both(5000);
-	mc_interface_release_motor_override_both();
+CONF_TEXT2 bool conf_general_store_app_configuration(app_configuration *conf) {
+	chMtxLock(&m_eeprom_mtx);
 
-	if (!mc_interface_wait_for_motor_release_both(3.0)) {
-		return false;
-	}
-
-	utils_sys_lock_cnt();
-	timeout_configure_IWDT_slowest();
-
-	bool is_ok = true;
-	uint8_t *conf_addr = (uint8_t*)conf;
-	uint16_t var;
+	// Stage in static storage under m_eeprom_mtx so callers do not draw a
+	// second slot from the 3-entry lockless appconf mempool across the wait.
+	m_appconf_staging = *conf;
 
 	// Some hardware does not have USB and/or UART broken out. On that hardware we always boot with
 	// VESC CAN mode to make it harder to lock yourself out of the device.
 #ifdef HW_BOOT_VESC_CAN
-	CAN_MODE can_mode_before = conf->can_mode;
-	conf->can_mode = CAN_MODE_VESC;
+	m_appconf_staging.can_mode = CAN_MODE_VESC;
 #endif
 
-	conf->crc = app_calc_crc(conf);
+	m_appconf_staging.crc = app_calc_crc(&m_appconf_staging);
 
-	FLASH_Unlock();
-	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+	bool is_ok = store_halfwords_transaction_locked(EEPROM_BASE_APPCONF,
+			(const uint8_t *)&m_appconf_staging, sizeof(m_appconf_staging) / 2);
 
-	for (unsigned int i = 0;i < (sizeof(app_configuration) / 2);i++) {
-		var = (conf_addr[2 * i] << 8) & 0xFF00;
-		var |= conf_addr[2 * i + 1] & 0xFF;
-
-		if (EE_WriteVariable(EEPROM_BASE_APPCONF + i, var) != FLASH_COMPLETE) {
-			is_ok = false;
-			break;
-		}
+	if (is_ok) {
+		g_backup.can_id = m_appconf_staging.controller_id;
+		g_backup.can_baud = m_appconf_staging.can_baud_rate;
+		m_backup_staging = g_backup;
+		store_halfwords_transaction_locked(EEPROM_BASE_BACKUP,
+				(const uint8_t *)&m_backup_staging, sizeof(m_backup_staging) / 2);
 	}
 
-#ifdef HW_BOOT_VESC_CAN
-	conf->can_mode = can_mode_before;
-#endif
-
-	FLASH_Lock();
-	timeout_configure_IWDT();
-	mc_interface_ignore_input_both(100);
-	utils_sys_unlock_cnt();
-
-	g_backup.can_id = conf->controller_id;
-	g_backup.can_baud = conf->can_baud_rate;
-	conf_general_store_backup_data();
+	chMtxUnlock(&m_eeprom_mtx);
 
 	return is_ok;
 }
 
-/**
- * Read mc_configuration from EEPROM. If this fails, default values will be used.
- *
- * @param conf
- * A pointer to a mc_configuration struct to write the read configuration to.
- */
-__attribute__((section(".text2"))) void conf_general_read_mc_configuration(mc_configuration *conf, bool is_motor_2) {
+CONF_TEXT2 static bool read_mc_configuration_locked(mc_configuration *conf, bool is_motor_2) {
 	bool is_ok = true;
 	uint8_t *conf_addr = (uint8_t*)conf;
 	uint16_t var;
@@ -461,17 +558,50 @@ __attribute__((section(".text2"))) void conf_general_read_mc_configuration(mc_co
 #ifdef TEST_BAD_MC_CRC
 	conf->crc++;
 #endif
-	if(conf->crc != mc_interface_calc_crc(conf, is_motor_2)) {
+	bool crc_mismatch = (conf->crc != mc_interface_calc_crc(conf, is_motor_2));
+	if (crc_mismatch) {
 		is_ok = false;
-//		mc_interface_fault_stop(FAULT_CODE_FLASH_CORRUPTION_MC_CFG, is_motor_2, false);
-		fault_data f;
-		f.fault = FAULT_CODE_FLASH_CORRUPTION_MC_CFG;
-		terminal_add_fault_data(&f);
 	}
 
 	if (!is_ok) {
 		confgenerator_set_defaults_mcconf(conf);
 	}
+#ifdef HW_HAS_DUAL_MOTORS
+	stored_f_zv[is_motor_2] = is_ok ? conf->foc_f_zv : 0.f;
+#endif
+	return crc_mismatch;
+}
+
+/**
+ * Read mc_configuration from EEPROM. If this fails, default values will be used.
+ *
+ * @param conf
+ * A pointer to a mc_configuration struct to write the read configuration to.
+ */
+CONF_TEXT2 void conf_general_read_mc_configuration(mc_configuration *conf, bool is_motor_2) {
+	chMtxLock(&m_eeprom_mtx);
+	bool crc_mismatch = read_mc_configuration_locked(conf, is_motor_2);
+	chMtxUnlock(&m_eeprom_mtx);
+
+	if (crc_mismatch) {
+//		mc_interface_fault_stop(FAULT_CODE_FLASH_CORRUPTION_MC_CFG, is_motor_2, false);
+		fault_data f = {0};
+		f.fault = FAULT_CODE_FLASH_CORRUPTION_MC_CFG;
+		terminal_add_fault_data(&f);
+	}
+}
+
+CONF_TEXT2 static bool write_mc_configuration_locked(mc_configuration *conf, bool is_motor_2) {
+	unsigned int base = is_motor_2 ? EEPROM_BASE_MCCONF_2 : EEPROM_BASE_MCCONF;
+	conf->crc = mc_interface_calc_crc(conf, is_motor_2);
+
+	bool is_ok = store_halfwords_transaction_locked((uint16_t)base,
+			(const uint8_t *)conf, sizeof(mc_configuration) / 2);
+
+#ifdef HW_HAS_DUAL_MOTORS
+	stored_f_zv[is_motor_2] = is_ok ? conf->foc_f_zv : 0.f;
+#endif
+	return is_ok;
 }
 
 /**
@@ -480,435 +610,53 @@ __attribute__((section(".text2"))) void conf_general_read_mc_configuration(mc_co
  * @param conf
  * A pointer to the configuration that should be stored.
  */
-__attribute__((section(".text2"))) bool conf_general_store_mc_configuration(mc_configuration *conf, bool is_motor_2) {
-	mc_interface_ignore_input_both(5000);
-	mc_interface_release_motor_override_both();
+CONF_TEXT2 bool conf_general_store_mc_configuration(mc_configuration *conf, bool is_motor_2) {
+	chMtxLock(&m_eeprom_mtx);
 
-	if (!mc_interface_wait_for_motor_release_both(3.0)) {
+	// Snapshot caller-supplied conf before CRC and preflight because callers
+	// such as terminal.c foc_dc_cal pass live m_conf mutated by timer_thread.
+	mc_configuration *snap = mempools_alloc_mcconf();
+	if (snap == NULL) {
+		chMtxUnlock(&m_eeprom_mtx);
 		return false;
 	}
+	*snap = *conf;
 
-	utils_sys_lock_cnt();
-	timeout_configure_IWDT_slowest();
-
-	bool is_ok = true;
-	uint8_t *conf_addr = (uint8_t*)conf;
-	unsigned int base = is_motor_2 ? EEPROM_BASE_MCCONF_2 : EEPROM_BASE_MCCONF;
-
-	conf->crc = mc_interface_calc_crc(conf, is_motor_2);
-
-	FLASH_Unlock();
-	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
-
-	for (unsigned int i = 0;i < (sizeof(mc_configuration) / 2);i++) {
-		uint16_t var = (conf_addr[2 * i] << 8) & 0xFF00;
-		var |= conf_addr[2 * i + 1] & 0xFF;
-
-		if (EE_WriteVariable(base + i, var) != FLASH_COMPLETE) {
-			is_ok = false;
-			break;
+#ifdef HW_HAS_DUAL_MOTORS
+	// Both motors share one PWM frequency. Mirror only that field in the
+	// saved record, never the other motor's temporary limits or overrides.
+	bool mirror = stored_f_zv[!is_motor_2] != snap->foc_f_zv;
+	mc_configuration *other = mirror ? mempools_alloc_mcconf() : NULL;
+	bool is_ok = (!mirror || other) && write_mc_configuration_locked(snap, is_motor_2);
+	bool other_crc_mismatch = false;
+	if (other) {
+		if (is_ok) {
+			other_crc_mismatch = read_mc_configuration_locked(other, !is_motor_2);
+			other->foc_f_zv = snap->foc_f_zv;
+			is_ok = write_mc_configuration_locked(other, !is_motor_2);
 		}
+		mempools_free_mcconf(other);
 	}
+#else
+	bool is_ok = write_mc_configuration_locked(snap, is_motor_2);
+#endif
 
-	FLASH_Lock();
-	timeout_configure_IWDT();
-	mc_interface_ignore_input_both(100);
-	utils_sys_unlock_cnt();
+	mempools_free_mcconf(snap);
+	chMtxUnlock(&m_eeprom_mtx);
+
+#ifdef HW_HAS_DUAL_MOTORS
+	if (other_crc_mismatch) {
+		fault_data f = {0};
+		f.fault = FAULT_CODE_FLASH_CORRUPTION_MC_CFG;
+		terminal_add_fault_data(&f);
+	}
+#endif
 
 	return is_ok;
 }
 
-__attribute__((section(".text2"))) bool conf_general_detect_motor_param(float current, float min_rpm, float low_duty,
-		float *int_limit, float *bemf_coupling_k, int8_t *hall_table, int *hall_res) {
-
-	int ok_steps = 0;
-	const float spinup_to_duty = 0.5;
-
-	mc_configuration *mcconf = mempools_alloc_mcconf();
-	mc_configuration *mcconf_old = mempools_alloc_mcconf();
-
-	*mcconf = *mc_interface_get_configuration();
-	*mcconf_old = *mcconf;
-
-	mcconf->motor_type = MOTOR_TYPE_BLDC;
-	mcconf->sensor_mode = SENSOR_MODE_SENSORLESS;
-	mcconf->comm_mode = COMM_MODE_INTEGRATE;
-	mcconf->sl_phase_advance_at_br = 1.0;
-	mcconf->sl_min_erpm = min_rpm;
-	mcconf->sl_bemf_coupling_k = 300;
-	mcconf->sl_cycle_int_limit = 50;
-	mcconf->sl_min_erpm_cycle_int_limit = 1100;
-	mcconf->m_invert_direction = false;
-	mc_interface_set_configuration(mcconf);
-
-	// Wait maximum 5s for fault code to disappear
-	for (int i = 0;i < 500;i++) {
-		if (mc_interface_get_fault() == FAULT_CODE_NONE) {
-			break;
-		}
-		chThdSleepMilliseconds(10);
-	}
-
-	// Wait one second for things to get ready after
-	// the fault disappears. (will fry things otherwise...)
-	chThdSleepMilliseconds(1000);
-
-	// Disable timeout
-	systime_t tout = timeout_get_timeout_msec();
-	float tout_c = timeout_get_brake_current();
-	KILL_SW_MODE tout_ksw = timeout_get_kill_sw_mode();
-	timeout_reset();
-	timeout_configure(60000, 0.0, KILL_SW_MODE_DISABLED);
-
-	mc_interface_lock();
-
-	mc_interface_lock_override_once();
-	mc_interface_set_current(current);
-
-	// Try to spin up the motor. Up to three attempts with different settings are made.
-	bool started = false;
-	for (int i = 0;i < 3;i++) {
-		if (i == 1) {
-			mc_interface_lock_override_once();
-			mc_interface_release_motor();
-			mc_interface_wait_for_motor_release(1.0);
-			mcconf->sl_min_erpm = 2 * min_rpm;
-			mcconf->sl_cycle_int_limit = 20;
-			mc_interface_lock_override_once();
-			mc_interface_set_configuration(mcconf);
-			chThdSleepMilliseconds(1000);
-			mc_interface_lock_override_once();
-			mc_interface_set_current(current);
-		} else if (i == 2) {
-			mc_interface_lock_override_once();
-			mc_interface_release_motor();
-			mc_interface_wait_for_motor_release(1.0);
-			mcconf->sl_min_erpm = 4 * min_rpm;
-			mcconf->comm_mode = COMM_MODE_DELAY;
-			mc_interface_lock_override_once();
-			mc_interface_set_configuration(mcconf);
-			chThdSleepMilliseconds(1000);
-			mc_interface_lock_override_once();
-			mc_interface_set_current(current);
-		}
-
-		int cnt = 0;
-		bool switch_done = false;
-		started = true;
-
-		while (mc_interface_get_duty_cycle_now() < spinup_to_duty) {
-			chThdSleepMilliseconds(1);
-			cnt++;
-
-			if (mc_interface_get_duty_cycle_now() >= (spinup_to_duty / 2.0) && !switch_done) {
-				mcpwm_switch_comm_mode(COMM_MODE_DELAY);
-				switch_done = true;
-			}
-
-			if (cnt > 2000 && !switch_done) {
-				started = false;
-				break;
-			}
-
-			if (cnt >= 5000) {
-				started = false;
-				break;
-			}
-		}
-
-		if (switch_done) {
-			break;
-		}
-	}
-
-	if (!started) {
-		mc_interface_set_current(0.0);
-		timeout_configure(tout, tout_c, tout_ksw);
-		mc_interface_set_configuration(mcconf_old);
-		mc_interface_unlock();
-		mempools_free_mcconf(mcconf);
-		mempools_free_mcconf(mcconf_old);
-		return false;
-	}
-
-	ok_steps++;
-
-	// Reset hall sensor samples
-	mcpwm_reset_hall_detect_table();
-
-	// Run for a while to get hall sensor samples
-	mc_interface_lock_override_once();
-	mc_interface_set_duty(spinup_to_duty);
-	chThdSleepMilliseconds(400);
-
-	// Release the motor and wait a few commutations
-	mc_interface_lock_override_once();
-	mc_interface_set_current(0.0);
-	int tacho = mc_interface_get_tachometer_value(0);
-	for (int i = 0;i < 2000;i++) {
-		if ((mc_interface_get_tachometer_value(0) - tacho) < 3) {
-			chThdSleepMilliseconds(1);
-		} else {
-			ok_steps++;
-			break;
-		}
-	}
-
-	// Average the cycle integrator for 50 commutations
-	mcpwm_read_reset_avg_cycle_integrator();
-	tacho = mc_interface_get_tachometer_value(false);
-	for (int i = 0;i < 3000;i++) {
-		if ((mc_interface_get_tachometer_value(false) - tacho) < 50) {
-			chThdSleepMilliseconds(1);
-		} else {
-			ok_steps++;
-			break;
-		}
-	}
-
-	// Get hall detect result
-	*hall_res = mcpwm_get_hall_detect_result(hall_table);
-
-	*int_limit = mcpwm_read_reset_avg_cycle_integrator();
-
-	// Wait for the motor to slow down
-	for (int i = 0;i < 5000;i++) {
-		if (mc_interface_get_duty_cycle_now() > low_duty) {
-			chThdSleepMilliseconds(1);
-		} else {
-			ok_steps++;
-			break;
-		}
-	}
-
-	mc_interface_lock_override_once();
-	mc_interface_set_duty(low_duty);
-
-	// Average the cycle integrator for 100 commutations
-	mcpwm_read_reset_avg_cycle_integrator();
-	tacho = mc_interface_get_tachometer_value(0);
-	float rpm_sum = 0.0;
-	float rpm_iterations = 0.0;
-	for (int i = 0;i < 3000;i++) {
-		if ((mc_interface_get_tachometer_value(0) - tacho) < 100) {
-			rpm_sum += mc_interface_get_rpm();
-			rpm_iterations += 1;
-			chThdSleepMilliseconds(1);
-		} else {
-			ok_steps++;
-			break;
-		}
-	}
-
-	float avg_cycle_integrator_running = mcpwm_read_reset_avg_cycle_integrator();
-	float rpm = rpm_sum / rpm_iterations;
-
-	mc_interface_lock_override_once();
-	mc_interface_release_motor();
-	mc_interface_wait_for_motor_release(1.0);
-
-	// Try to figure out the coupling factor
-	avg_cycle_integrator_running -= *int_limit;
-	avg_cycle_integrator_running /= (float)ADC_Value[ADC_IND_VIN_SENS];
-	avg_cycle_integrator_running *= rpm;
-	*bemf_coupling_k = avg_cycle_integrator_running;
-
-	// Restore settings
-	mc_interface_set_configuration(mcconf_old);
-	timeout_configure(tout, tout_c, tout_ksw);
-
-	mc_interface_unlock();
-
-	mempools_free_mcconf(mcconf);
-	mempools_free_mcconf(mcconf_old);
-
-	return ok_steps == 5 ? true : false;
-}
-
-/**
- * Try to measure the motor flux linkage.
- *
- * @param current
- * The current so spin up the motor with.
- *
- * @param duty
- * The duty cycle to maintain.
- *
- * @param min_erpm
- * The minimum ERPM for the delay commutation mode.
- *
- * @param res
- * The motor phase resistance.
- *
- * @param linkage
- * The calculated flux linkage.
- *
- * @return
- * True for success, false otherwise.
- */
-__attribute__((section(".text2"))) bool conf_general_measure_flux_linkage(float current, float duty,
-		float min_erpm, float res, float *linkage) {
-
-	mc_configuration *mcconf = mempools_alloc_mcconf();
-	mc_configuration *mcconf_old = mempools_alloc_mcconf();
-
-	*mcconf = *mc_interface_get_configuration();
-	*mcconf_old = *mcconf;
-
-	mcconf->motor_type = MOTOR_TYPE_BLDC;
-	mcconf->sensor_mode = SENSOR_MODE_SENSORLESS;
-	mcconf->comm_mode = COMM_MODE_INTEGRATE;
-	mcconf->sl_phase_advance_at_br = 1.0;
-	mcconf->sl_min_erpm = min_erpm;
-	mcconf->m_bldc_f_sw_min = 10000.0;
-	mcconf->sl_bemf_coupling_k = 300;
-	mcconf->sl_cycle_int_limit = 50;
-	mcconf->sl_min_erpm_cycle_int_limit = 1100;
-	mc_interface_set_configuration(mcconf);
-
-	// Wait maximum 5s for fault code to disappear
-	for (int i = 0;i < 500;i++) {
-		if (mc_interface_get_fault() == FAULT_CODE_NONE) {
-			break;
-		}
-		chThdSleepMilliseconds(10);
-	}
-
-	if (mc_interface_get_fault() != FAULT_CODE_NONE) {
-		mc_interface_set_configuration(mcconf_old);
-		mempools_free_mcconf(mcconf);
-		mempools_free_mcconf(mcconf_old);
-		return false;
-	}
-
-	// Wait one second for things to get ready after
-	// the fault disapears.
-	chThdSleepMilliseconds(1000);
-
-	// Disable timeout
-	systime_t tout = timeout_get_timeout_msec();
-	float tout_c = timeout_get_brake_current();
-	KILL_SW_MODE tout_ksw = timeout_get_kill_sw_mode();
-	timeout_reset();
-	timeout_configure(60000, 0.0, KILL_SW_MODE_DISABLED);
-
-	mc_interface_lock();
-
-	mc_interface_lock_override_once();
-	mc_interface_set_current(current);
-
-	// Try to spin up the motor. Up to three attempts with different settings are made.
-	bool started = false;
-	for (int i = 0;i < 4;i++) {
-		if (i == 1) {
-			mc_interface_lock_override_once();
-			mc_interface_release_motor();
-			mc_interface_wait_for_motor_release(1.0);
-			mcconf->sl_cycle_int_limit = 250;
-			mc_interface_lock_override_once();
-			mc_interface_set_configuration(mcconf);
-			chThdSleepMilliseconds(1000);
-			mc_interface_lock_override_once();
-			mc_interface_set_current(current);
-		} else if (i == 2) {
-			mc_interface_lock_override_once();
-			mc_interface_release_motor();
-			mc_interface_wait_for_motor_release(1.0);
-			mcconf->sl_min_erpm = 2 * min_erpm;
-			mcconf->sl_cycle_int_limit = 20;
-			mc_interface_lock_override_once();
-			mc_interface_set_configuration(mcconf);
-			chThdSleepMilliseconds(1000);
-			mc_interface_lock_override_once();
-			mc_interface_set_current(current);
-		} else if (i == 3) {
-			mc_interface_lock_override_once();
-			mc_interface_release_motor();
-			mc_interface_wait_for_motor_release(1.0);
-			mcconf->sl_min_erpm = 4 * min_erpm;
-			mcconf->comm_mode = COMM_MODE_DELAY;
-			mc_interface_lock_override_once();
-			mc_interface_set_configuration(mcconf);
-			chThdSleepMilliseconds(1000);
-			mc_interface_lock_override_once();
-			mc_interface_set_current(current);
-		}
-
-		int cnt = 0;
-		bool switch_done = false;
-		started = true;
-
-		while (mc_interface_get_duty_cycle_now() < duty) {
-			chThdSleepMilliseconds(1);
-			cnt++;
-
-			if (mc_interface_get_duty_cycle_now() >= (duty / 2.0) && !switch_done) {
-				mcpwm_switch_comm_mode(COMM_MODE_DELAY);
-				switch_done = true;
-			}
-
-			if (cnt > 2000 && !switch_done) {
-				started = false;
-				break;
-			}
-
-			if (cnt >= 5000) {
-				started = false;
-				break;
-			}
-		}
-
-		if (switch_done) {
-			break;
-		}
-	}
-
-	if (!started) {
-		mc_interface_set_current(0.0);
-		timeout_configure(tout, tout_c, tout_ksw);
-		mc_interface_set_configuration(mcconf);
-		mc_interface_unlock();
-		mempools_free_mcconf(mcconf);
-		mempools_free_mcconf(mcconf_old);
-		return false;
-	}
-
-	mc_interface_lock_override_once();
-	mc_interface_set_duty(duty);
-
-	float avg_voltage = 0.0;
-	float avg_rpm = 0.0;
-	float avg_current = 0.0;
-	float samples = 0.0;
-	for (int i = 0;i < 2000;i++) {
-		avg_voltage += GET_INPUT_VOLTAGE() * mc_interface_get_duty_cycle_now();
-		avg_rpm += mc_interface_get_rpm();
-		avg_current += mc_interface_get_tot_current();
-		samples += 1.0;
-		chThdSleepMilliseconds(1.0);
-	}
-
-	timeout_configure(tout, tout_c, tout_ksw);
-	mc_interface_set_configuration(mcconf_old);
-	mc_interface_unlock();
-	mc_interface_set_current(0.0);
-
-	avg_voltage /= samples;
-	avg_rpm /= samples;
-	avg_current /= samples;
-	avg_voltage -= avg_current * res * 2.0;
-
-	*linkage = avg_voltage / (sqrtf(3.0) * RPM2RADPS_f(avg_rpm));
-
-	mempools_free_mcconf(mcconf);
-	mempools_free_mcconf(mcconf_old);
-
-	return true;
-}
-
 /* Calculate DTG register */
-__attribute__((section(".text2"))) uint8_t conf_general_calculate_deadtime(float deadtime_ns, float core_clock_freq) {
+CONF_TEXT2 uint8_t conf_general_calculate_deadtime(float deadtime_ns, float core_clock_freq) {
 	uint8_t DTG = 0;
 	float timebase = 1.0 / (core_clock_freq / 1000000.0) * 1000.0;
 
@@ -937,6 +685,136 @@ __attribute__((section(".text2"))) uint8_t conf_general_calculate_deadtime(float
 	}
 
 	return DTG;
+}
+
+static __attribute__((noinline)) int measure_coasting_flux(float *linkage_undriven,
+		float *undriven_samples, float *enc_offset, float *enc_ratio, bool *enc_inverted) {
+	float enc_diff_sin = 0.0;
+	float enc_diff_cos = 0.0;
+	float enc_val_last = encoder_read_deg();
+	float phase_val_last = mcpwm_foc_get_phase_observer();
+	float enc_ratio_sum = 0.0;
+	float enc_samples = 0.0;
+	float enc_travel = 0.0;
+	bool enc_res_set = false;
+
+	float linkage_sum = 0.0f;
+	float linkage_samples = 0.0f;
+	float omega_sum = 0.0f;
+	float area = 0.0f;
+	float sectors = 0.0f;
+	float complete = 0.0f;
+	float travel = 0.0f;
+	float prev_phase = 0.0f;
+	float prev_gap = 0.0f;
+	uint32_t last_time = 0;
+
+	for (int i = 0;i < 2000;i++) {
+		float rad_s_now = RPM2RADPS_f(mcpwm_foc_get_rpm_faster());
+		if (fabsf(mcpwm_foc_get_duty_cycle_now()) < 0.02) {
+			break;
+		}
+
+		linkage_sum += mcpwm_foc_get_vq();
+		omega_sum += rad_s_now;
+
+		// The lowest undriven phase may clip at ground. Use only the
+		// difference between the other two, independent of common mode.
+		uint32_t now = timer_time_now();
+		float alpha = mcpwm_foc_get_v_alpha();
+		float beta = mcpwm_foc_get_v_beta();
+		float x = 1.5f * alpha;
+		float y = SQRT3_BY_2 * fabsf(beta);
+		float gap = x >= y ? x - y : fminf(y - x, 2.0f * y);
+		float phase_v = RAD2DEG_f(atan2f(beta, alpha));
+		if (linkage_samples > 0.0f) {
+			float d_area = (prev_gap + gap) * 0.5f * timer_calc_diff(last_time, now);
+			float step = utils_angle_difference(phase_v, prev_phase);
+			area += d_area;
+			travel += step;
+			// End on a complete 120-degree period. This also works for
+			// a short coast on a light rotor that stops within one turn.
+			float over = fabsf(travel) - 120.0f * (sectors + 1.0f);
+			if (over >= 0.0f && fabsf(step) > 0.0f) {
+				sectors += 1.0f;
+				complete = area - d_area * (over / fabsf(step));
+			}
+		}
+		prev_gap = gap;
+		prev_phase = phase_v;
+		last_time = now;
+
+		float phase_bemf = phase_v - SIGN(mcpwm_foc_get_rpm()) * 90.0f;
+		utils_norm_angle(&phase_bemf);
+		float diff_encoder = utils_angle_difference(encoder_read_deg(), enc_val_last);
+
+		if (fabsf(diff_encoder) >= 5.0) {
+			float diff_observer = utils_angle_difference(phase_bemf, phase_val_last);
+
+			enc_val_last = encoder_read_deg();
+			phase_val_last = phase_bemf;
+
+			enc_ratio_sum += diff_observer / diff_encoder;
+			enc_samples += 1.0;
+			enc_travel += fabsf(diff_encoder);
+		}
+
+		const float travel_for_ratio = 40.0;
+
+		if (enc_travel >= travel_for_ratio) {
+			float ratio = roundf(SIGN(enc_ratio_sum) * enc_ratio_sum / enc_samples);
+			bool inverted = enc_ratio_sum < 0.0;
+
+			float phase_tmp = encoder_read_deg();
+			if (inverted) {
+				phase_tmp = 360.0 - phase_tmp;
+			}
+			phase_tmp *= ratio;
+
+			float s, c;
+			sincosf(DEG2RAD_f(utils_angle_difference(phase_tmp, phase_bemf)), &s, &c);
+			enc_diff_sin += s;
+			enc_diff_cos += c;
+
+			if (enc_travel >= (360.0 + travel_for_ratio) && !enc_res_set) {
+				if (enc_offset) {
+					*enc_offset = RAD2DEG_f(atan2f(enc_diff_sin, enc_diff_cos));
+					utils_norm_angle(enc_offset);
+				}
+				if (enc_ratio) {
+					*enc_ratio = ratio;
+				}
+				if (enc_inverted) {
+					*enc_inverted = inverted;
+				}
+
+				enc_res_set = true;
+			}
+		}
+
+		linkage_samples += 1.0;
+		chThdSleep(1);
+
+		int fault = mc_interface_get_fault();
+		if (fault != FAULT_CODE_NONE) {
+			return fault;
+		}
+	}
+
+	// With sinusoidal EMF the gap integrates to sqrt(3) * linkage
+	// in each 120 degree sector. On a short coast use the q voltage.
+	float estimate = 0.0f;
+	if (sectors > 0.0f) {
+		estimate = complete * ONE_BY_SQRT3 / sectors;
+	} else if (fabsf(omega_sum) > linkage_samples) {
+		estimate = linkage_sum / omega_sum;
+	}
+	if (estimate > 0.0f && isfinite(estimate)) {
+		*linkage_undriven = estimate;
+		*undriven_samples = linkage_samples;
+	}
+
+	return FAULT_CODE_NONE;
 }
 
 /**
@@ -972,12 +850,15 @@ __attribute__((section(".text2"))) uint8_t conf_general_calculate_deadtime(float
  * @return
  * Fault code
  */
-__attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloop(float current, float duty,
+CONF_TEXT2 int conf_general_measure_flux_linkage_openloop(float current, float duty,
 		float erpm_per_sec, float res, float ind, float *linkage,
 		float *linkage_undriven, float *undriven_samples, bool *result,
 		float *enc_offset, float *enc_ratio, bool *enc_inverted) {
 
 	*result = false;
+	*linkage = 0.f;
+	*linkage_undriven = 0.f;
+	*undriven_samples = 0.f;
 	int fault = FAULT_CODE_NONE;
 
 	if (enc_offset) {
@@ -1004,7 +885,7 @@ __attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloo
 	if (res <= 0.0 || ind <= 0.0) {
 		return fault;
 	}
-	// Calculate kp and ki from supplied resistance and inductance, default to 1000us time constant.
+	// Calculate kp and ki from supplied resistance and inductance, using a 1500 us time constant.
 	float tc = 1500;
 	float bw = 1.0 / (tc * 1e-6);
 	float kp = ind * bw;
@@ -1045,7 +926,7 @@ __attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloo
 	}
 
 	// Wait one second for things to get ready after
-	// the fault disapears.
+	// the fault disappears.
 	chThdSleepMilliseconds(1000);
 
 	// Disable timeout
@@ -1057,6 +938,11 @@ __attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloo
 
 	mc_interface_lock();
 
+	fault = mc_interface_get_fault();
+	if (fault != FAULT_CODE_NONE) {
+		goto release;
+	}
+
 	int cnt = 0;
 	float rpm_now = 0;
 
@@ -1067,14 +953,7 @@ __attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloo
 			mc_interface_set_openloop_current((float)i * current / 200.0, rpm_now);
 			fault = mc_interface_get_fault();
 			if (fault != FAULT_CODE_NONE) {
-				timeout_configure(tout, tout_c, tout_ksw);
-				mc_interface_unlock();
-				mc_interface_release_motor();
-				mc_interface_wait_for_motor_release(1.0);
-				mc_interface_set_configuration(mcconf_old);
-				mempools_free_mcconf(mcconf);
-				mempools_free_mcconf(mcconf_old);
-				return fault;
+				goto release;
 			}
 			chThdSleepMilliseconds(1);
 		}
@@ -1089,17 +968,13 @@ __attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloo
 
 		fault = mc_interface_get_fault();
 		if (fault != FAULT_CODE_NONE) {
-			timeout_configure(tout, tout_c, tout_ksw);
-			mc_interface_unlock();
-			mc_interface_release_motor();
-			mc_interface_wait_for_motor_release(1.0);
-			mc_interface_set_configuration(mcconf_old);
-			mempools_free_mcconf(mcconf);
-			mempools_free_mcconf(mcconf_old);
-			return fault;
+			goto release;
 		}
 
 		duty_still /= samples;
+		// A single sample can dip below 70% on each revolution. Only
+		// abort on a sustained drop in the voltage needed to spin.
+		float spin_duty = duty_still;
 		float duty_max = 0.0;
 		const int max_time = 15000;
 
@@ -1110,24 +985,17 @@ __attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloo
 
 			fault = mc_interface_get_fault();
 			if (fault != FAULT_CODE_NONE) {
-				timeout_configure(tout, tout_c, tout_ksw);
-				mc_interface_unlock();
-				mc_interface_release_motor();
-				mc_interface_wait_for_motor_release(1.0);
-				mc_interface_set_configuration(mcconf_old);
-				mempools_free_mcconf(mcconf);
-				mempools_free_mcconf(mcconf_old);
-				return fault;
+				goto release;
 			}
-
 
 			chThdSleepMilliseconds(1);
 			cnt++;
 
 			float duty_now = fabsf(mc_interface_get_duty_cycle_now());
 
-			if (duty_now > duty_max) {
-				duty_max = duty_now;
+			spin_duty += 0.01f * (duty_now - spin_duty);
+			if (spin_duty > duty_max) {
+				duty_max = spin_duty;
 			}
 
 			if (cnt >= max_time) {
@@ -1135,7 +1003,7 @@ __attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloo
 				break;
 			}
 
-			if (cnt > 4000 && duty_now < (duty_max * 0.7)) {
+			if (cnt > 4000 && spin_duty < (duty_max * 0.7)) {
 				cnt = max_time;
 				*linkage = -2.0;
 				break;
@@ -1152,139 +1020,25 @@ __attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloo
 			}
 		}
 
-		chThdSleepMilliseconds(1000);
-
-		if (cnt < max_time) {
-			float vq_avg = 0.0;
-			float vd_avg = 0.0;
-			float iq_avg = 0.0;
-			float id_avg = 0.0;
-			float samples2 = 0.0;
-
-			for (int i = 0;i < 10000;i++) {
-				vq_avg += mcpwm_foc_get_vq();
-				vd_avg += mcpwm_foc_get_vd();
-				iq_avg += mcpwm_foc_get_iq();
-				id_avg += mcpwm_foc_get_id();
-				samples2 += 1.0;
-				chThdSleep(1);
-
-				fault = mc_interface_get_fault();
-				if (fault != FAULT_CODE_NONE) {
-					break;
-				}
-			}
-
-			vq_avg /= samples2;
-			vd_avg /= samples2;
-			iq_avg /= samples2;
-			id_avg /= samples2;
-
-			float rad_s = RPM2RADPS_f(rpm_now);
-			float v_mag = NORM2_f(vq_avg, vd_avg);
-			float i_mag = NORM2_f(iq_avg, id_avg);
-			*linkage = (v_mag - res * i_mag) / rad_s - i_mag * ind;
-
-			mcconf->foc_motor_r = res;
-			mcconf->foc_motor_l = ind;
-			mcconf->foc_motor_flux_linkage = *linkage;
-			mcconf->foc_observer_gain = 0.5e3 / SQ(*linkage);
-			mc_interface_set_configuration(mcconf);
-
-			// Give the observer time to settle
-			chThdSleepMilliseconds(500);
-
-			// Turn off the FETs
-			mcpwm_foc_stop_pwm(mc_interface_get_motor_thread() == 2);
-
-			// Clear any lingering current set points
-			mcpwm_foc_set_current(0.0);
-
-			// Let the H-bridges settle
-			chThdSleepMilliseconds(5);
+		if (cnt >= max_time || rpm_now <= 0.f) {
+			// No coast data is available if the ramp failed. In particular,
+			// never report driven samples as an undriven measurement.
+			goto release;
 		}
-	} else {
-		*linkage = 0.0;
-	}
 
-	float enc_diff_sin = 0.0;
-	float enc_diff_cos = 0.0;
-	float enc_val_last = encoder_read_deg();
-	float phase_val_last = mcpwm_foc_get_phase_observer();
-	float enc_ratio_sum = 0.0;
-	float enc_samples = 0.0;
-	float enc_travel = 0.0;
-	bool enc_res_set = false;
+		chThdSleepMilliseconds(200);
 
-	float linkage_sum = 0.0;
-	float linkage_samples = 0.0;
-	if (fault == FAULT_CODE_NONE) {
-		for (int i = 0;i < 2000;i++) {
-			float rad_s_now = RPM2RADPS_f(mcpwm_foc_get_rpm_faster());
-			if (fabsf(mcpwm_foc_get_duty_cycle_now()) < 0.02) {
-				break;
-			}
+		float vq_avg = 0.0;
+		float vd_avg = 0.0;
+		float iq_avg = 0.0;
+		float id_avg = 0.0;
+		const int sample_count = 2000;
 
-			linkage_sum += mcpwm_foc_get_vq() / rad_s_now;
-
-			float phase_bemf = mcpwm_foc_get_phase_bemf();
-//			float phase_bemf = mcpwm_foc_get_phase_observer();
-
-			// Optionally use magnitude
-			//              linkage_sum += sqrtf(SQ(mcpwm_foc_get_vq()) + SQ(mcpwm_foc_get_vd())) / rad_s_now;
-
-			// Optionally use magnitude of observer state
-			//              float x1, x2;
-			//              mcpwm_foc_get_observer_state(&x1, &x2);
-			//              linkage_sum += sqrtf(SQ(x1) + SQ(x2));
-
-			float diff_encoder = utils_angle_difference(encoder_read_deg(), enc_val_last);
-
-			if (fabsf(diff_encoder) >= 5.0) {
-				float diff_observer = utils_angle_difference(phase_bemf, phase_val_last);
-
-				enc_val_last = encoder_read_deg();
-				phase_val_last = phase_bemf;
-
-				enc_ratio_sum += diff_observer / diff_encoder;
-				enc_samples += 1.0;
-				enc_travel += fabsf(diff_encoder);
-			}
-
-			const float travel_for_ratio = 40.0;
-
-			if (enc_travel >= travel_for_ratio) {
-				float ratio = roundf(SIGN(enc_ratio_sum) * enc_ratio_sum / enc_samples);
-				bool inverted = enc_ratio_sum < 0.0;
-
-				float phase_tmp = encoder_read_deg();
-				if (inverted) {
-					phase_tmp = 360.0 - phase_tmp;
-				}
-				phase_tmp *= ratio;
-
-				float s, c;
-				sincosf(DEG2RAD_f(utils_angle_difference(phase_tmp, phase_bemf)), &s, &c);
-				enc_diff_sin += s;
-				enc_diff_cos += c;
-
-				if (enc_travel >= (360.0 + travel_for_ratio) && !enc_res_set) {
-					if (enc_offset) {
-						*enc_offset = RAD2DEG_f(atan2f(enc_diff_sin, enc_diff_cos));
-						utils_norm_angle(enc_offset);
-					}
-					if (enc_ratio) {
-						*enc_ratio = ratio;
-					}
-					if (enc_inverted) {
-						*enc_inverted = inverted;
-					}
-
-					enc_res_set = true;
-				}
-			}
-
-			linkage_samples += 1.0;
+		for (int i = 0;i < sample_count;i++) {
+			vq_avg += mcpwm_foc_get_vq();
+			vd_avg += mcpwm_foc_get_vd();
+			iq_avg += mcpwm_foc_get_iq();
+			id_avg += mcpwm_foc_get_id();
 			chThdSleep(1);
 
 			fault = mc_interface_get_fault();
@@ -1293,22 +1047,57 @@ __attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloo
 			}
 		}
 
-		*undriven_samples = linkage_samples;
-
-		if (linkage_samples > 0) {
-			*linkage_undriven = linkage_sum / linkage_samples;
-			*result = true;
-		} else {
-			*linkage_undriven = 0.0;
+		if (fault != FAULT_CODE_NONE) {
+			goto release;
 		}
 
-		if (*linkage > 0.0) {
-			*result = true;
+		vq_avg /= sample_count;
+		vd_avg /= sample_count;
+		iq_avg /= sample_count;
+		id_avg /= sample_count;
+
+		float rad_s = RPM2RADPS_f(rpm_now);
+		float v_mag = NORM2_f(vq_avg, vd_avg);
+		float i_mag = NORM2_f(iq_avg, id_avg);
+		*linkage = (v_mag - res * i_mag) / rad_s - i_mag * ind;
+
+		mcconf->foc_motor_r = res;
+		mcconf->foc_motor_l = ind;
+		if (!(*linkage > 0.0f) || !isfinite(*linkage)) {
+			goto release;
 		}
+		mcconf->foc_motor_flux_linkage = *linkage;
+		mcconf->foc_observer_gain = 0.5e3 / SQ(*linkage);
+		mc_interface_set_configuration(mcconf);
+
+		// Give the observer time to settle
+		chThdSleepMilliseconds(100);
+
+		// Turn off the FETs
+		mcpwm_foc_stop_pwm(mc_interface_get_motor_thread() == 2);
+
+		// Clear any lingering current set points
+		mcpwm_foc_set_current(0.0);
+
+		// Let the H-bridges settle
+		chThdSleepMilliseconds(5);
+	} else {
+		*linkage = 0.0;
+	}
+
+	fault = measure_coasting_flux(linkage_undriven, undriven_samples, enc_offset, enc_ratio, enc_inverted);
+	*result = *linkage > 0.0f || *linkage_undriven > 0.0f;
+
+release:
+	// Check for a fault during the final settling interval.
+	if (fault == FAULT_CODE_NONE) {
+		fault = mc_interface_get_fault();
 	}
 
 	// Some functions use 0 to detect a failure
 	if (fault != FAULT_CODE_NONE) {
+		*result = false;
+		*undriven_samples = 0.0f;
 		*linkage_undriven = 0.0;
 		*linkage = 0.0;
 	}
@@ -1344,7 +1133,12 @@ __attribute__((section(".text2"))) int conf_general_measure_flux_linkage_openloo
  * @return
  * The fault code
  */
-__attribute__((section(".text2"))) int conf_general_autodetect_apply_sensors_foc(float current,
+// The .text2 sector has no room for this and the next function on
+// two-motor controllers.
+#ifndef HW_HAS_DUAL_MOTORS
+CONF_TEXT2
+#endif
+int conf_general_autodetect_apply_sensors_foc(float current,
 											  bool store_mcconf_on_success, bool send_mcconf_on_success, int *result) {
 	*result = -1;
 	int fault = FAULT_CODE_NONE;
@@ -1518,7 +1312,10 @@ __attribute__((section(".text2"))) int conf_general_autodetect_apply_sensors_foc
 	return fault;
 }
 
-__attribute__((section(".text2"))) void conf_general_calc_apply_foc_cc_kp_ki_gain(mc_configuration *mcconf, float tc) {
+#ifndef HW_HAS_DUAL_MOTORS
+CONF_TEXT2
+#endif
+void conf_general_calc_apply_foc_cc_kp_ki_gain(mc_configuration *mcconf, float tc) {
 	float r = mcconf->foc_motor_r;
 	float l = mcconf->foc_motor_l;
 	float lambda = mcconf->foc_motor_flux_linkage;
@@ -1534,7 +1331,7 @@ __attribute__((section(".text2"))) void conf_general_calc_apply_foc_cc_kp_ki_gai
 	mcconf->foc_observer_gain = gain * 1e6;
 }
 
-__attribute__((section(".text2"))) static int measure_r_l_imax(float current_min, float current_max,
+CONF_TEXT2 static int measure_r_l_imax(float current_min, float current_max,
 							float max_power_loss, float *r, float *l, float *ld_lq_diff, float *i_max) {
 	float current_start = current_max / 50;
 	if (current_start < (current_min * 1.1)) {
@@ -1548,8 +1345,11 @@ __attribute__((section(".text2"))) static int measure_r_l_imax(float current_min
 
 	const float res_old = mcconf->foc_motor_r;
 
-	float i_last = 0.0;
-	for (float i = current_start;i < current_max;i *= 1.5) {
+	// Leave room for the alignment transient. Only the R/L probe is
+	// capped here. The loss budget still sets the final drive current.
+	current_max = fminf(current_max, 0.35f * mcconf->l_abs_current_max);
+	float i_last = fminf(current_start, current_max);
+	for (float i = current_start;i < current_max;i *= 1.5f) {
 		float res_tmp = 0.0;
 		fault = mcpwm_foc_measure_resistance(i, 5, false, &res_tmp);
 		i_last = i;
@@ -1725,6 +1525,83 @@ static void detect_sensors_task(void *arg) {
 }
 #endif
 
+// The resistive drop alone can reach the duty target on high-resistance
+// windings. Leave room for back-EMF without increasing the test speed limit.
+static float flux_test_current(float max_current, float resistance) {
+	float drop = 0.07f * mc_interface_get_input_voltage_filtered();
+	return fminf(0.4f * max_current, drop / resistance);
+}
+
+// A new R, L and flux measurement may describe a different motor.
+// Preserve other sensor and observer choices while dropping both fits.
+static void hfi_reset_profile(mc_configuration *c) {
+	if (c->foc_sensor_mode == FOC_SENSOR_MODE_LC_HFI) {
+		c->foc_sensor_mode = FOC_SENSOR_MODE_SENSORLESS;
+	}
+	c->foc_flux_lq = MCCONF_FOC_FLUX_LQ;
+	c->foc_flux_drop = MCCONF_FOC_FLUX_DROP;
+	c->foc_lc_hfi_invert = MCCONF_FOC_LC_HFI_INVERT;
+	c->foc_lc_hfi_current = MCCONF_FOC_LC_HFI_CURRENT;
+	c->foc_lc_hfi_load = MCCONF_FOC_LC_HFI_LOAD;
+	c->foc_lc_hfi_cross[0] = MCCONF_FOC_LC_HFI_CROSS_0;
+	c->foc_lc_hfi_cross[1] = MCCONF_FOC_LC_HFI_CROSS_1;
+	c->foc_lc_hfi_slot = MCCONF_FOC_LC_HFI_SLOT;
+	c->foc_lc_hfi_bias = MCCONF_FOC_LC_HFI_BIAS;
+	c->foc_lc_hfi_floor = MCCONF_FOC_LC_HFI_FLOOR;
+}
+
+static void configure_detection(mc_configuration *mcconf) {
+	// Use an uncalibrated observer during detection. Retain the original
+	// profiles in mcconf_old until the electrical measurements succeed.
+	hfi_reset_profile(mcconf);
+	mcconf->motor_type = MOTOR_TYPE_FOC;
+	mcconf->foc_sensor_mode = FOC_SENSOR_MODE_SENSORLESS;
+	mcconf->foc_f_zv = 10000.0; // Lower f_zv => less dead-time distortion
+	mcconf->foc_current_kp = 0.0005;
+	// The 200 ms linear ramp integrates roughly 0.1 * Istart before the
+	// current moves. Allow the integrator to overcome one dead-time drop.
+	float start = fmaxf(1.1f * mcconf->cc_min_current, MCCONF_L_CURRENT_MAX / 50.f);
+	float drop = mc_interface_get_input_voltage_filtered() * mcconf->foc_f_zv * (HW_DEAD_TIME_NSEC * 1.0e-9f);
+	mcconf->foc_current_ki = fminf(66.f, fmaxf(3.f, 12.f * drop / start));
+	mcconf->l_current_max = MCCONF_L_CURRENT_MAX;
+	mcconf->l_current_min = MCCONF_L_CURRENT_MIN;
+	mcconf->l_abs_current_max = MCCONF_L_MAX_ABS_CURRENT;
+	mcconf->l_current_max_scale = MCCONF_L_CURRENT_MAX_SCALE;
+	mcconf->l_current_min_scale = MCCONF_L_CURRENT_MIN_SCALE;
+	mcconf->l_watt_max = MCCONF_L_WATT_MAX;
+	mcconf->l_watt_min = MCCONF_L_WATT_MIN;
+	mcconf->l_max_erpm = MCCONF_L_RPM_MAX;
+	mcconf->l_min_erpm = MCCONF_L_RPM_MIN;
+}
+
+static void apply_detection(mc_configuration *conf, float i_max, float r, float l,
+		float ld_lq_diff, float lambda) {
+	conf->l_current_max = i_max;
+	conf->l_current_min = -i_max;
+#ifndef HW_NO_ABS_MAX_CALC
+	float abs_max = i_max * 1.5;
+	utils_truncate_number(&abs_max, HW_LIM_CURRENT_ABS);
+	conf->l_abs_current_max = abs_max;
+#endif
+	conf->motor_type = MOTOR_TYPE_FOC;
+	conf->foc_motor_r = r;
+	conf->foc_motor_l = l;
+	conf->foc_motor_ld_lq_diff = ld_lq_diff;
+	conf->foc_motor_flux_linkage = lambda;
+	hfi_reset_profile(conf);
+	// Leave a dead-time interval at either end of a centered pulse.
+	// Never raise a duty limit the user has already set.
+	conf->l_max_duty = fminf(conf->l_max_duty,
+			1.0f - 2.0f * conf->foc_f_zv * (HW_DEAD_TIME_NSEC * 1.0e-9f));
+
+	if (mc_interface_temp_motor_filtered() > -10.0f) {
+		conf->foc_temp_comp_base_temp = mc_interface_temp_motor_filtered();
+		conf->foc_temp_comp = true;
+	}
+	conf_general_calc_apply_foc_cc_kp_ki_gain(conf, 1000.0f);
+	mc_interface_set_configuration(conf);
+}
+
 /**
  * Detect and apply all parameters, current limits and sensors. This is done for
  * both motors on dual controllers.
@@ -1775,39 +1652,12 @@ int conf_general_detect_apply_all_foc(float max_power_loss,
 	mc_interface_select_motor_thread(1);
 #endif
 
-	mcconf->motor_type = MOTOR_TYPE_FOC;
-	mcconf->foc_sensor_mode = FOC_SENSOR_MODE_SENSORLESS;
-	mcconf->foc_f_zv = 10000.0; // Lower f_zv => less dead-time distortion
-	mcconf->foc_current_kp = 0.0005;
-	mcconf->foc_current_ki = 1.0;
-	mcconf->l_current_max = MCCONF_L_CURRENT_MAX;
-	mcconf->l_current_min = MCCONF_L_CURRENT_MIN;
-	mcconf->l_abs_current_max = MCCONF_L_MAX_ABS_CURRENT;			
-	mcconf->l_current_max_scale = MCCONF_L_CURRENT_MAX_SCALE;
-	mcconf->l_current_min_scale = MCCONF_L_CURRENT_MIN_SCALE;
-	mcconf->l_watt_max = MCCONF_L_WATT_MAX;
-	mcconf->l_watt_min = MCCONF_L_WATT_MIN;
-	mcconf->l_max_erpm = MCCONF_L_RPM_MAX;
-	mcconf->l_min_erpm = MCCONF_L_RPM_MIN;
+	configure_detection(mcconf);
 	mc_interface_set_configuration(mcconf);
 
 #ifdef HW_HAS_DUAL_MOTORS
-	mcconf_second->motor_type = MOTOR_TYPE_FOC;
-	mcconf_second->foc_sensor_mode = FOC_SENSOR_MODE_SENSORLESS;
-	mcconf_second->foc_f_zv = 10000.0; // Lower f_zv => less dead-time distortion
-	mcconf_second->foc_current_kp = 0.0005;
-	mcconf_second->foc_current_ki = 1.0;
-	mcconf_second->l_current_max = MCCONF_L_CURRENT_MAX;
-	mcconf_second->l_current_min = MCCONF_L_CURRENT_MIN;
-	mcconf_second->l_abs_current_max = MCCONF_L_MAX_ABS_CURRENT;
-	mcconf_second->l_current_max_scale = MCCONF_L_CURRENT_MAX_SCALE;
-	mcconf_second->l_current_min_scale = MCCONF_L_CURRENT_MIN_SCALE;
-	mcconf_second->l_watt_max = MCCONF_L_WATT_MAX;
-	mcconf_second->l_watt_min = MCCONF_L_WATT_MIN;
-	mcconf_second->l_max_erpm = MCCONF_L_RPM_MAX;
-	mcconf_second->l_min_erpm = MCCONF_L_RPM_MIN;
-
 	mc_interface_select_motor_thread(2);
+	configure_detection(mcconf_second);
 	mc_interface_set_configuration(mcconf_second);
 	mc_interface_select_motor_thread(1);
 #endif
@@ -1914,7 +1764,7 @@ int conf_general_detect_apply_all_foc(float max_power_loss,
 
 #ifdef HW_HAS_DUAL_MOTORS
 	measure_flux_linkage_arg_t linkage_args;
-	linkage_args.current = r_l_imax_args.i_max / 2.5;
+	linkage_args.current = flux_test_current(r_l_imax_args.i_max, r_l_imax_args.r);
 	linkage_args.duty = 0.3;
 	linkage_args.erpm_per_sec = 1800;
 	linkage_args.res = r_l_imax_args.r;
@@ -1929,7 +1779,7 @@ int conf_general_detect_apply_all_foc(float max_power_loss,
 	bool res;
 	float enc_offset = 0.0, enc_ratio = 0.0;
 	bool enc_inverted = 0.0;
-	faultM1 = conf_general_measure_flux_linkage_openloop(i_max / 2.5, 0.3, 1800, r, l,
+	faultM1 = conf_general_measure_flux_linkage_openloop(flux_test_current(i_max, r), 0.3f, 1800, r, l,
 														 &lambda, &lambda_undriven, &lambda_undriven_samples, &res,
 														 &enc_offset, &enc_ratio, &enc_inverted);
 
@@ -1973,55 +1823,18 @@ int conf_general_detect_apply_all_foc(float max_power_loss,
 	}
 
 	if (res && res_linkage_m2) {
-		mcconf_old->l_current_max = i_max;
-		mcconf_old->l_current_min = -i_max;
-#ifndef HW_NO_ABS_MAX_CALC
-		float abs_max = i_max * 1.5;
-		utils_truncate_number(&abs_max, HW_LIM_CURRENT_ABS);
-		mcconf_old->l_abs_current_max = abs_max;
-#endif
-		mcconf_old->motor_type = MOTOR_TYPE_FOC;
-		mcconf_old->foc_motor_r = r;
-		mcconf_old->foc_motor_l = l;
-		mcconf_old->foc_motor_ld_lq_diff = ld_lq_diff;
-		mcconf_old->foc_motor_flux_linkage = lambda;
-
 		if (enc_offset >= 0.0 && enc_ratio >= 0.0) {
 			mcconf_old->foc_encoder_offset = enc_offset;
 			mcconf_old->foc_encoder_ratio = enc_ratio;
 			mcconf_old->foc_encoder_inverted = enc_inverted;
 		}
 
-		if (mc_interface_temp_motor_filtered() > -10) {
-			mcconf_old->foc_temp_comp_base_temp = mc_interface_temp_motor_filtered();
-			mcconf_old->foc_temp_comp = true;
-		}
-
-		conf_general_calc_apply_foc_cc_kp_ki_gain(mcconf_old, 1000);
-		mc_interface_set_configuration(mcconf_old);
+		apply_detection(mcconf_old, i_max, r, l, ld_lq_diff, lambda);
 
 #ifdef HW_HAS_DUAL_MOTORS
-		mcconf_old_second->l_current_max = r_l_imax_args.i_max;
-		mcconf_old_second->l_current_min = -r_l_imax_args.i_max;
-#ifndef HW_NO_ABS_MAX_CALC
-		abs_max = r_l_imax_args.i_max * 1.5;
-		utils_truncate_number(&abs_max, HW_LIM_CURRENT_ABS);
-		mcconf_old_second->l_abs_current_max = abs_max;
-#endif
-		mcconf_old_second->motor_type = MOTOR_TYPE_FOC;
-		mcconf_old_second->foc_motor_r = r_l_imax_args.r;
-		mcconf_old_second->foc_motor_l = r_l_imax_args.l;
-		mcconf_old_second->foc_motor_ld_lq_diff = r_l_imax_args.ld_lq_diff;
-		mcconf_old_second->foc_motor_flux_linkage = linkage_args.linkage;
-		conf_general_calc_apply_foc_cc_kp_ki_gain(mcconf_old_second, 1000);
 		mc_interface_select_motor_thread(2);
-
-		if (mc_interface_temp_motor_filtered() > -10) {
-			mcconf_old_second->foc_temp_comp_base_temp = mc_interface_temp_motor_filtered();
-			mcconf_old_second->foc_temp_comp = true;
-		}
-
-		mc_interface_set_configuration(mcconf_old_second);
+		apply_detection(mcconf_old_second, r_l_imax_args.i_max, r_l_imax_args.r, r_l_imax_args.l,
+				r_l_imax_args.ld_lq_diff, linkage_args.linkage);
 		mc_interface_select_motor_thread(1);
 #endif
 
