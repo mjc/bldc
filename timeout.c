@@ -24,6 +24,8 @@
 #include "utils.h"
 #include "main.h"
 
+extern volatile uint8_t flash_helper_bl_arm;
+
 // Private variables
 static volatile bool init_done = false;
 static volatile systime_t timeout_msec;
@@ -223,6 +225,7 @@ bool timeout_flash_lock(void) {
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+	flash_helper_bl_arm >>= 1;
 	return true;
 }
 
@@ -248,6 +251,7 @@ bool timeout_flash_program_word(uint32_t address, uint32_t data) {
 	}
 
 	if (ok) {
+		flash_helper_bl_arm = 0;
 		FLASH_Unlock();
 		FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 				FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);

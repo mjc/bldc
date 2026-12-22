@@ -114,7 +114,8 @@ static uint16_t flash_op(flash_op_t op, uint32_t offset, uint8_t *data, uint32_t
 // Private variables
 // 0 = unchecked, 1 = invalid, 2 = valid
 static uint8_t code_checks[3] = {0};
-static volatile bool bootloader_write_armed = false;
+// 0 = disarmed, 1 = decayed by timeout_flash_lock (valid only inside BL lock; blocks BL writes outside), 2 = armed
+volatile uint8_t __attribute__((section(".bss.bl_arm"))) flash_helper_bl_arm = 0;
 
 // Private constants
 
@@ -448,8 +449,9 @@ static uint16_t flash_op(flash_op_t op, uint32_t offset, uint8_t *data, uint32_t
 		}
 	}
 
-	if ((op == OP_WRITE_BOOT && !bootloader_write_armed) ||
-			(((uint32_t)op & 7U) == OP_WRITE_NVM && (bootloader_write_armed || bootloader_present()))) {
+	uint8_t arm = flash_helper_bl_arm;
+	if ((op == OP_WRITE_BOOT && arm != 2U) ||
+			(((uint32_t)op & 7U) == OP_WRITE_NVM && (arm == 2U || bootloader_present()))) {
 		return FLASH_ERROR_OPERATION;
 	}
 
@@ -458,16 +460,16 @@ static uint16_t flash_op(flash_op_t op, uint32_t offset, uint8_t *data, uint32_t
 	}
 
 	uint16_t res = FLASH_ERROR_OPERATION;
-	if (op == OP_WRITE_BOOT) {
-		if (!bootloader_write_armed) {
+	if (sec_off == 3U && op != OP_ERASE_BOOT) {
+		arm = flash_helper_bl_arm;
+		if (arm == 1U) {
+			flash_helper_bl_arm = 2U;
+			if (op != OP_WRITE_BOOT) {
+				goto unlock;
+			}
+		} else if (op == OP_WRITE_BOOT || bootloader_present()) {
 			goto unlock;
 		}
-	} else if (op != OP_ERASE_BOOT) {
-		if (((uint32_t)op & 7U) == OP_WRITE_NVM &&
-				(bootloader_write_armed || bootloader_present())) {
-			goto unlock;
-		}
-		bootloader_write_armed = false;
 	}
 
 	if (sec_off < 3U) {
@@ -482,8 +484,8 @@ static uint16_t flash_op(flash_op_t op, uint32_t offset, uint8_t *data, uint32_t
 				break;
 			}
 		}
-		if (op == OP_ERASE_BOOT) {
-			bootloader_write_armed = (res == FLASH_COMPLETE);
+		if (op == OP_ERASE_BOOT && res == FLASH_COMPLETE) {
+			flash_helper_bl_arm = 2U;
 		}
 	} else {
 		uint32_t addr = ADDR_FLASH_SECTOR_0 + ((sec_off + 4U) << 17) + offset;
