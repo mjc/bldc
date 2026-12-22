@@ -329,10 +329,13 @@ void flash_helper_jump_to_bootloader(void) {
 	palSetPadMode(HW_UART_TX_PORT, HW_UART_TX_PIN, PAL_MODE_INPUT);
 	palSetPadMode(HW_UART_RX_PORT, HW_UART_RX_PIN, PAL_MODE_INPUT);
 
-	// Disable watchdog
-	timeout_configure_IWDT_slowest();
+	// Serialize with timeout_flash_unlock() so IWDG cannot be restored to 12 ms
+	// before interrupts are disabled and the bootloader runs.
+	if (!timeout_flash_lock() || !new_app_ready_for_bootloader()) {
+		NVIC_SystemReset();
+	}
 
-	chSysDisable();
+	FLASH_Lock();
 
 	// Map the flash back to address 0, see foc_memory_init in main.c
 	SYSCFG_MemoryRemapConfig(SYSCFG_MemoryRemap_Flash);
