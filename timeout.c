@@ -182,15 +182,20 @@ void timeout_configure_IWDT(void) {
 bool timeout_flash_lock(void) {
 	chMtxLock(&flash_mtx);
 
-	mc_interface_ignore_input_both(5000);
-	mc_interface_release_motor_override_both();
-	if (!mc_interface_wait_for_motor_release_both(3.0)) {
+	if (!mc_interface_maintenance_inhibit_acquire(3.0f)) {
 		chMtxUnlock(&flash_mtx);
 		return false;
 	}
 
 	timeout_configure_IWDT_slowest();
 	utils_sys_lock_cnt();
+	if (!mc_interface_maintenance_is_safe()) {
+		mc_interface_maintenance_inhibit_release(0);
+		utils_sys_unlock_cnt();
+		timeout_configure_IWDT();
+		chMtxUnlock(&flash_mtx);
+		return false;
+	}
 
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
@@ -200,7 +205,7 @@ bool timeout_flash_lock(void) {
 
 void timeout_flash_unlock(int ignore_ms) {
 	FLASH_Lock();
-	mc_interface_ignore_input_both(ignore_ms);
+	mc_interface_maintenance_inhibit_release(ignore_ms);
 	utils_sys_unlock_cnt();
 	timeout_configure_IWDT();
 	chMtxUnlock(&flash_mtx);

@@ -294,6 +294,10 @@ __attribute__((section(".text2"))) static bool read_eeprom_var(eeprom_var *v, in
 }
 
 __attribute__((section(".text2"))) static bool store_eeprom_var(eeprom_var *v, int address, uint16_t base) {
+	if (v == NULL) {
+		return false;
+	}
+
 	bool is_ok = true;
 	uint16_t var0, var1;
 

@@ -406,7 +406,7 @@ static uint16_t erase_sector(uint32_t sector) {
 
 	uint16_t res = FLASH_EraseSector(sector, ERASE_VOLTAGE_RANGE);
 
-	timeout_flash_unlock(100);
+	timeout_flash_unlock(res == FLASH_COMPLETE ? 100 : 5000);
 	return res;
 }
 
