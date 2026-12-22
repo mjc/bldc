@@ -24,6 +24,7 @@
 #include "lbm_image.h"
 #include "commands.h"
 #include "flash_helper.h"
+#include "timeout.h"
 #include "buffer.h"
 #include "main.h"
 #include "lispbm.h"
@@ -862,13 +863,14 @@ static bool image_write(uint32_t w, int32_t ix, bool const_heap) {
 		return false;
 	}
 
-	FLASH_Unlock();
-	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
-	FLASH_ProgramWord((uint32_t)(image_ptr + ix), w);
-	FLASH_Lock();
+	if (!timeout_flash_lock()) {
+		return false;
+	}
 
-	if (image_ptr[ix] != w) {
+	FLASH_Status status = FLASH_ProgramWord((uint32_t)(image_ptr + ix), w);
+	timeout_flash_unlock(100);
+
+	if (status != FLASH_COMPLETE || image_ptr[ix] != w) {
 		return false;
 	}
 
