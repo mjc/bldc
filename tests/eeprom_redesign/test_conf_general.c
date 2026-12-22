@@ -37,9 +37,9 @@ static uint32_t g_nor_violations = 0;
 static uint32_t g_oob_errors = 0;
 static uint32_t g_dcache_active_flash_ops = 0;
 static uint32_t g_dcache_reset_calls = 0;
-static app_configuration g_appconf_pool_buf;
-static bool g_appconf_pool_in_use = false;
-static bool g_appconf_pool_exhausted = false;
+static mc_configuration g_mcconf_pool_buf;
+static bool g_mcconf_pool_in_use = false;
+static bool g_mcconf_pool_exhausted = false;
 static void (*g_on_motor_release_wait)(void) = NULL;
 
 static int g_failures = 0;
@@ -245,25 +245,37 @@ unsigned short app_calc_crc(app_configuration *conf) {
 	return crc;
 }
 unsigned mc_interface_calc_crc(mc_configuration *conf, bool is_motor_2) {
-	(void)conf; (void)is_motor_2; return 0;
+	(void)is_motor_2;
+	unsigned short crc_old = conf->crc;
+	conf->crc = 0;
+	const uint8_t *bytes = (const uint8_t *)conf;
+	uint16_t crc = 0xFFFFU;
+	for (size_t i = 0; i < sizeof(*conf); i++) {
+		crc ^= (uint16_t)bytes[i] << 8;
+		for (int b = 0; b < 8; b++) {
+			crc = (crc & 0x8000U) ? (uint16_t)((crc << 1) ^ 0x1021U) : (uint16_t)(crc << 1);
+		}
+	}
+	conf->crc = crc_old;
+	return crc;
 }
 void confgenerator_set_defaults_appconf(app_configuration *conf) { memset(conf, 0, sizeof(*conf)); }
 void confgenerator_set_defaults_mcconf(mc_configuration *conf) { memset(conf, 0, sizeof(*conf)); }
 void terminal_add_fault_data(fault_data *data) { (void)data; }
-app_configuration *mempools_alloc_appconf(void) {
-	if (g_appconf_pool_exhausted || g_appconf_pool_in_use) {
+app_configuration *mempools_alloc_appconf(void) { return NULL; }
+void mempools_free_appconf(app_configuration *conf) { (void)conf; }
+mc_configuration *mempools_alloc_mcconf(void) {
+	if (g_mcconf_pool_exhausted || g_mcconf_pool_in_use) {
 		return NULL;
 	}
-	g_appconf_pool_in_use = true;
-	return &g_appconf_pool_buf;
+	g_mcconf_pool_in_use = true;
+	return &g_mcconf_pool_buf;
 }
-void mempools_free_appconf(app_configuration *conf) {
-	if (conf == &g_appconf_pool_buf) {
-		g_appconf_pool_in_use = false;
+void mempools_free_mcconf(mc_configuration *conf) {
+	if (conf == &g_mcconf_pool_buf) {
+		g_mcconf_pool_in_use = false;
 	}
 }
-mc_configuration *mempools_alloc_mcconf(void) { return NULL; }
-void mempools_free_mcconf(mc_configuration *conf) { (void)conf; }
 void timeout_configure(systime_t timeout, float brake_current, KILL_SW_MODE kill_sw_mode) {
 	(void)timeout; (void)brake_current; (void)kill_sw_mode;
 }
@@ -327,8 +339,8 @@ static void sim_reset_all(void) {
 	g_oob_errors = 0;
 	g_dcache_active_flash_ops = 0;
 	g_dcache_reset_calls = 0;
-	g_appconf_pool_in_use = false;
-	g_appconf_pool_exhausted = false;
+	g_mcconf_pool_in_use = false;
+	g_mcconf_pool_exhausted = false;
 	g_on_motor_release_wait = NULL;
 	mock_flash_regs.ACR = FLASH_ACR_DCEN;
 	conf_general_init();
@@ -535,23 +547,11 @@ static void test_store_appconf_snapshots_before_motor_release_wait(void) {
 	g_live_appconf.app_to_use = APP_PPM;
 	g_live_appconf.crc = 0x1234U;
 
-	/* Pool exhaustion must fail cleanly without touching flash or g_backup. */
-	g_appconf_pool_exhausted = true;
-	uint32_t entries_before = g_maintenance_entries;
-	uint32_t unlocks_before = g_flash_unlock_calls;
-	CHECK(!conf_general_store_app_configuration(&g_live_appconf),
-			"expected failure when appconf pool is exhausted");
-	CHECK(g_maintenance_entries == entries_before, "pool exhaustion entered maintenance");
-	CHECK(g_flash_unlock_calls == unlocks_before, "pool exhaustion unlocked flash");
-	CHECK(g_backup.can_id == 0U, "pool exhaustion modified g_backup");
-	g_appconf_pool_exhausted = false;
-
 	/* Mutating the caller's live struct during the motor-release wait must not
 	 * skew the CRC, saved bytes, or g_backup update away from the pre-wait snapshot. */
 	g_on_motor_release_wait = mutate_live_appconf_during_wait;
 	CHECK(conf_general_store_app_configuration(&g_live_appconf), "appconf store failed");
 	CHECK(g_on_motor_release_wait == NULL, "motor-release wait callback did not run");
-	CHECK(!g_appconf_pool_in_use, "appconf snapshot buffer leaked after store");
 
 	/* Caller's live struct keeps its post-wait mutations and original crc sentinel. */
 	CHECK(g_live_appconf.controller_id == 99U, "caller live controller_id overwritten");
@@ -578,15 +578,74 @@ static void test_store_appconf_snapshots_before_motor_release_wait(void) {
 	CHECK(readback.crc == app_calc_crc(&readback), "stored appconf CRC mismatch");
 	CHECK(g_nor_violations == 0U && g_oob_errors == 0U, "flash physics violation");
 
-	/* Motor-release timeout must free the snapshot and leave g_backup untouched. */
+	/* Motor-release timeout must leave g_backup untouched. */
 	g_motor_release_ok = false;
 	g_live_appconf.controller_id = 55U;
 	g_live_appconf.can_baud_rate = CAN_BAUD_250K;
 	CHECK(!conf_general_store_app_configuration(&g_live_appconf),
 			"expected failure on motor-release timeout");
-	CHECK(!g_appconf_pool_in_use, "appconf snapshot buffer leaked after timeout");
 	CHECK(g_backup.can_id == 11U, "timeout modified g_backup.can_id");
 	CHECK(g_backup.can_baud == CAN_BAUD_500K, "timeout modified g_backup.can_baud");
+	g_motor_release_ok = true;
+}
+
+static mc_configuration g_live_mcconf;
+
+static void mutate_live_mcconf_during_wait(void) {
+	g_live_mcconf.lo_current_max = 123.0f;
+	g_live_mcconf.lo_current_min = -45.0f;
+	g_live_mcconf.foc_f_zv = 40000.0f;
+	g_live_mcconf.l_current_max = 99.0f;
+}
+
+static void test_store_mcconf_snapshots_before_motor_release_wait(void) {
+	sim_reset_all();
+
+	memset(&g_live_mcconf, 0, sizeof(g_live_mcconf));
+	g_live_mcconf.lo_current_max = 42.0f;
+	g_live_mcconf.lo_current_min = -32.0f;
+	g_live_mcconf.foc_f_zv = 25000.0f;
+	g_live_mcconf.l_current_max = 60.0f;
+	g_live_mcconf.crc = 0x5678U;
+
+	/* Pool exhaustion must fail cleanly without entering maintenance or unlocking flash. */
+	g_mcconf_pool_exhausted = true;
+	uint32_t entries_before = g_maintenance_entries;
+	uint32_t unlocks_before = g_flash_unlock_calls;
+	CHECK(!conf_general_store_mc_configuration(&g_live_mcconf, false),
+			"expected failure when mcconf pool is exhausted");
+	CHECK(g_maintenance_entries == entries_before, "pool exhaustion entered maintenance");
+	CHECK(g_flash_unlock_calls == unlocks_before, "pool exhaustion unlocked flash");
+	g_mcconf_pool_exhausted = false;
+
+	/* Mutating the caller's live struct during the motor-release wait must not
+	 * skew the CRC or saved bytes away from the pre-wait snapshot. */
+	g_on_motor_release_wait = mutate_live_mcconf_during_wait;
+	CHECK(conf_general_store_mc_configuration(&g_live_mcconf, false), "mcconf store failed");
+	CHECK(g_on_motor_release_wait == NULL, "motor-release wait callback did not run");
+	CHECK(!g_mcconf_pool_in_use, "mcconf snapshot buffer leaked after store");
+
+	/* Caller's live struct keeps its post-wait mutations and original crc sentinel. */
+	CHECK(g_live_mcconf.lo_current_max == 123.0f, "caller live lo_current_max overwritten");
+	CHECK(g_live_mcconf.lo_current_min == -45.0f, "caller live lo_current_min overwritten");
+	CHECK(g_live_mcconf.crc == 0x5678U, "caller live crc was mutated");
+
+	mc_configuration readback;
+	memset(&readback, 0xAA, sizeof(readback));
+	conf_general_read_mc_configuration(&readback, false);
+	CHECK(readback.lo_current_max == 42.0f, "stored lo_current_max mismatch");
+	CHECK(readback.lo_current_min == -32.0f, "stored lo_current_min mismatch");
+	CHECK(readback.foc_f_zv == 25000.0f, "stored foc_f_zv mismatch");
+	CHECK(readback.l_current_max == 60.0f, "stored l_current_max mismatch");
+	CHECK(readback.crc == mc_interface_calc_crc(&readback, false), "stored mcconf CRC mismatch");
+	CHECK(g_nor_violations == 0U && g_oob_errors == 0U, "flash physics violation");
+
+	/* Motor-release timeout must free the snapshot without leaking. */
+	g_motor_release_ok = false;
+	g_live_mcconf.lo_current_max = 77.0f;
+	CHECK(!conf_general_store_mc_configuration(&g_live_mcconf, false),
+			"expected failure on motor-release timeout");
+	CHECK(!g_mcconf_pool_in_use, "mcconf snapshot buffer leaked after timeout");
 	g_motor_release_ok = true;
 }
 
@@ -598,6 +657,7 @@ int main(void) {
 	test_dcache_disabled_during_flash_ops_and_restored();
 	test_conf_general_init_checks_ee_init_status();
 	test_store_appconf_snapshots_before_motor_release_wait();
+	test_store_mcconf_snapshots_before_motor_release_wait();
 
 	if (g_failures > 0) {
 		fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);

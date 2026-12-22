@@ -72,6 +72,7 @@ bool conf_general_permanent_nrf_found = false;
 CONF_RAM4 volatile backup_data g_backup;
 static MUTEX_DECL(m_eeprom_mtx);
 static backup_data m_backup_staging;
+static app_configuration m_appconf_staging;
 static bool m_dcache_was_enabled = false;
 
 static void eeprom_dcache_reset(void) {
@@ -292,7 +293,7 @@ static bool store_halfwords_transaction_locked(uint16_t base, const uint8_t *byt
 	}
 
 	eeprom_dcache_resume();
-	timeout_flash_unlock(100);
+	timeout_flash_unlock(is_ok ? 100 : 5000);
 
 	return is_ok;
 }
@@ -323,7 +324,7 @@ bool conf_general_eeprom_compact(void) {
 	bool is_ok = (EE_Compact() == FLASH_COMPLETE);
 
 	eeprom_dcache_resume();
-	timeout_flash_unlock(100);
+	timeout_flash_unlock(is_ok ? 100 : 5000);
 	chMtxUnlock(&m_eeprom_mtx);
 
 	return is_ok;
@@ -356,7 +357,10 @@ CONF_TEXT2 bool conf_general_read_eeprom_var_hw(eeprom_var *v, int address) {
 	if (address < 0 || address >= EEPROM_VARS_HW) {
 		return false;
 	}
-	return read_eeprom_var(v, address, EEPROM_BASE_HW);
+	chMtxLock(&m_eeprom_mtx);
+	bool is_ok = read_eeprom_var(v, address, EEPROM_BASE_HW);
+	chMtxUnlock(&m_eeprom_mtx);
+	return is_ok;
 }
 
 /**
@@ -375,7 +379,10 @@ CONF_TEXT2 bool conf_general_read_eeprom_var_custom(eeprom_var *v, int address) 
 	if (address < 0 || address >= EEPROM_VARS_CUSTOM) {
 		return false;
 	}
-	return read_eeprom_var(v, address, EEPROM_BASE_CUSTOM);
+	chMtxLock(&m_eeprom_mtx);
+	bool is_ok = read_eeprom_var(v, address, EEPROM_BASE_CUSTOM);
+	chMtxUnlock(&m_eeprom_mtx);
+	return is_ok;
 }
 
 /**
@@ -456,6 +463,8 @@ CONF_TEXT2 void conf_general_read_app_configuration(app_configuration *conf) {
 	uint8_t *conf_addr = (uint8_t*)conf;
 	uint16_t var;
 
+	chMtxLock(&m_eeprom_mtx);
+
 	for (unsigned int i = 0;i < (sizeof(app_configuration) / 2);i++) {
 		if (EE_ReadVariable(EEPROM_BASE_APPCONF + i, &var) == 0) {
 			conf_addr[2 * i] = (var >> 8) & 0xFF;
@@ -470,12 +479,9 @@ CONF_TEXT2 void conf_general_read_app_configuration(app_configuration *conf) {
 #ifdef TEST_BAD_APP_CRC
 	conf->crc++;
 #endif
-	if(conf->crc != app_calc_crc(conf)) {
+	bool crc_mismatch = (conf->crc != app_calc_crc(conf));
+	if (crc_mismatch) {
 		is_ok = false;
-//		mc_interface_fault_stop(FAULT_CODE_FLASH_CORRUPTION_APP_CFG, false, false);
-		fault_data f = {0};
-		f.fault = FAULT_CODE_FLASH_CORRUPTION_APP_CFG;
-		terminal_add_fault_data(&f);
 	}
 
 	// Set the default configuration
@@ -483,6 +489,15 @@ CONF_TEXT2 void conf_general_read_app_configuration(app_configuration *conf) {
 		confgenerator_set_defaults_appconf(conf);
 		conf->can_baud_rate = g_backup.can_baud;
 		conf->controller_id = g_backup.can_id;
+	}
+
+	chMtxUnlock(&m_eeprom_mtx);
+
+	if (crc_mismatch) {
+//		mc_interface_fault_stop(FAULT_CODE_FLASH_CORRUPTION_APP_CFG, false, false);
+		fault_data f = {0};
+		f.fault = FAULT_CODE_FLASH_CORRUPTION_APP_CFG;
+		terminal_add_fault_data(&f);
 	}
 }
 
@@ -495,49 +510,35 @@ CONF_TEXT2 void conf_general_read_app_configuration(app_configuration *conf) {
 CONF_TEXT2 bool conf_general_store_app_configuration(app_configuration *conf) {
 	chMtxLock(&m_eeprom_mtx);
 
-	app_configuration *snap = mempools_alloc_appconf();
-	if (snap == NULL) {
-		chMtxUnlock(&m_eeprom_mtx);
-		return false;
-	}
-
-	*snap = *conf;
+	// Stage in static storage under m_eeprom_mtx so callers do not draw a
+	// second slot from the 3-entry lockless appconf mempool across the wait.
+	m_appconf_staging = *conf;
 
 	// Some hardware does not have USB and/or UART broken out. On that hardware we always boot with
 	// VESC CAN mode to make it harder to lock yourself out of the device.
 #ifdef HW_BOOT_VESC_CAN
-	snap->can_mode = CAN_MODE_VESC;
+	m_appconf_staging.can_mode = CAN_MODE_VESC;
 #endif
 
-	snap->crc = app_calc_crc(snap);
+	m_appconf_staging.crc = app_calc_crc(&m_appconf_staging);
 
 	bool is_ok = store_halfwords_transaction_locked(EEPROM_BASE_APPCONF,
-			(const uint8_t *)snap, sizeof(app_configuration) / 2);
+			(const uint8_t *)&m_appconf_staging, sizeof(m_appconf_staging) / 2);
 
-	uint8_t controller_id = snap->controller_id;
-	CAN_BAUD can_baud_rate = snap->can_baud_rate;
-
-	mempools_free_appconf(snap);
-	chMtxUnlock(&m_eeprom_mtx);
-
-	if (!is_ok) {
-		return false;
+	if (is_ok) {
+		g_backup.can_id = m_appconf_staging.controller_id;
+		g_backup.can_baud = m_appconf_staging.can_baud_rate;
+		m_backup_staging = g_backup;
+		store_halfwords_transaction_locked(EEPROM_BASE_BACKUP,
+				(const uint8_t *)&m_backup_staging, sizeof(m_backup_staging) / 2);
 	}
 
-	g_backup.can_id = controller_id;
-	g_backup.can_baud = can_baud_rate;
-	conf_general_store_backup_data();
+	chMtxUnlock(&m_eeprom_mtx);
 
 	return is_ok;
 }
 
-/**
- * Read mc_configuration from EEPROM. If this fails, default values will be used.
- *
- * @param conf
- * A pointer to a mc_configuration struct to write the read configuration to.
- */
-CONF_TEXT2 void conf_general_read_mc_configuration(mc_configuration *conf, bool is_motor_2) {
+CONF_TEXT2 static bool read_mc_configuration_locked(mc_configuration *conf, bool is_motor_2) {
 	bool is_ok = true;
 	uint8_t *conf_addr = (uint8_t*)conf;
 	uint16_t var;
@@ -557,12 +558,9 @@ CONF_TEXT2 void conf_general_read_mc_configuration(mc_configuration *conf, bool 
 #ifdef TEST_BAD_MC_CRC
 	conf->crc++;
 #endif
-	if(conf->crc != mc_interface_calc_crc(conf, is_motor_2)) {
+	bool crc_mismatch = (conf->crc != mc_interface_calc_crc(conf, is_motor_2));
+	if (crc_mismatch) {
 		is_ok = false;
-//		mc_interface_fault_stop(FAULT_CODE_FLASH_CORRUPTION_MC_CFG, is_motor_2, false);
-		fault_data f = {0};
-		f.fault = FAULT_CODE_FLASH_CORRUPTION_MC_CFG;
-		terminal_add_fault_data(&f);
 	}
 
 	if (!is_ok) {
@@ -571,6 +569,26 @@ CONF_TEXT2 void conf_general_read_mc_configuration(mc_configuration *conf, bool 
 #ifdef HW_HAS_DUAL_MOTORS
 	stored_f_zv[is_motor_2] = is_ok ? conf->foc_f_zv : 0.f;
 #endif
+	return crc_mismatch;
+}
+
+/**
+ * Read mc_configuration from EEPROM. If this fails, default values will be used.
+ *
+ * @param conf
+ * A pointer to a mc_configuration struct to write the read configuration to.
+ */
+CONF_TEXT2 void conf_general_read_mc_configuration(mc_configuration *conf, bool is_motor_2) {
+	chMtxLock(&m_eeprom_mtx);
+	bool crc_mismatch = read_mc_configuration_locked(conf, is_motor_2);
+	chMtxUnlock(&m_eeprom_mtx);
+
+	if (crc_mismatch) {
+//		mc_interface_fault_stop(FAULT_CODE_FLASH_CORRUPTION_MC_CFG, is_motor_2, false);
+		fault_data f = {0};
+		f.fault = FAULT_CODE_FLASH_CORRUPTION_MC_CFG;
+		terminal_add_fault_data(&f);
+	}
 }
 
 CONF_TEXT2 static bool write_mc_configuration_locked(mc_configuration *conf, bool is_motor_2) {
@@ -595,25 +613,44 @@ CONF_TEXT2 static bool write_mc_configuration_locked(mc_configuration *conf, boo
 CONF_TEXT2 bool conf_general_store_mc_configuration(mc_configuration *conf, bool is_motor_2) {
 	chMtxLock(&m_eeprom_mtx);
 
+	// Snapshot caller-supplied conf before CRC and preflight because callers
+	// such as terminal.c foc_dc_cal pass live m_conf mutated by timer_thread.
+	mc_configuration *snap = mempools_alloc_mcconf();
+	if (snap == NULL) {
+		chMtxUnlock(&m_eeprom_mtx);
+		return false;
+	}
+	*snap = *conf;
+
 #ifdef HW_HAS_DUAL_MOTORS
 	// Both motors share one PWM frequency. Mirror only that field in the
 	// saved record, never the other motor's temporary limits or overrides.
-	bool mirror = stored_f_zv[!is_motor_2] != conf->foc_f_zv;
+	bool mirror = stored_f_zv[!is_motor_2] != snap->foc_f_zv;
 	mc_configuration *other = mirror ? mempools_alloc_mcconf() : NULL;
-	bool is_ok = (!mirror || other) && write_mc_configuration_locked(conf, is_motor_2);
+	bool is_ok = (!mirror || other) && write_mc_configuration_locked(snap, is_motor_2);
+	bool other_crc_mismatch = false;
 	if (other) {
 		if (is_ok) {
-			conf_general_read_mc_configuration(other, !is_motor_2);
-			other->foc_f_zv = conf->foc_f_zv;
+			other_crc_mismatch = read_mc_configuration_locked(other, !is_motor_2);
+			other->foc_f_zv = snap->foc_f_zv;
 			is_ok = write_mc_configuration_locked(other, !is_motor_2);
 		}
 		mempools_free_mcconf(other);
 	}
 #else
-	bool is_ok = write_mc_configuration_locked(conf, is_motor_2);
+	bool is_ok = write_mc_configuration_locked(snap, is_motor_2);
 #endif
 
+	mempools_free_mcconf(snap);
 	chMtxUnlock(&m_eeprom_mtx);
+
+#ifdef HW_HAS_DUAL_MOTORS
+	if (other_crc_mismatch) {
+		fault_data f = {0};
+		f.fault = FAULT_CODE_FLASH_CORRUPTION_MC_CFG;
+		terminal_add_fault_data(&f);
+	}
+#endif
 
 	return is_ok;
 }
