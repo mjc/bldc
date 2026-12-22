@@ -857,9 +857,13 @@ void mc_interface_release_motor(void) {
 
 void mc_interface_release_motor_override(void) {
 	if (IS_DC(&motor_now()->m_conf)) {
-		mcpwm_dc_release_motor();
+		if (mcpwm_dc_init_done()) {
+			mcpwm_dc_release_motor();
+		}
 	} else {
-		mcpwm_foc_release_motor();
+		if (mcpwm_foc_init_done()) {
+			mcpwm_foc_release_motor();
+		}
 	}
 
 	events_add("release_motor_override", 0.0);

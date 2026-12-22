@@ -72,6 +72,8 @@ static atomic_uint g_iwdt_slowest_calls = 0;
 static atomic_uint g_iwdt_normal_calls = 0;
 static atomic_bool g_shutdown_sampling_disabled = false;
 static atomic_uint g_shutdown_in_syslock_violations = 0;
+static atomic_bool g_mcpwm_initialized[2] = { true, true };
+static atomic_uint g_uninit_release_violations = 0;
 static motor_all_state_t g_mock_foc_state[2];
 
 static atomic_int g_inject_reenergize_on_syslock_nth = 0;
@@ -225,8 +227,8 @@ static int current_motor_idx(void) {
 }
 
 int mcpwm_foc_isr_motor(void) { return 0; }
-bool mcpwm_dc_init_done(void) { return true; }
-bool mcpwm_foc_init_done(void) { return true; }
+bool mcpwm_dc_init_done(void) { return atomic_load(&g_mcpwm_initialized[current_motor_idx()]); }
+bool mcpwm_foc_init_done(void) { return atomic_load(&g_mcpwm_initialized[current_motor_idx()]); }
 const motor_all_state_t *mcpwm_foc_get_motor_state(bool is_second_motor) {
 	return &g_mock_foc_state[is_second_motor ? 1 : 0];
 }
@@ -257,8 +259,20 @@ static void record_motor_release(int idx) {
 	}
 }
 
-void mcpwm_dc_release_motor(void) { record_motor_release(current_motor_idx()); }
-void mcpwm_foc_release_motor(void) { record_motor_release(current_motor_idx()); }
+void mcpwm_dc_release_motor(void) {
+	int idx = current_motor_idx();
+	if (!atomic_load(&g_mcpwm_initialized[idx])) {
+		atomic_fetch_add(&g_uninit_release_violations, 1);
+	}
+	record_motor_release(idx);
+}
+void mcpwm_foc_release_motor(void) {
+	int idx = current_motor_idx();
+	if (!atomic_load(&g_mcpwm_initialized[idx])) {
+		atomic_fetch_add(&g_uninit_release_violations, 1);
+	}
+	record_motor_release(idx);
+}
 void mcpwm_dc_stop_pwm(void) { record_motor_release(current_motor_idx()); }
 
 static void record_motor_energize(int idx) {
@@ -344,6 +358,9 @@ static void reset_env(bool virtual_clock) {
 	atomic_store(&g_iwdt_normal_calls, 0);
 	atomic_store(&g_shutdown_sampling_disabled, false);
 	atomic_store(&g_shutdown_in_syslock_violations, 0);
+	atomic_store(&g_mcpwm_initialized[0], true);
+	atomic_store(&g_mcpwm_initialized[1], true);
+	atomic_store(&g_uninit_release_violations, 0);
 	init_done = true;
 	atomic_store(&g_inject_reenergize_on_syslock_nth, 0);
 	atomic_store(&g_inject_flash_error, false);
@@ -649,7 +666,36 @@ static void test_pthread_concurrency_stress(void) {
 			atomic_load(&g_flash_unlock_calls), atomic_load(&g_flash_lock_calls));
 }
 
+static void test_pre_init_release_override_guarded(void) {
+	reset_env(true);
+	atomic_store(&g_mcpwm_initialized[0], false);
+	atomic_store(&g_mcpwm_initialized[1], false);
+	m_motor_1.m_conf.motor_type = MOTOR_TYPE_DC;
+#ifdef HW_HAS_DUAL_MOTORS
+	m_motor_2.m_conf.motor_type = MOTOR_TYPE_FOC;
+#endif
+
+	CHECK(mc_interface_maintenance_inhibit_acquire(3.0f),
+			"pre-init maintenance inhibit must succeed without touching uninitialized motor hardware");
+	CHECK(atomic_load(&g_uninit_release_violations) == 0U,
+			"mc_interface_release_motor_override must skip uninitialized mcpwm_dc/mcpwm_foc (got %u violations)",
+			atomic_load(&g_uninit_release_violations));
+	mc_interface_maintenance_inhibit_release(100);
+
+	m_motor_1.m_conf.motor_type = MOTOR_TYPE_FOC;
+#ifdef HW_HAS_DUAL_MOTORS
+	m_motor_2.m_conf.motor_type = MOTOR_TYPE_DC;
+#endif
+	CHECK(mc_interface_maintenance_inhibit_acquire(3.0f),
+			"pre-init FOC maintenance inhibit must succeed cleanly");
+	CHECK(atomic_load(&g_uninit_release_violations) == 0U,
+			"mc_interface_release_motor_override must skip uninitialized FOC/DC (got %u violations)",
+			atomic_load(&g_uninit_release_violations));
+	mc_interface_maintenance_inhibit_release(100);
+}
+
 int main(void) {
+	test_pre_init_release_override_guarded();
 	test_clobber_resistance_timeout_thread();
 	test_long_release_wait_never_expires();
 	test_timeout_unwinds_and_nan_safe();
