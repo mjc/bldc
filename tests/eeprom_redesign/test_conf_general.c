@@ -15,13 +15,13 @@
 #include "encoder/encoder.h"
 #include "flash_helper.h"
 #include "mc_interface.h"
-#include "mcpwm.h"
 #include "mcpwm_foc.h"
 #include "mempools.h"
 #include "terminal.h"
 #include "timeout.h"
 
 PWR_TypeDef test_pwr = { 0 };
+TIM_TypeDef test_tim5 = { 0 };
 mock_flash_regs_t mock_flash_regs = { FLASH_ACR_DCEN };
 volatile uint16_t ADC_Value[HW_ADC_CHANNELS] = { 0 };
 
@@ -127,6 +127,32 @@ void utils_sys_lock_cnt(void) {}
 void utils_sys_unlock_cnt(void) {}
 void timeout_configure_IWDT_slowest(void) {}
 void timeout_configure_IWDT(void) {}
+
+static mutex_t g_flash_mtx = { PTHREAD_MUTEX_INITIALIZER, 0 };
+
+bool timeout_flash_lock(void) {
+	chMtxLock(&g_flash_mtx);
+	mc_interface_ignore_input_both(5000);
+	mc_interface_release_motor_override_both();
+	if (!mc_interface_wait_for_motor_release_both(3.0)) {
+		chMtxUnlock(&g_flash_mtx);
+		return false;
+	}
+	timeout_configure_IWDT_slowest();
+	utils_sys_lock_cnt();
+	FLASH_Unlock();
+	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
+			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+	return true;
+}
+
+void timeout_flash_unlock(int ignore_ms) {
+	FLASH_Lock();
+	mc_interface_ignore_input_both(ignore_ms);
+	utils_sys_unlock_cnt();
+	timeout_configure_IWDT();
+	chMtxUnlock(&g_flash_mtx);
+}
 
 void FLASH_Unlock(void) {
 	g_flash_unlocked = true;
@@ -264,7 +290,6 @@ int mcpwm_foc_hall_detect(float current, uint8_t *hall_table, bool *result) {
 void mcpwm_reset_hall_detect_table(void) {}
 int mcpwm_get_hall_detect_result(int8_t *table) { (void)table; return 0; }
 float mcpwm_read_reset_avg_cycle_integrator(void) { return 0.0f; }
-void mcpwm_switch_comm_mode(mc_comm_mode next) { (void)next; }
 int mc_interface_get_motor_thread(void) { return 1; }
 const volatile mc_configuration *mc_interface_get_configuration(void) { return NULL; }
 void mc_interface_set_configuration(mc_configuration *configuration) { (void)configuration; }

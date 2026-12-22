@@ -44,9 +44,20 @@ typedef struct {
 	uint32_t CSR;
 } PWR_TypeDef;
 
+#define TIM_CR1_UDIS            ((uint32_t)0x00000002U)
+
 typedef struct {
-	uint32_t CR1;
+	__IO uint32_t CR1;
+	uint32_t reserved0[8];
+	__IO uint32_t CNT;
+	uint32_t reserved1[3];
+	__IO uint32_t CCR1;
+	__IO uint32_t CCR2;
+	__IO uint32_t CCR3;
 } TIM_TypeDef;
+
+extern TIM_TypeDef test_tim5;
+#define TIM5                    (&test_tim5)
 
 #define assert_param(expr)      ((void)(expr))
 
