@@ -579,8 +579,10 @@ static void sendEscStatusMotor(CanardInstance *ins, uint8_t esc_index) {
 
 	status.error_count = mc_interface_get_fault();
 	status.esc_index = esc_index;
-	status.power_rating_pct = (fabsf(mc_interface_get_tot_current()) /
-			conf->l_current_max * conf->l_current_max_scale) * 100.0;
+	const float current_max = conf->l_current_max * conf->l_current_max_scale;
+	if (current_max > 0.0) {
+		status.power_rating_pct = fminf(fabsf(mc_interface_get_tot_current()) / current_max * 100.0, 127.0);
+	}
 	status.rpm = mc_interface_get_rpm() / ((float)conf->si_motor_poles / 2.0);
 	status.temperature = fmaxf(mc_interface_temp_fet_filtered(), mc_interface_temp_motor_filtered()) + 273.15;
 	status.voltage = mc_interface_get_input_voltage_filtered();
@@ -936,6 +938,8 @@ static void handle_param_getset(CanardInstance* ins, CanardRxTransfer* transfer)
 		return;
 	}
 
+	refresh_parameters();
+
 	uavcan_protocol_param_GetSetResponse pkt;
 
 	memset(&pkt, 0, sizeof(uavcan_protocol_param_GetSetResponse));
@@ -1161,6 +1165,10 @@ static void handle_file_read_response(CanardInstance* ins, CanardRxTransfer* tra
 		transfer->source_node_id != fw_update.node_id) {
 		return;
 	}
+	if (transfer->payload_len < 2 ||
+		transfer->payload_len > UAVCAN_PROTOCOL_FILE_READ_RESPONSE_DATA_MAX_LENGTH + 2) {
+		return;
+	}
 	int16_t error = 0;
 	canardDecodeScalar(transfer, 0, 16, true, (void*)&error);
 	uint16_t len = transfer->payload_len - 2;
@@ -1181,67 +1189,49 @@ static void handle_file_read_response(CanardInstance* ins, CanardRxTransfer* tra
 		nrf_driver_pause(2000);
 	}
 
-	// Write to flash, skip the first 6 bytes for Size and CRC so need to add 6 always
-	uint16_t flash_res = flash_helper_write_new_app_data(fw_update.ofs+6, buf, len);
+	// The raw firmware no longer fits in the reserved space, so only heatshrink-compressed images
+	// are accepted. The file must start with the VESC header: the size with the 0xCC compression
+	// flag in the top byte, then the CRC of the data. Anything else, or data past the end of the
+	// reserved space, which would overwrite the bootloader, aborts the update.
+	if ((fw_update.ofs == 0 && (len < 6 || buf[0] != 0xCC)) ||
+			(fw_update.ofs + len) > RESERVED_FLASH_SPACE_SIZE) {
+		fw_update.node_id = 0;
+		commands_printf("UAVCAN firmware update aborted: not a heatshrink-compressed image or too large");
+		return;
+	}
+
+	uint16_t flash_res = flash_helper_write_new_app_data(fw_update.ofs, buf, len);
+	if (flash_res != FLASH_COMPLETE) {
+		fw_update.node_id = 0;
+		fw_update.last_ms = 0;
+		return;
+	}
 	fw_update.ofs += len;
-	
-	// TODO: Check result and abort on failure.
-	(void)flash_res;
 
 	// If the packet is incomplete that means that was the last packet (might be an issue if the last packet is exactly full)
 	// however Ardupilot seems to be handling this same way, and no issues have been reported so far.
 	if (len < UAVCAN_PROTOCOL_FILE_READ_RESPONSE_DATA_MAX_LENGTH) {
 		fw_update.node_id = 0;
-		const uint32_t app_size = (uint32_t)fw_update.ofs-6;
-		uint16_t app_crc = crc16((uint8_t *)ADDR_FLASH_SECTOR_8+6,app_size);
-		uint8_t sizecrc[6];
+
 		int32_t ind = 0;
+		const uint32_t size_flag = buffer_get_uint32((uint8_t *)flash_addr[NEW_APP_BASE], &ind);
+		const uint16_t crc_header = buffer_get_uint16((uint8_t *)flash_addr[NEW_APP_BASE], &ind);
+		const uint32_t app_size = (uint32_t)fw_update.ofs - 6;
+		const uint16_t app_crc = crc16((uint8_t *)flash_addr[NEW_APP_BASE] + 6, app_size);
 
-		uint32_t sizefromflash = 0;
-		uint16_t crc_app = 0;
-		uint32_t nextData = 0;
-
-		// This is debug stuff used to valiate the file transfer.
 		if (debug_level == 8) {
 			commands_printf("UAVCAN read_response transfer finished %d kB", fw_update.ofs / 1024U);
 			commands_printf("new app address: 0x%lx", flash_addr[NEW_APP_BASE]);
-			
-			// Print reserved space contents for size and crc
-			sizefromflash = buffer_get_uint32((uint8_t *)flash_addr[NEW_APP_BASE], &ind);
-			crc_app = buffer_get_uint16((uint8_t *)flash_addr[NEW_APP_BASE], &ind);
-			nextData = buffer_get_uint32((uint8_t *)flash_addr[NEW_APP_BASE], &ind);
-			commands_printf("orig size from flash: 0x%lx", (long)sizefromflash);
-			commands_printf("orig crc from flash: 0x%02hhX", crc_app);
-			commands_printf("orig nextData: 0x%08lx", (long)nextData);
+			commands_printf("Size from header: 0x%lx, received: 0x%lx", (long)size_flag, (long)app_size);
+			commands_printf("crc16 from header: 0x%04X, calculated: 0x%04X", crc_header, app_crc);
 		}
 
-		// Calculate and write size and crc to start of reserved space
-		ind = 0;
-		buffer_append_uint32(sizecrc, app_size, &ind);
-		buffer_append_uint16(sizecrc, app_crc, &ind);
-
-		flash_res = flash_helper_write_new_app_data(0, sizecrc, sizeof(sizecrc));
+		if ((size_flag & 0xFFFFFF) != app_size || crc_header != app_crc) {
+			commands_printf("UAVCAN firmware update aborted: size or CRC mismatch");
+			return;
+		}
 
 		if (debug_level == 8) {
-			// Print data for debuging
-			commands_printf("ofs: %ld", (long)fw_update.ofs);
-			commands_printf("len: %d", len);
-			commands_printf("Size: 0x%lx", (long)app_size);
-			commands_printf("crc16: 0x%02hhX", app_crc);
-			uint16_t app_crc1 = crc16((uint8_t *)flash_addr[APP_BASE],app_size);
-			commands_printf("app crc16: 0x%02hhX", app_crc1);
-			
-			// Print size and crc data read from flash after calculation and write
-			ind = 0;
-			sizefromflash = buffer_get_uint32((uint8_t *)flash_addr[NEW_APP_BASE], &ind);
-			crc_app = buffer_get_uint16((uint8_t *)flash_addr[NEW_APP_BASE], &ind);
-			commands_printf("size from flash: 0x%lx", (long)sizefromflash);
-			commands_printf("crc from flash: 0x%02hhX", crc_app);
-			nextData = buffer_get_uint32((uint8_t *)flash_addr[NEW_APP_BASE], &ind);
-			commands_printf("nextData: 0x%lx", (long)nextData);
-			ind = 0;
-			uint32_t appstartdata = buffer_get_uint32((uint8_t *)flash_addr[APP_BASE], &ind);
-			commands_printf("appStartData: 0x%08lx", appstartdata);
 			commands_printf("Jumping to Bootloader in 500ms!");
 			jump_delay_start = chVTGetSystemTimeX();
 		}
@@ -1310,7 +1300,12 @@ static void handle_begin_firmware_update(CanardInstance* ins, CanardRxTransfer* 
 						   total_size);
 
 	// Erase the reserved flash for new app
-	flash_helper_erase_new_app(RESERVED_FLASH_SPACE_SIZE);
+	uint16_t flash_res = flash_helper_erase_new_app(RESERVED_FLASH_SPACE_SIZE);
+	if (flash_res != FLASH_COMPLETE) {
+		fw_update.node_id = 0;
+		fw_update.last_ms = 0;
+		return;
+	}
 
 	last_read_file_req = chVTGetSystemTimeX();
 

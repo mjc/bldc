@@ -230,6 +230,19 @@ typedef struct {
 	lbm_uint foc_short_ls_on_zero_duty;
 	lbm_uint foc_overmod_factor;
 	lbm_uint foc_mag_vd_max;
+	lbm_uint foc_1dof_mode;
+	lbm_uint foc_1dof_angle_margin;
+	lbm_uint foc_1dof_damping;
+	lbm_uint foc_sat_comp_mode;
+	lbm_uint foc_sat_lq0;
+	lbm_uint foc_sat_ld0;
+	lbm_uint foc_sat_lq_floor;
+	lbm_uint foc_sat_iq;
+	lbm_uint foc_sat_iqx;
+	lbm_uint foc_sat_ix;
+	lbm_uint foc_sat_ixx;
+	lbm_uint foc_sat_id;
+	lbm_uint foc_sat_idd;
 	lbm_uint m_invert_direction;
 	lbm_uint m_out_aux_mode;
 	lbm_uint m_motor_temp_sens_type;
@@ -645,6 +658,32 @@ static bool compare_symbol(lbm_uint sym, lbm_uint *comp) {
 			lbm_add_symbol_const("foc-overmod-factor", comp);
 		} else if (comp == &syms_vesc.foc_mag_vd_max) {
 			lbm_add_symbol_const("foc-mag-vd-max", comp);
+		} else if (comp == &syms_vesc.foc_1dof_mode) {
+			lbm_add_symbol_const("foc-1dof-mode", comp);
+		} else if (comp == &syms_vesc.foc_1dof_angle_margin) {
+			lbm_add_symbol_const("foc-1dof-angle-margin", comp);
+		} else if (comp == &syms_vesc.foc_1dof_damping) {
+			lbm_add_symbol_const("foc-1dof-damping", comp);
+		} else if (comp == &syms_vesc.foc_sat_comp_mode) {
+			lbm_add_symbol_const("foc-sat-comp-mode", comp);
+		} else if (comp == &syms_vesc.foc_sat_lq0) {
+			lbm_add_symbol_const("foc-sat-lq0", comp);
+		} else if (comp == &syms_vesc.foc_sat_ld0) {
+			lbm_add_symbol_const("foc-sat-ld0", comp);
+		} else if (comp == &syms_vesc.foc_sat_lq_floor) {
+			lbm_add_symbol_const("foc-sat-lq-floor", comp);
+		} else if (comp == &syms_vesc.foc_sat_iq) {
+			lbm_add_symbol_const("foc-sat-iq", comp);
+		} else if (comp == &syms_vesc.foc_sat_iqx) {
+			lbm_add_symbol_const("foc-sat-iqx", comp);
+		} else if (comp == &syms_vesc.foc_sat_ix) {
+			lbm_add_symbol_const("foc-sat-ix", comp);
+		} else if (comp == &syms_vesc.foc_sat_ixx) {
+			lbm_add_symbol_const("foc-sat-ixx", comp);
+		} else if (comp == &syms_vesc.foc_sat_id) {
+			lbm_add_symbol_const("foc-sat-id", comp);
+		} else if (comp == &syms_vesc.foc_sat_idd) {
+			lbm_add_symbol_const("foc-sat-idd", comp);
 		} else if (comp == &syms_vesc.m_invert_direction) {
 			lbm_add_symbol_const("m-invert-direction", comp);
 		} else if (comp == &syms_vesc.m_out_aux_mode) {
@@ -1388,6 +1427,10 @@ static lbm_value ext_get_imu_gyro_derot(lbm_value *args, lbm_uint argn) {
 
 static void send_app_data(unsigned char *data, unsigned int len, int interface, int can_id) {
 	int32_t index = 0;
+	if (len > (PACKET_MAX_PL_LEN - 1)) {
+		len = PACKET_MAX_PL_LEN - 1;
+	}
+
 	uint8_t *send_buffer_global = mempools_get_lbm_packet_buffer();
 	send_buffer_global[index++] = COMM_CUSTOM_APP_DATA;
 	memcpy(send_buffer_global + index, data, len);
@@ -1485,6 +1528,11 @@ static lbm_value ext_send_data(lbm_value *args, lbm_uint argn) {
 		}
 	}
 
+	// One byte of the packet is used for the command
+	if (ind > (PACKET_MAX_PL_LEN - 1)) {
+		return ENC_SYM_EERROR;
+	}
+
 	send_app_data(to_send_ptr, ind, interface, can_id);
 
 	return ENC_SYM_TRUE;
@@ -1495,6 +1543,7 @@ static volatile lbm_cid recv_data_cid = -1;
 static lbm_value ext_recv_data(lbm_value *args, lbm_uint argn) {
 	if (argn > 1 || (argn == 1 && !lbm_is_number(args[0]))) {
 		lbm_set_error_reason((char*)lbm_error_str_incorrect_arg);
+		return ENC_SYM_TERROR;
 	}
 
 	float timeout = -1.0;
@@ -2009,6 +2058,18 @@ static lbm_value ext_foc_openloop_phase(lbm_value *args, lbm_uint argn) {
 	return ENC_SYM_TRUE;
 }
 
+static lbm_value ext_foc_set_id_override(lbm_value *args, lbm_uint argn) {
+	LBM_CHECK_ARGN(1);
+	if (lbm_is_symbol_nil(args[0])) {
+		mcpwm_foc_set_id_override(false, 0.0);
+	} else if (lbm_is_number(args[0])) {
+		mcpwm_foc_set_id_override(true, lbm_dec_as_float(args[0]));
+	} else {
+		return ENC_SYM_TERROR;
+	}
+	return ENC_SYM_TRUE;
+}
+
 //static lbm_value ext_foc_set_fw_override(lbm_value *args, lbm_uint argn) {
 //	LBM_CHECK_ARGN_NUMBER(1);
 //	mcpwm_foc_set_fw_override(lbm_dec_as_float(args[0]));
@@ -2264,17 +2325,17 @@ static lbm_value ext_get_rpm(lbm_value *args, lbm_uint argn) {
 
 static lbm_value ext_get_rpm_set(lbm_value *args, lbm_uint argn) {
 	(void)args; (void)argn;
-	return lbm_enc_float(mcpwm_foc_get_pid_speed_set());
+	return lbm_enc_float(dir_mult() * mcpwm_foc_get_pid_speed_set());
 }
 
 static lbm_value ext_get_rpm_fast(lbm_value *args, lbm_uint argn) {
 	(void)args; (void)argn;
-	return lbm_enc_float(mcpwm_foc_get_rpm_fast());
+	return lbm_enc_float(dir_mult() * mcpwm_foc_get_rpm_fast());
 }
 
 static lbm_value ext_get_rpm_faster(lbm_value *args, lbm_uint argn) {
 	(void)args; (void)argn;
-	return lbm_enc_float(mcpwm_foc_get_rpm_faster());
+	return lbm_enc_float(dir_mult() * mcpwm_foc_get_rpm_faster());
 }
 
 static lbm_value ext_get_pos(lbm_value *args, lbm_uint argn) {
@@ -2330,7 +2391,7 @@ static lbm_value ext_get_speed_set(lbm_value *args, lbm_uint argn) {
 	(void)args; (void)argn;
 
 	const volatile mc_configuration *conf = mc_interface_get_configuration();
-	const float rpm = mcpwm_foc_get_pid_speed_set() / (conf->si_motor_poles / 2.0);
+	const float rpm = dir_mult() * mcpwm_foc_get_pid_speed_set() / (conf->si_motor_poles / 2.0);
 
 	return lbm_enc_float((rpm / 60.0) * conf->si_wheel_diameter * M_PI / conf->si_gear_ratio);
 }
@@ -3015,6 +3076,7 @@ static volatile lbm_cid can_recv_eid_cid = -1;
 static lbm_value ext_can_recv_sid(lbm_value *args, lbm_uint argn) {
 	if (argn > 1 || (argn == 1 && !lbm_is_number(args[0]))) {
 		lbm_set_error_reason((char*)lbm_error_str_incorrect_arg);
+		return ENC_SYM_TERROR;
 	}
 
 	float timeout = -1.0;
@@ -3036,6 +3098,7 @@ static lbm_value ext_can_recv_sid(lbm_value *args, lbm_uint argn) {
 static lbm_value ext_can_recv_eid(lbm_value *args, lbm_uint argn) {
 	if (argn > 1 || (argn == 1 && !lbm_is_number(args[0]))) {
 		lbm_set_error_reason((char*)lbm_error_str_incorrect_arg);
+		return ENC_SYM_TERROR;
 	}
 
 	float timeout = -1.0;
@@ -3442,6 +3505,11 @@ static lbm_value ext_uart_write(lbm_value *args, lbm_uint argn) {
 
 			curr = lbm_cdr(curr);
 		}
+	}
+
+	// sdWrite copies one byte before checking the count, so a zero count wraps around
+	if (ind == 0) {
+		return ENC_SYM_TRUE;
 	}
 
 	if (uart_cfg.cr3 & USART_CR3_HDSEL) {
@@ -3996,6 +4064,45 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 	} else if (compare_symbol(name, &syms_vesc.foc_mag_vd_max)) {
 		mcconf->foc_mag_vd_max = lbm_dec_as_float(args[1]);
 		changed_mc = 1;
+	} else if (compare_symbol(name, &syms_vesc.foc_1dof_mode)) {
+		mcconf->foc_1dof_mode = lbm_dec_as_i32(args[1]);
+		changed_mc = 1;
+	} else if (compare_symbol(name, &syms_vesc.foc_1dof_angle_margin)) {
+		mcconf->foc_1dof_angle_margin = lbm_dec_as_float(args[1]);
+		changed_mc = 1;
+	} else if (compare_symbol(name, &syms_vesc.foc_1dof_damping)) {
+		mcconf->foc_1dof_damping = lbm_dec_as_float(args[1]);
+		changed_mc = 1;
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_comp_mode)) {
+		mcconf->foc_sat_comp_mode = lbm_dec_as_i32(args[1]);
+		changed_mc = 1;
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_lq0)) {
+		mcconf->foc_sat_lq0 = lbm_dec_as_float(args[1]);
+		changed_mc = 1;
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_ld0)) {
+		mcconf->foc_sat_ld0 = lbm_dec_as_float(args[1]);
+		changed_mc = 1;
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_lq_floor)) {
+		mcconf->foc_sat_lq_floor = lbm_dec_as_float(args[1]);
+		changed_mc = 1;
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_iq)) {
+		mcconf->foc_sat_iq = lbm_dec_as_float(args[1]);
+		changed_mc = 1;
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_iqx)) {
+		mcconf->foc_sat_iqx = lbm_dec_as_float(args[1]);
+		changed_mc = 1;
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_ix)) {
+		mcconf->foc_sat_ix = lbm_dec_as_float(args[1]);
+		changed_mc = 1;
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_ixx)) {
+		mcconf->foc_sat_ixx = lbm_dec_as_float(args[1]);
+		changed_mc = 1;
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_id)) {
+		mcconf->foc_sat_id = lbm_dec_as_float(args[1]);
+		changed_mc = 1;
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_idd)) {
+		mcconf->foc_sat_idd = lbm_dec_as_float(args[1]);
+		changed_mc = 1;
 	} else if (compare_symbol(name, &syms_vesc.controller_id)) {
 		appconf->controller_id = lbm_dec_as_i32(args[1]);
 		changed_app = 1;
@@ -4018,7 +4125,9 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 	}
 
 	// Unsafe changes that require reconfiguration.
+	bool alloced = false;
 	if (changed_mc == 0 && changed_app == 0) {
+		alloced = true;
 		mcconf = mempools_alloc_mcconf();
 		*mcconf = *mc_interface_get_configuration();
 
@@ -4291,6 +4400,7 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 
 	if (changed_mc > 0) {
 		commands_apply_mcconf_hw_limits(mcconf);
+		mcpwm_foc_update_duty_norm();
 		if (changed_mc == 2) {
 			mc_interface_set_configuration(mcconf);
 		}
@@ -4303,7 +4413,8 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 		res = ENC_SYM_TRUE;
 	}
 
-	if (changed_mc == 2 || changed_app == 2) {
+	// Also when the name matched nothing, so that the pool slots are not leaked
+	if (alloced) {
 		mempools_free_mcconf(mcconf);
 		mempools_free_appconf(appconf);
 	}
@@ -4569,6 +4680,32 @@ static lbm_value ext_conf_get(lbm_value *args, lbm_uint argn) {
 		res = lbm_enc_float(mcconf->foc_overmod_factor);
 	} else if (compare_symbol(name, &syms_vesc.foc_mag_vd_max)) {
 		res = lbm_enc_float(mcconf->foc_mag_vd_max);
+	} else if (compare_symbol(name, &syms_vesc.foc_1dof_mode)) {
+		res = lbm_enc_i(mcconf->foc_1dof_mode);
+	} else if (compare_symbol(name, &syms_vesc.foc_1dof_angle_margin)) {
+		res = lbm_enc_float(mcconf->foc_1dof_angle_margin);
+	} else if (compare_symbol(name, &syms_vesc.foc_1dof_damping)) {
+		res = lbm_enc_float(mcconf->foc_1dof_damping);
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_comp_mode)) {
+		res = lbm_enc_i(mcconf->foc_sat_comp_mode);
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_lq0)) {
+		res = lbm_enc_float(mcconf->foc_sat_lq0);
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_ld0)) {
+		res = lbm_enc_float(mcconf->foc_sat_ld0);
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_lq_floor)) {
+		res = lbm_enc_float(mcconf->foc_sat_lq_floor);
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_iq)) {
+		res = lbm_enc_float(mcconf->foc_sat_iq);
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_iqx)) {
+		res = lbm_enc_float(mcconf->foc_sat_iqx);
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_ix)) {
+		res = lbm_enc_float(mcconf->foc_sat_ix);
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_ixx)) {
+		res = lbm_enc_float(mcconf->foc_sat_ixx);
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_id)) {
+		res = lbm_enc_float(mcconf->foc_sat_id);
+	} else if (compare_symbol(name, &syms_vesc.foc_sat_idd)) {
+		res = lbm_enc_float(mcconf->foc_sat_idd);
 	} else if (compare_symbol(name, &syms_vesc.m_invert_direction)) {
 		res = lbm_enc_i(mcconf->m_invert_direction);
 	} else if (compare_symbol(name, &syms_vesc.m_out_aux_mode)) {
@@ -5286,10 +5423,15 @@ static lbm_value ext_conf_detect_hall(lbm_value *args, lbm_uint argn) {
 
 static lbm_value ext_conf_remap_as504x(lbm_value *args, lbm_uint argn) {
 	for (lbm_uint i = 0;i < argn;i++) {
+		// nil is a symbol too and means that the pin is left unchanged
+		if (lbm_is_symbol_nil(args[i])) {
+			continue;
+		}
+
 		if (lbm_is_symbol(args[i])) {
 
 			stm32_gpio_t *port; uint32_t pin;
-			if (lispif_symbol_to_io(lbm_dec_sym(args[0]), &port, &pin)) {
+			if (lispif_symbol_to_io(lbm_dec_sym(args[i]), &port, &pin)) {
 				switch (i) {
 				case 0: {
 					encoder_cfg_as504x.sw_spi.nss_gpio = port;
@@ -5561,7 +5703,7 @@ static lbm_value ext_ioboard_get_digital(lbm_value *args, lbm_uint argn) {
 	io_board_digial_inputs *val = comm_can_get_io_board_digital_in_id(id);
 
 	if (val) {
-		return lbm_enc_i(val->inputs >> (channel - 1));
+		return lbm_enc_i((val->inputs >> (channel - 1)) & 1);
 	} else {
 		return lbm_enc_i(-1);
 	}
@@ -5678,6 +5820,11 @@ static lbm_value ext_log_config_field(lbm_value *args, lbm_uint argn) {
 }
 
 static lbm_value log_send_fxx(bool is_64, lbm_value *args, lbm_uint argn) {
+	if (argn < 3) {
+		lbm_set_error_reason((char*)lbm_error_str_num_args);
+		return ENC_SYM_EERROR;
+	}
+
 	unsigned int arg_now = 0;
 
 	int can_id = -1;
@@ -5711,7 +5858,7 @@ static lbm_value log_send_fxx(bool is_64, lbm_value *args, lbm_uint argn) {
 				buffer_append_float32_auto(buffer, lbm_dec_as_float(args[arg_now]), &ind);
 			}
 			append_cnt++;
-			if (append_cnt >= append_max) {
+			if (append_cnt > append_max) {
 				mempools_free_packet_buffer(buffer);
 				return ENC_SYM_EERROR;
 			}
@@ -5726,7 +5873,7 @@ static lbm_value log_send_fxx(bool is_64, lbm_value *args, lbm_uint argn) {
 						buffer_append_float32_auto(buffer, lbm_dec_as_float(val), &ind);
 					}
 					append_cnt++;
-					if (append_cnt >= append_max) {
+					if (append_cnt > append_max) {
 						mempools_free_packet_buffer(buffer);
 						return ENC_SYM_EERROR;
 					}
@@ -5959,6 +6106,10 @@ static THD_FUNCTION(event_thread, arg) {
 			}
 		}
 		chMtxUnlock(&rmsg_mutex);
+
+		if (__atomic_load_n(&lispif_lib_reap_pending, __ATOMIC_RELAXED)) {
+			lispif_reap_lib_threads();
+		}
 
 		chThdSleepMilliseconds(1);
 	}
@@ -6357,7 +6508,7 @@ lbm_value ext_image_save(lbm_value *args, lbm_uint argn) {
 	if (lbm_get_symbol_by_name("main", &main_sym)) {
 		lbm_value binding;
 		if (lbm_global_env_lookup(&binding, lbm_enc_sym(main_sym))) {
-			if (lbm_is_cons(binding) && lbm_car(binding) == ENC_SYM_CLOSURE) {
+			if ((lbm_is_cons(binding) && lbm_car(binding) == ENC_SYM_CLOSURE) || lbm_is_bytecode(binding)) {
 				goto image_has_main;
 			}
 		}
@@ -6823,6 +6974,7 @@ void lispif_load_vesc_extensions(bool main_found) {
 		lbm_add_extension("set-pos", ext_set_pos);
 		lbm_add_extension("foc-openloop", ext_foc_openloop);
 		lbm_add_extension("foc-openloop-phase", ext_foc_openloop_phase);
+		lbm_add_extension("foc-set-id-override", ext_foc_set_id_override);
 //		lbm_add_extension("foc-set-fw-override", ext_foc_set_fw_override);
 		lbm_add_extension("set-kill-sw", ext_set_kill_sw);
 
