@@ -49,6 +49,16 @@ void utils_fft16_bin2(float *real_in, float *real, float *imag);
 void utils_fft8_bin0(float *real_in, float *real, float *imag);
 void utils_fft8_bin1(float *real_in, float *real, float *imag);
 void utils_fft8_bin2(float *real_in, float *real, float *imag);
+typedef struct {
+	float real, imag;
+} utils_fft_result_t;
+
+// Normalized bins 0, 1 and 2 for 8, 16 or 32 samples. Other arguments give zero.
+void utils_fft_bin(const volatile float *input, unsigned n, unsigned bin, utils_fft_result_t *out);
+__attribute__((noinline)) void utils_fft_bin0(const float *real_in, float *real, float *imag, int n);
+// Supported lengths are n = 8, 16, 32 (returns 0 otherwise).
+__attribute__((noinline)) void utils_fft_bin1(const float *real_in, float *real, float *imag, int n);
+__attribute__((noinline)) void utils_fft_bin2(const float *real_in, float *real, float *imag, int n);
 float utils_batt_liion_norm_v_to_capacity(float norm_v);
 uint16_t utils_median_filter_uint16_run(uint16_t *buffer,
 		unsigned int *buffer_index, unsigned int filter_len, uint16_t sample);
@@ -100,10 +110,8 @@ void utils_rotate_vector3(float *input, float *rotation, float *output, bool rev
 #define ONE_BY_SQRT2			(0.7071067811865475)
 
 // Tables
-extern const float utils_tab_sin_32_1[];
-extern const float utils_tab_sin_32_2[];
-extern const float utils_tab_cos_32_1[];
-extern const float utils_tab_cos_32_2[];
+extern const float utils_tab_sin_32_1[40];
+#define utils_tab_cos_32_1 (utils_tab_sin_32_1 + 8)
 
 // Inline functions
 static inline void utils_step_towards(float *value, float goal, float step) {
