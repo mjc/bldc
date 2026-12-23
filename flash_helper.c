@@ -312,7 +312,7 @@ static uint32_t new_app_ready_for_bootloader(void) {
 void flash_helper_jump_to_bootloader(void) {
 	typedef void (*pFunction)(void);
 
-	if (!new_app_ready_for_bootloader()) {
+	if (flash_helper_bl_arm == 2U || !new_app_ready_for_bootloader()) {
 		return;
 	}
 
@@ -331,7 +331,7 @@ void flash_helper_jump_to_bootloader(void) {
 
 	// Serialize with timeout_flash_unlock() so IWDG cannot be restored to 12 ms
 	// before interrupts are disabled and the bootloader runs.
-	if (!timeout_flash_lock() || !new_app_ready_for_bootloader()) {
+	if (!timeout_flash_lock() || flash_helper_bl_arm == 1U || !new_app_ready_for_bootloader()) {
 		NVIC_SystemReset();
 	}
 
@@ -347,7 +347,8 @@ void flash_helper_jump_to_bootloader(void) {
 	uint32_t msp = bl[0];
 	pFunction jump_to_bootloader = (pFunction)bl[1];
 
-	// Clear pending interrupts
+	// Stop SysTick before clearing pending exceptions so it cannot re-pend
+	SysTick->CTRL = 0;
 	SCB->ICSR = SCB_ICSR_PENDSVCLR_Msk | SCB_ICSR_PENDSTCLR_Msk;
 
 	// Disable all interrupts
