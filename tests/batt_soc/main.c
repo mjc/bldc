@@ -728,10 +728,6 @@ int main(void) {
 	test_overflow_asymmetric_excitation_and_gain_error();
 	test_esr_can_mode_and_discontinuity_holdoff();
 	test_coulomb_integration_rest_and_charger();
-	if (g_failures > 0) {
-		fprintf(stderr, "batt_soc tests FAILED (%d failures)\n", g_failures);
-		return 1;
-	}
 	// Simulated CAN peer-set change: batt_esr_reset clears learned stats but preserves override.
 	{
 		batt_esr_state_t st_peer;
@@ -748,6 +744,45 @@ int main(void) {
 		ASSERT_TRUE(st_peer.s_ii == 0.0f && st_peer.s_iv == 0.0f && st_peer.s_vv == 0.0f);
 	}
 
+	// Booting under load must not seed sagged SoC; it waits until calm rest.
+	{
+		batt_soc_state_t boot_load;
+		batt_soc_init(&boot_load);
+		for (int k = 0; k < 500; k++) {
+			batt_soc_step(&boot_load, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f,
+					12 * 3.45f, 30.0f, 0.0f, 0.01f);
+		}
+		ASSERT_TRUE(!boot_load.initialized);
+		for (int k = 0; k < 200; k++) {
+			batt_soc_step(&boot_load, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f,
+					12 * 3.95f, 0.0f, 0.0f, 0.01f);
+		}
+		ASSERT_TRUE(boot_load.initialized && boot_load.soc > 0.65f);
+	}
+
+	// Realistic noisy external-charge ramp (+0.0002 V/cell/s) recovers SoC upward.
+	{
+		batt_soc_state_t chg_noisy;
+		batt_soc_init(&chg_noisy);
+		float vc = 3.65f;
+		for (int k = 0; k < 300; k++) {
+			batt_soc_step(&chg_noisy, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f,
+					12 * vc, 0.0f, 0.0f, 0.01f);
+		}
+		batt_soc_set_soc(&chg_noisy, 0.20f);
+		for (int k = 0; k < 150000; k++) {
+			vc += 0.0002f * 0.01f;
+			const float noise = ((k & 1) ? 0.002f : -0.002f);
+			batt_soc_step(&chg_noisy, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f,
+					12 * (vc + noise), 0.0f, 0.0f, 0.01f);
+		}
+		ASSERT_TRUE(chg_noisy.soc > 0.45f);
+	}
+
+	if (g_failures > 0) {
+		fprintf(stderr, "batt_soc tests FAILED (%d failures)\n", g_failures);
+		return 1;
+	}
 	printf("batt_soc tests PASSED\n");
 	return 0;
 }

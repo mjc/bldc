@@ -66,6 +66,8 @@ static batt_esr_req_t m_batt_req;
 static mc_batt_soc_status_t m_batt_tel;
 static mc_batt_soc_mode_t m_batt_soc_mode_saved = MC_BATT_SOC_MODE_ESR;
 static bool m_batt_soc_mode_unsaved = false;
+static bool m_batt_soc_mode_has_saved = false;
+static systime_t m_batt_soc_mode_last_save = 0;
 
 void mc_batt_init(bool reset_conf, BATTERY_TYPE batt_type, int cells, float batt_ah) {
 	memset(&m_batt_req, 0, sizeof(m_batt_req));
@@ -211,6 +213,8 @@ static void batt_tel_publish(const mc_batt_soc_status_t *snap, uint32_t invalida
 
 #if CAN_ENABLE
 #define BATT_CAN_COMP_FRESH_S	1.000f
+// Pack voltage compatibility changes slowly; avoid flapping the peer set on brief STATUS_5 jitter.
+#define BATT_CAN_VOLT_FRESH_S	3.000f
 static bool is_local_controller_id(int id) {
 	if (!main_init_done()) {
 		return false;
@@ -237,7 +241,7 @@ static bool peer_voltage_compatible(int id, float v_local) {
 		// mc_interface_get_setup_values() until voltage telemetry says otherwise.
 		return true;
 	}
-	if (UTILS_AGE_S(msg5_snap.rx_time) >= BATT_CAN_COMP_FRESH_S || !isfinite(msg5_snap.v_in)) {
+	if (UTILS_AGE_S(msg5_snap.rx_time) >= BATT_CAN_VOLT_FRESH_S || !isfinite(msg5_snap.v_in)) {
 		return false;
 	}
 	const float tol = fmaxf(4.0f, 0.12f * v_local);
@@ -297,6 +301,40 @@ static float collect_can_batt_current(float v_local, uint8_t *peer_ids,
 
 	*active_out = count;
 	return i_sum;
+}
+
+// Detect fresh non-local CAN peers (via STATUS_1) that are not contributing STATUS_4 current.
+static bool can_has_missing_status4_peer(const uint8_t *peer_ids, int can_active) {
+	if (!main_init_done()) {
+		return false;
+	}
+	const systime_t snapshot_now = chVTGetSystemTimeX();
+	for (int i = 0; i < CAN_STATUS_MSGS_TO_STORE; i++) {
+		can_status_msg msg1_snap;
+		if (!comm_can_get_status_msg_snapshot_index(i, &msg1_snap)) {
+			continue;
+		}
+		const int32_t age_ticks = (int32_t)(snapshot_now - msg1_snap.rx_time);
+		if (age_ticks < 0) {
+			continue;
+		}
+		const float msg1_age_s = (float)age_ticks / (float)CH_CFG_ST_FREQUENCY;
+		if (msg1_snap.id >= 0 && msg1_snap.id <= 255 &&
+				!is_local_controller_id(msg1_snap.id) &&
+				msg1_age_s <= BATT_CAN_VOLT_FRESH_S) {
+			bool found = false;
+			for (int j = 0; j < can_active; j++) {
+				if (peer_ids[j] == (uint8_t)msg1_snap.id) {
+					found = true;
+					break;
+				}
+			}
+			if (!found) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 #endif
 
@@ -393,17 +431,20 @@ void mc_batt_step_100hz(volatile float *v_filtered, volatile float *i_filtered,
 
 	int can_active = 0;
 	bool can_discontinuity = false;
+	bool can_peer_incomplete = false;
 	uint8_t can_peer_ids[10] = {0};
 #if CAN_ENABLE
 	const bool local_voltage_valid = isfinite(v_in) && v_in > 5.0f;
 	const float can_current_sum = collect_can_batt_current(v_in, can_peer_ids, &can_active);
+	can_peer_incomplete = can_has_missing_status4_peer(can_peer_ids, can_active);
 	if (isfinite(i_batt_tot)) {
 		i_batt_tot += can_current_sum;
 	}
 	if (local_voltage_valid) {
 		delta_ah_net += (can_current_sum * dt) / 3600.0f;
 		if (!peer_sets_equal(can_peer_ids, can_active, m_prev_can_peer_ids, m_prev_can_peers)) {
-			batt_esr_notify_discontinuity(&m_batt_esr);
+			// Peer join/drop changes the current denominator; clear learned ESR stats (keeps override).
+			batt_esr_reset(&m_batt_esr);
 			can_discontinuity = true;
 			m_prev_can_peers = can_active;
 			memset(m_prev_can_peer_ids, 0, sizeof(m_prev_can_peer_ids));
@@ -425,10 +466,11 @@ void mc_batt_step_100hz(volatile float *v_filtered, volatile float *i_filtered,
 		m_batt_v_ocv_est = batt_esr_display_voltage_step(&m_batt_esr, 0.0f, 1.0f);
 	}
 
+	const bool pack_i_ok = !can_discontinuity && !can_peer_incomplete && m_batt_esr.meas_valid;
 	batt_soc_step(&m_batt_soc, req.batt_type, req.cells, req.batt_ah,
 			m_batt_esr.meas_valid ? v_comp : NAN,
-			(!can_discontinuity && m_batt_esr.meas_valid) ? i_batt_tot : NAN,
-			delta_ah_net, dt);
+			pack_i_ok ? i_batt_tot : NAN,
+			can_peer_incomplete ? 0.0f : delta_ah_net, dt);
 	if (req.soc_set_seq != m_timer_ack.soc_set_seq) {
 		m_timer_ack.soc_set_seq = req.soc_set_seq;
 		if (isfinite(req.soc_set_val) && req.soc_set_val >= 0.0f) {
@@ -587,12 +629,16 @@ static void batt_soc_mode_poll_persist(void) {
 	const bool motor_idle = mc_interface_is_motor_idle_for_flash();
 	utils_sys_lock_cnt();
 	const bool unsaved = m_batt_soc_mode_unsaved;
+	const bool throttled = m_batt_soc_mode_has_saved &&
+			UTILS_AGE_S(m_batt_soc_mode_last_save) < 10.0f;
 	const mc_batt_soc_mode_t mode = m_batt_req.soc_mode;
 	utils_sys_unlock_cnt();
-	if (unsaved && motor_idle &&
+	if (unsaved && motor_idle && !throttled &&
 			conf_general_store_eeprom_var_batt_soc_mode((uint8_t)mode, true)) {
 		utils_sys_lock_cnt();
 		m_batt_soc_mode_saved = mode;
+		m_batt_soc_mode_has_saved = true;
+		m_batt_soc_mode_last_save = chVTGetSystemTimeX();
 		if (m_batt_req.soc_mode == mode) {
 			m_batt_soc_mode_unsaved = false;
 		}
