@@ -428,7 +428,7 @@ static void test_startup_reset_override_poor_fit_and_edges(void) {
 	ASSERT_TRUE(st_hyst.est_valid);
 	st_hyst.s_ii = 100.0f;
 	st_hyst.s_iv = 10.0f;
-	st_hyst.s_vv = 4.0f; // R^2 = 100 / 400 = 0.25 in [CONTRA_R2=0.15, MIN_R2=0.40)
+	st_hyst.s_vv = 4.0f; // R^2 = 100 / 400 = 0.25 in [CONTRA_R2=0.15, MIN_R2=0.50)
 	st_hyst.x2_env = 1.0f;
 	batt_esr_step(&st_hyst, 48.0f - 0.1f, 1.0f, 0.01f);
 	ASSERT_TRUE(st_hyst.est_valid && st_hyst.poor_fit);
@@ -1134,8 +1134,92 @@ int main(void) {
 	test_overflow_asymmetric_excitation_and_gain_error();
 	test_esr_can_mode_and_discontinuity_holdoff();
 	test_coulomb_integration_rest_and_charger();
+	// Simulated CAN peer-set change: batt_esr_reset clears learned stats but preserves override.
+	{
+		batt_esr_state_t st_peer;
+		batt_esr_init(&st_peer);
+		for (int k = 0; k < 2000; k++) {
+			float ib = ((k / 100) % 2 == 0) ? 20.0f : 0.0f;
+			batt_esr_step_can(&st_peer, 48.0f - ib * 0.10f, ib, 0.01f, false);
+		}
+		ASSERT_TRUE(st_peer.est_valid && batt_esr_get_learned_resistance(&st_peer) > 0.05f);
+		batt_esr_set_override(&st_peer, true, 0.08f);
+		batt_esr_reset(&st_peer);
+		ASSERT_TRUE(!st_peer.est_valid && batt_esr_get_learned_resistance(&st_peer) == 0.0f);
+		ASSERT_TRUE(st_peer.override_enabled && fabsf(st_peer.r_override_ohm - 0.08f) < 1e-6f);
+		ASSERT_TRUE(st_peer.s_ii == 0.0f && st_peer.s_iv == 0.0f && st_peer.s_vv == 0.0f);
+	}
+
+	// Booting under load must not seed sagged SoC; it waits until calm rest.
+	{
+		batt_soc_state_t boot_load;
+		batt_soc_init(&boot_load);
+		for (int k = 0; k < 500; k++) {
+			batt_soc_step(&boot_load, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f,
+					12 * 3.45f, 30.0f, 0.0f, 0.01f);
+		}
+		ASSERT_TRUE(!boot_load.initialized);
+		for (int k = 0; k < 200; k++) {
+			batt_soc_step(&boot_load, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f,
+					12 * 3.95f, 0.0f, 0.0f, 0.01f);
+		}
+		ASSERT_TRUE(boot_load.initialized && boot_load.soc > 0.65f);
+	}
+
+	// Realistic noisy external-charge ramp (+0.0002 V/cell/s) recovers SoC upward.
+	{
+		batt_soc_state_t chg_noisy;
+		batt_soc_init(&chg_noisy);
+		float vc = 3.65f;
+		for (int k = 0; k < 300; k++) {
+			batt_soc_step(&chg_noisy, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f,
+					12 * vc, 0.0f, 0.0f, 0.01f);
+		}
+		batt_soc_set_soc(&chg_noisy, 0.20f);
+		for (int k = 0; k < 150000; k++) {
+			vc += 0.0002f * 0.01f;
+			const float noise = ((k & 1) ? 0.002f : -0.002f);
+			batt_soc_step(&chg_noisy, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f,
+					12 * (vc + noise), 0.0f, 0.0f, 0.01f);
+		}
+		ASSERT_TRUE(chg_noisy.soc > 0.45f);
+	}
+
 	test_ocv_learning_collector_and_eeprom();
 	test_ocv_steady_load_weighting_and_standby();
+	// BLDC-204: reject >1.35x prior capacity and abort charge-contaminated trips; verify A/B seq+CRC.
+	{
+		batt_ocv_state_t ocv;
+		ASSERT_TRUE(batt_ocv_init(&ocv, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f));
+		// Full-range discharge with 2.0x usable Ah must be rejected.
+		ASSERT_TRUE(!batt_ocv_observe(&ocv, 4.10f, 3.30f, 2.0f * ocv.q_usable));
+
+		// Charge-contaminated trip (voltage rises > 0.05 V/cell above anchor) aborts trip.
+		batt_ocv_collect_t col;
+		batt_ocv_collect_reset(&col);
+		// Qualify anchor at 3.60 V/cell rest.
+		for (int k = 0; k < 12000; k++) {
+			batt_ocv_collect_step(&col, &ocv, 12 * 3.60f, 12 * 3.60f, true, 0.0f, 0.0f, 0.01f, true, false);
+		}
+		ASSERT_TRUE(col.has_anchor);
+		// Start trip with brief load, then voltage rises +0.10 V/cell (unseen charge).
+		batt_ocv_collect_step(&col, &ocv, 12 * 3.60f, 12 * 3.60f, true, 2.0f, (2.0f * 0.01f) / 3600.0f, 0.01f, true, false);
+		ASSERT_TRUE(col.in_trip);
+		for (int k = 0; k < 2000; k++) {
+			batt_ocv_collect_step(&col, &ocv, 12 * 3.72f, 12 * 3.72f, true, 0.0f, 0.0f, 0.01f, true, false);
+		}
+		ASSERT_TRUE(!col.in_trip);
+
+		// A/B sequence + CRC validation catches torn records.
+		uint16_t rec[BATT_OCV_EE_SLOTS];
+		ASSERT_TRUE(batt_ocv_encode(&ocv, true, rec));
+		batt_ocv_set_encoded_seq(rec, 7U);
+		ASSERT_TRUE(batt_ocv_validate_encoded(rec));
+		ASSERT_TRUE(batt_ocv_get_encoded_seq(rec) == 7U);
+		rec[10] ^= 1U;
+		ASSERT_TRUE(!batt_ocv_validate_encoded(rec));
+	}
+
 	if (g_failures > 0) {
 		fprintf(stderr, "batt_soc tests FAILED (%d failures)\n", g_failures);
 		return 1;

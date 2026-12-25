@@ -62,6 +62,7 @@ void comm_can_conf_battery_cut(uint8_t controller_id,
 void comm_can_shutdown(uint8_t controller_id);
 void comm_can_send_update_baud(int kbits, int delay_msec);
 can_status_msg *comm_can_get_status_msg_index(int index);
+bool comm_can_get_status_msg_snapshot_index(int index, can_status_msg *out);
 can_status_msg *comm_can_get_status_msg_id(int id);
 can_status_msg_2 *comm_can_get_status_msg_2_index(int index);
 can_status_msg_2 *comm_can_get_status_msg_2_id(int id);
