@@ -1,4 +1,5 @@
 #include "batt_esr.h"
+#include "batt_soc.h"
 #include "utils_math.h"
 #include <float.h>
 #include <math.h>
@@ -653,6 +654,67 @@ static void test_esr_can_mode_and_discontinuity_holdoff(void) {
 	ASSERT_NEAR(batt_esr_get_learned_resistance(&esr_can), r_true, 0.01f);
 }
 
+static void test_coulomb_integration_rest_and_charger(void) {
+	batt_soc_state_t st;
+	batt_soc_init(&st);
+	const float dt = 0.01f;
+	const int cells = 12;
+	const float ah_cfg = 50.0f;
+
+	for (int k = 0; k < 300; k++) {
+		batt_soc_step(&st, BATTERY_TYPE_LIION_3_0__4_2, cells, ah_cfg,
+				cells * 4.00f, 0.0f, 0.0f, dt);
+	}
+	ASSERT_TRUE(st.initialized);
+	const float ah_start = st.ah_left;
+
+	// 1 hour at 0.5 A on a 50 Ah pack verifies Kahan compensated Ah integration at 100 Hz.
+	const float dah = (0.5f * dt) / 3600.0f;
+	for (int k = 0; k < 360000; k++) {
+		batt_soc_step(&st, BATTERY_TYPE_LIION_3_0__4_2, cells, ah_cfg,
+				cells * 3.95f, 0.5f, dah, dt);
+	}
+	ASSERT_NEAR(ah_start - st.ah_left, 0.500f, 0.005f);
+
+	// Rest OCV correction pulls drifted Li-ion SoC toward relaxed OCV.
+	batt_soc_set_soc(&st, 0.30f);
+	for (int k = 0; k < 12000; k++) {
+		batt_soc_step(&st, BATTERY_TYPE_LIION_3_0__4_2, cells, ah_cfg,
+				cells * 4.05f, 0.0f, 0.0f, dt);
+	}
+	ASSERT_TRUE(st.soc > 0.70f);
+
+	// LiFePO4 holds flat plateau at rest without drifting toward voltage noise.
+	batt_soc_state_t lfp;
+	batt_soc_init(&lfp);
+	for (int k = 0; k < 300; k++) {
+		batt_soc_step(&lfp, BATTERY_TYPE_LIIRON_2_6__3_6, cells, 20.0f,
+				cells * 3.30f, 0.0f, 0.0f, dt);
+	}
+	batt_soc_set_soc(&lfp, 0.45f);
+	for (int k = 0; k < 6000; k++) {
+		batt_soc_step(&lfp, BATTERY_TYPE_LIIRON_2_6__3_6, cells, 20.0f,
+				cells * 3.32f, 0.0f, 0.0f, dt);
+	}
+	ASSERT_NEAR(lfp.soc, 0.45f, 0.02f);
+
+	// External charger ramp while controller sees 0 A recovers SoC upward.
+	batt_soc_state_t chg;
+	batt_soc_init(&chg);
+	float v_cell = 3.70f;
+	for (int k = 0; k < 300; k++) {
+		batt_soc_step(&chg, BATTERY_TYPE_LIION_3_0__4_2, cells, ah_cfg,
+				cells * v_cell, 0.0f, 0.0f, dt);
+	}
+	batt_soc_set_soc(&chg, 0.25f);
+	for (int k = 0; k < 6000; k++) {
+		v_cell += 0.005f * dt;
+		batt_soc_step(&chg, BATTERY_TYPE_LIION_3_0__4_2, cells, ah_cfg,
+				cells * v_cell, 0.0f, 0.0f, dt);
+	}
+	ASSERT_TRUE(chg.soc > 0.60f);
+}
+
 int main(void) {
 	test_instantaneous_resistive_sag_and_regen();
 	test_thevenin_first_and_second_order_polarization();
@@ -665,10 +727,7 @@ int main(void) {
 	test_startup_reset_override_poor_fit_and_edges();
 	test_overflow_asymmetric_excitation_and_gain_error();
 	test_esr_can_mode_and_discontinuity_holdoff();
-	if (g_failures > 0) {
-		fprintf(stderr, "batt_soc tests FAILED (%d failures)\n", g_failures);
-		return 1;
-	}
+	test_coulomb_integration_rest_and_charger();
 	// Simulated CAN peer-set change: batt_esr_reset clears learned stats but preserves override.
 	{
 		batt_esr_state_t st_peer;
@@ -685,6 +744,45 @@ int main(void) {
 		ASSERT_TRUE(st_peer.s_ii == 0.0f && st_peer.s_iv == 0.0f && st_peer.s_vv == 0.0f);
 	}
 
+	// Booting under load must not seed sagged SoC; it waits until calm rest.
+	{
+		batt_soc_state_t boot_load;
+		batt_soc_init(&boot_load);
+		for (int k = 0; k < 500; k++) {
+			batt_soc_step(&boot_load, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f,
+					12 * 3.45f, 30.0f, 0.0f, 0.01f);
+		}
+		ASSERT_TRUE(!boot_load.initialized);
+		for (int k = 0; k < 200; k++) {
+			batt_soc_step(&boot_load, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f,
+					12 * 3.95f, 0.0f, 0.0f, 0.01f);
+		}
+		ASSERT_TRUE(boot_load.initialized && boot_load.soc > 0.65f);
+	}
+
+	// Realistic noisy external-charge ramp (+0.0002 V/cell/s) recovers SoC upward.
+	{
+		batt_soc_state_t chg_noisy;
+		batt_soc_init(&chg_noisy);
+		float vc = 3.65f;
+		for (int k = 0; k < 300; k++) {
+			batt_soc_step(&chg_noisy, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f,
+					12 * vc, 0.0f, 0.0f, 0.01f);
+		}
+		batt_soc_set_soc(&chg_noisy, 0.20f);
+		for (int k = 0; k < 150000; k++) {
+			vc += 0.0002f * 0.01f;
+			const float noise = ((k & 1) ? 0.002f : -0.002f);
+			batt_soc_step(&chg_noisy, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f,
+					12 * (vc + noise), 0.0f, 0.0f, 0.01f);
+		}
+		ASSERT_TRUE(chg_noisy.soc > 0.45f);
+	}
+
+	if (g_failures > 0) {
+		fprintf(stderr, "batt_soc tests FAILED (%d failures)\n", g_failures);
+		return 1;
+	}
 	printf("batt_soc tests PASSED\n");
 	return 0;
 }

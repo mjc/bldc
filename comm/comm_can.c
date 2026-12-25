@@ -847,6 +847,20 @@ can_status_msg *comm_can_get_status_msg_index(int index) {
 	}
 }
 
+bool comm_can_get_status_msg_snapshot_index(int index, can_status_msg *out) {
+	if (!out || index < 0 || index >= CAN_STATUS_MSGS_TO_STORE) {
+		return false;
+	}
+	chSysLock();
+	can_status_msg snap = stat_msgs[index];
+	chSysUnlock();
+	if (snap.id < 0) {
+		return false;
+	}
+	*out = snap;
+	return true;
+}
+
 /**
  * Get status message by id.
  *
