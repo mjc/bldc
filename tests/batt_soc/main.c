@@ -522,6 +522,11 @@ static void test_display_voltage_selection(void) {
 	display = batt_esr_display_voltage_step(&st, display, 0.25f);
 	ASSERT_NEAR(display, 41.5f, 1e-4f);
 
+	// Let the CAN discontinuity holdoff expire so the outlier reaches EWLS.
+	for (int k = 0; k < 100; k++) {
+		batt_esr_step(&st, 40.0f, 20.0f, 0.01f);
+	}
+	ASSERT_TRUE(st.holdoff_s == 0.0f);
 	// A rejected finite pair must hold even though v_comp contains terminal voltage.
 	batt_esr_step(&st, 50.0f, 1.0e22f, 0.01f);
 	ASSERT_TRUE(st.v_valid && st.i_valid && !st.meas_valid);
@@ -597,6 +602,57 @@ static void test_overflow_asymmetric_excitation_and_gain_error(void) {
 	(void)v_comp;
 }
 
+static void test_esr_can_mode_and_discontinuity_holdoff(void) {
+	batt_esr_state_t esr;
+	batt_esr_init(&esr);
+	esr.r_ohm = 0.12f;
+	esr.est_valid = true;
+	esr.filter_valid = true;
+	esr.v_fast = 54.0f;
+	esr.v_slow = 54.0f;
+	esr.i_fast = 30.0f;
+	esr.i_slow = 30.0f;
+
+	// CAN peer disappears (i_batt jumps 30 A -> 0 A without V_in change): holdoff
+	// suppresses adaptation even across a large current excursion, then resumes afterward.
+	batt_esr_notify_discontinuity(&esr);
+	for (int i = 0; i < 45; i++) {
+		batt_esr_step_can(&esr, 54.0f, 30.0f, 0.01f, true);
+	}
+	ASSERT_NEAR(esr.r_ohm, 0.12f, 1e-6f);
+	ASSERT_TRUE(esr.update_count == 0U);
+
+	for (int i = 0; i < 15; i++) {
+		batt_esr_step_can(&esr, 54.0f, 0.0f, 0.01f, true);
+	}
+	for (int cyc = 0; cyc < 3; cyc++) {
+		for (int i = 0; i < 150; i++) {
+			batt_esr_step_can(&esr, 54.0f - 30.0f * 0.12f, 30.0f, 0.01f, true);
+		}
+		for (int i = 0; i < 150; i++) {
+			batt_esr_step_can(&esr, 54.0f, 0.0f, 0.01f, true);
+		}
+	}
+	ASSERT_TRUE(esr.update_count > 0U && esr.est_valid);
+	ASSERT_NEAR(esr.r_ohm, 0.12f, 0.02f);
+
+	// Dual-rate CAN mode learns cleanly from 100 Hz steps.
+	batt_esr_state_t esr_can;
+	batt_esr_init(&esr_can);
+	const float r_true = 0.08f;
+	const float v_ocv = 48.0f;
+	for (int cyc = 0; cyc < 10; cyc++) {
+		for (int k = 0; k < 150; k++) {
+			batt_esr_step_can(&esr_can, v_ocv - 30.0f * r_true, 30.0f, 0.01f, true);
+		}
+		for (int k = 0; k < 150; k++) {
+			batt_esr_step_can(&esr_can, v_ocv, 0.0f, 0.01f, true);
+		}
+	}
+	ASSERT_TRUE(esr_can.est_valid);
+	ASSERT_NEAR(batt_esr_get_learned_resistance(&esr_can), r_true, 0.01f);
+}
+
 int main(void) {
 	test_instantaneous_resistive_sag_and_regen();
 	test_thevenin_first_and_second_order_polarization();
@@ -608,10 +664,27 @@ int main(void) {
 	test_pack_diversity_and_config_independence();
 	test_startup_reset_override_poor_fit_and_edges();
 	test_overflow_asymmetric_excitation_and_gain_error();
+	test_esr_can_mode_and_discontinuity_holdoff();
 	if (g_failures > 0) {
 		fprintf(stderr, "batt_soc tests FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
+	// Simulated CAN peer-set change: batt_esr_reset clears learned stats but preserves override.
+	{
+		batt_esr_state_t st_peer;
+		batt_esr_init(&st_peer);
+		for (int k = 0; k < 2000; k++) {
+			float ib = ((k / 100) % 2 == 0) ? 20.0f : 0.0f;
+			batt_esr_step_can(&st_peer, 48.0f - ib * 0.10f, ib, 0.01f, false);
+		}
+		ASSERT_TRUE(st_peer.est_valid && batt_esr_get_learned_resistance(&st_peer) > 0.05f);
+		batt_esr_set_override(&st_peer, true, 0.08f);
+		batt_esr_reset(&st_peer);
+		ASSERT_TRUE(!st_peer.est_valid && batt_esr_get_learned_resistance(&st_peer) == 0.0f);
+		ASSERT_TRUE(st_peer.override_enabled && fabsf(st_peer.r_override_ohm - 0.08f) < 1e-6f);
+		ASSERT_TRUE(st_peer.s_ii == 0.0f && st_peer.s_iv == 0.0f && st_peer.s_vv == 0.0f);
+	}
+
 	printf("batt_soc tests PASSED\n");
 	return 0;
 }
