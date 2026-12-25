@@ -3821,6 +3821,11 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 	}
 
 	lbm_uint name = lbm_dec_sym(args[0]);
+	if ((name == syms_vesc.si_battery_cells || name == syms_vesc.si_battery_ah) &&
+			!mc_interface_batt_conf_is_owner()) {
+		lbm_set_error_reason("Battery pack settings belong to motor 1");
+		return ENC_SYM_EERROR;
+	}
 
 	int changed_mc = 0;
 	int changed_app = 0;
@@ -4293,6 +4298,8 @@ static lbm_value ext_conf_set(lbm_value *args, lbm_uint argn) {
 		commands_apply_mcconf_hw_limits(mcconf);
 		if (changed_mc == 2) {
 			mc_interface_set_configuration(mcconf);
+		} else {
+			mc_interface_refresh_batt_conf();
 		}
 		res = ENC_SYM_TRUE;
 	} else if (changed_app > 0) {
