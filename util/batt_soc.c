@@ -289,12 +289,13 @@ static void batt_soc_step_impl(batt_soc_state_t *st, const batt_ocv_curve_t *cur
 	}
 
 	if (!st->initialized) {
-		if (!v_ok) {
+		if (!v_ok || !i_ok || fabsf(i_batt_tot) >= BATT_SOC_REST_CURRENT_THRESH_A) {
+			st->boot_settle_s = 0.0f;
+			st->v_filt_valid = false;
 			return;
 		}
 		st->boot_settle_s += dt;
-		if (st->boot_settle_s >= BATT_SOC_BOOT_SETTLE_S ||
-				(i_ok && fabsf(i_batt_tot) >= BATT_SOC_REST_CURRENT_THRESH_A)) {
+		if (st->boot_settle_s >= BATT_SOC_BOOT_SETTLE_S) {
 			batt_soc_set_soc(st, ocv_to_soc_for_curve(curve, type, cells, st->v_cell_filt));
 		}
 		return;
@@ -312,8 +313,8 @@ static void batt_soc_step_impl(batt_soc_state_t *st, const batt_ocv_curve_t *cur
 			(st->v_cell_filt >= BATT_SOC_LIFEPO4_PLAT_LOW_V) &&
 			(st->v_cell_filt <= BATT_SOC_LIFEPO4_PLAT_HIGH_V);
 	const float ocv_soc = ocv_to_soc_for_curve(curve, type, cells, st->v_cell_filt);
-	if (!in_lfp_plateau && raw_dvdt > BATT_SOC_EXT_CHARGE_DVDT_V_CELL_S &&
-			st->dv_cell_dt > BATT_SOC_EXT_CHARGE_DVDT_V_CELL_S &&
+	(void)raw_dvdt;
+	if (!in_lfp_plateau && st->dv_cell_dt > BATT_SOC_EXT_CHARGE_DVDT_V_CELL_S &&
 			ocv_soc > st->soc + BATT_SOC_EXT_CHARGE_SOC_MARGIN) {
 		st->rest_time_s = 0.0f;
 		st->charge_time_s += dt;

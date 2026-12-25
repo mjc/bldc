@@ -43,8 +43,10 @@
 #define BATT_OCV_LOAD_WEIGHT			0.20f
 #define BATT_OCV_LOAD_REST_WEIGHT		0.50f
 
-#define BATT_OCV_EE_SLOTS				27U
-#define BATT_OCV_EE_MAGIC				0xB0C6U
+#define BATT_OCV_CHARGE_ABORT_V			0.05f
+
+#define BATT_OCV_EE_SLOTS				28U
+#define BATT_OCV_EE_MAGIC				0xB0C8U
 
 #define BATT_OCV_INV_BIN_DV				((float)BATT_OCV_BINS / (BATT_OCV_LIION_VMAX - BATT_OCV_LIION_VMIN))
 
@@ -133,6 +135,9 @@ bool batt_ocv_encode(const batt_ocv_state_t *st, bool enabled,
 bool batt_ocv_encode_prior(BATTERY_TYPE type, int cells, float si_battery_ah,
 		bool enabled, uint16_t slots[BATT_OCV_EE_SLOTS]);
 void batt_ocv_set_encoded_enabled(uint16_t slots[BATT_OCV_EE_SLOTS], bool enabled);
+uint16_t batt_ocv_get_encoded_seq(const uint16_t slots[BATT_OCV_EE_SLOTS]);
+void batt_ocv_set_encoded_seq(uint16_t slots[BATT_OCV_EE_SLOTS], uint16_t seq);
+bool batt_ocv_validate_encoded(const uint16_t slots[BATT_OCV_EE_SLOTS]);
 batt_ocv_ee_load_res_t batt_ocv_decode(const uint16_t slots[BATT_OCV_EE_SLOTS],
 		BATTERY_TYPE expected_type, int expected_cells, float expected_ah,
 		batt_ocv_state_t *out_st, bool *out_enabled);

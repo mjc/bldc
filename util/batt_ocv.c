@@ -110,7 +110,7 @@ bool batt_ocv_observe_weighted(batt_ocv_state_t *st, float v_start_cell, float v
 		q_prior += f * prior_bin_ah(st->type, st->q_usable, i);
 		s_var += f * f * p_to_float(st->p[i]);
 	}
-	if (q_prior <= 1e-4f || delta_ah < 0.25f * q_prior || delta_ah > 2.5f * q_prior) {
+	if (q_prior <= 1e-4f || delta_ah < 0.25f * q_prior || delta_ah > 1.35f * q_prior) {
 		return false;
 	}
 
@@ -393,7 +393,9 @@ bool batt_ocv_collect_step(batt_ocv_collect_t *col, batt_ocv_state_t *lrn,
 		col->trip_ah_comp = (t - col->trip_ah) - y;
 		col->trip_ah = t;
 		col->trip_s += dt;
-		if (col->trip_s > BATT_OCV_MAX_TRIP_S) {
+		if (col->trip_s > BATT_OCV_MAX_TRIP_S ||
+				(col->v_cell_filt - col->v_start_cell) > BATT_OCV_CHARGE_ABORT_V) {
+			// Drop trips that exceed max duration or rise above anchor (external charge).
 			abort_trip(col);
 		}
 	}
@@ -477,8 +479,8 @@ static void encode_slots(BATTERY_TYPE type, int cells, float ah_config,
 		slots[5 + i] = (uint16_t)((q10 << 6) | (p6 & 0x3FU));
 	}
 	const uint32_t crc = record_crc(slots);
-	slots[25] = (uint16_t)(crc & 0xFFFFU);
-	slots[26] = (uint16_t)(crc >> 16);
+	slots[26] = (uint16_t)(crc & 0xFFFFU);
+	slots[27] = (uint16_t)(crc >> 16);
 }
 
 bool batt_ocv_encode(const batt_ocv_state_t *st, bool enabled,
@@ -499,15 +501,32 @@ void batt_ocv_set_encoded_enabled(uint16_t slots[BATT_OCV_EE_SLOTS], bool enable
 	if (!slots) return;
 	slots[0] = (uint16_t)(BATT_OCV_EE_MAGIC | (enabled ? 1U : 0U));
 	const uint32_t crc = record_crc(slots);
-	slots[25] = (uint16_t)(crc & 0xFFFFU);
-	slots[26] = (uint16_t)(crc >> 16);
+	slots[26] = (uint16_t)(crc & 0xFFFFU);
+	slots[27] = (uint16_t)(crc >> 16);
+}
+
+uint16_t batt_ocv_get_encoded_seq(const uint16_t slots[BATT_OCV_EE_SLOTS]) {
+	return slots ? slots[25] : 0U;
+}
+
+void batt_ocv_set_encoded_seq(uint16_t slots[BATT_OCV_EE_SLOTS], uint16_t seq) {
+	if (!slots) return;
+	slots[25] = seq;
+	const uint32_t crc = record_crc(slots);
+	slots[26] = (uint16_t)(crc & 0xFFFFU);
+	slots[27] = (uint16_t)(crc >> 16);
+}
+
+bool batt_ocv_validate_encoded(const uint16_t slots[BATT_OCV_EE_SLOTS]) {
+	return slots && (slots[0] & (uint16_t)~1U) == BATT_OCV_EE_MAGIC &&
+			((uint32_t)slots[26] | ((uint32_t)slots[27] << 16)) == record_crc(slots);
 }
 
 batt_ocv_ee_load_res_t batt_ocv_decode(const uint16_t slots[BATT_OCV_EE_SLOTS],
 		BATTERY_TYPE expected_type, int expected_cells, float expected_ah,
 		batt_ocv_state_t *out_st, bool *out_enabled) {
 	if (!slots || !out_st || (slots[0] & (uint16_t)~1U) != BATT_OCV_EE_MAGIC ||
-			((uint32_t)slots[25] | ((uint32_t)slots[26] << 16)) != record_crc(slots)) {
+			((uint32_t)slots[26] | ((uint32_t)slots[27] << 16)) != record_crc(slots)) {
 		return BATT_OCV_EE_LOAD_EMPTY;
 	}
 	const BATTERY_TYPE type = (BATTERY_TYPE)((slots[1] >> 8) & 0xFFU);
