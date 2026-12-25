@@ -425,7 +425,7 @@ static void test_startup_reset_override_poor_fit_and_edges(void) {
 	ASSERT_TRUE(st_hyst.est_valid);
 	st_hyst.s_ii = 100.0f;
 	st_hyst.s_iv = 10.0f;
-	st_hyst.s_vv = 4.0f; // R^2 = 100 / 400 = 0.25 in [CONTRA_R2=0.15, MIN_R2=0.40)
+	st_hyst.s_vv = 4.0f; // R^2 = 100 / 400 = 0.25 in [CONTRA_R2=0.15, MIN_R2=0.50)
 	st_hyst.x2_env = 1.0f;
 	batt_esr_step(&st_hyst, 48.0f - 0.1f, 1.0f, 0.01f);
 	ASSERT_TRUE(st_hyst.est_valid && st_hyst.poor_fit);

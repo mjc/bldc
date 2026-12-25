@@ -477,9 +477,16 @@ static void batt_req_sync_conf_locked(BATTERY_TYPE batt_type, int cells, float b
 		m_batt_req.r_override_ohm = 0.0f;
 		m_batt_req.override_seq++;
 		m_batt_req.invalidate_seq++;
-		// Make getters report unavailable until the first post-change sample publishes.
+		// Seed display voltage from the filtered terminal voltage so getters do not
+		// report 0% for one sample window while ESR resets for the new pack config.
+		const float v_seed = m_motor_1.m_input_voltage_filtered_slower;
+		const bool v_seed_ok = isfinite(v_seed) && v_seed > 0.0f;
 		m_batt_tel = (batt_esr_telemetry_t) {
-			.status_flags = BATT_ESR_STATUS_INVALID_VOLTAGE |
+			.v_in = v_seed_ok ? v_seed : 0.0f,
+			.v_term_filt = v_seed_ok ? v_seed : 0.0f,
+			.v_ocv_est = v_seed_ok ? v_seed : 0.0f,
+			.v_valid = v_seed_ok,
+			.status_flags = (v_seed_ok ? BATT_ESR_STATUS_NONE : BATT_ESR_STATUS_INVALID_VOLTAGE) |
 					BATT_ESR_STATUS_INVALID_CURRENT | BATT_ESR_STATUS_LOW_EXCITATION,
 		};
 	}

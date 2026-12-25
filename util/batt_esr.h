@@ -39,7 +39,7 @@
 #define BATT_ESR_MIN_WINDOW_S		(2.0f * BATT_ESR_TAU_SLOW_S)
 #define BATT_ESR_MIN_EX_ENERGY_A2S	1.50f
 // Goodness-of-fit R^2 acceptance and contradiction hysteresis bounds.
-#define BATT_ESR_MIN_R2				0.40f
+#define BATT_ESR_MIN_R2				0.50f
 #define BATT_ESR_CONTRA_R2			0.15f
 // Numerical safety and output clamping sanity limits (not a battery-specific physical model).
 #define BATT_ESR_MAX_OHM_PER_V		0.040f
