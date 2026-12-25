@@ -1187,6 +1187,39 @@ int main(void) {
 
 	test_ocv_learning_collector_and_eeprom();
 	test_ocv_steady_load_weighting_and_standby();
+	// BLDC-204: reject >1.35x prior capacity and abort charge-contaminated trips; verify A/B seq+CRC.
+	{
+		batt_ocv_state_t ocv;
+		ASSERT_TRUE(batt_ocv_init(&ocv, BATTERY_TYPE_LIION_3_0__4_2, 12, 20.0f));
+		// Full-range discharge with 2.0x usable Ah must be rejected.
+		ASSERT_TRUE(!batt_ocv_observe(&ocv, 4.10f, 3.30f, 2.0f * ocv.q_usable));
+
+		// Charge-contaminated trip (voltage rises > 0.05 V/cell above anchor) aborts trip.
+		batt_ocv_collect_t col;
+		batt_ocv_collect_reset(&col);
+		// Qualify anchor at 3.60 V/cell rest.
+		for (int k = 0; k < 12000; k++) {
+			batt_ocv_collect_step(&col, &ocv, 12 * 3.60f, 12 * 3.60f, true, 0.0f, 0.0f, 0.01f, true, false);
+		}
+		ASSERT_TRUE(col.has_anchor);
+		// Start trip with brief load, then voltage rises +0.10 V/cell (unseen charge).
+		batt_ocv_collect_step(&col, &ocv, 12 * 3.60f, 12 * 3.60f, true, 2.0f, (2.0f * 0.01f) / 3600.0f, 0.01f, true, false);
+		ASSERT_TRUE(col.in_trip);
+		for (int k = 0; k < 2000; k++) {
+			batt_ocv_collect_step(&col, &ocv, 12 * 3.72f, 12 * 3.72f, true, 0.0f, 0.0f, 0.01f, true, false);
+		}
+		ASSERT_TRUE(!col.in_trip);
+
+		// A/B sequence + CRC validation catches torn records.
+		uint16_t rec[BATT_OCV_EE_SLOTS];
+		ASSERT_TRUE(batt_ocv_encode(&ocv, true, rec));
+		batt_ocv_set_encoded_seq(rec, 7U);
+		ASSERT_TRUE(batt_ocv_validate_encoded(rec));
+		ASSERT_TRUE(batt_ocv_get_encoded_seq(rec) == 7U);
+		rec[10] ^= 1U;
+		ASSERT_TRUE(!batt_ocv_validate_encoded(rec));
+	}
+
 	if (g_failures > 0) {
 		fprintf(stderr, "batt_soc tests FAILED (%d failures)\n", g_failures);
 		return 1;

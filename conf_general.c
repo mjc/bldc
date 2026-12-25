@@ -57,6 +57,7 @@
 #define EEPROM_BASE_BATT_SOC	6900
 #define EEPROM_BATT_SOC_MAGIC	0xB500U
 #define EEPROM_BASE_BATT_OCV	7000
+#define EEPROM_BASE_BATT_OCV_B	7040
 
 _Static_assert(EEPROM_VARS_BATT_OCV == BATT_OCV_EE_SLOTS, "EEPROM OCV slot count mismatch");
 
@@ -106,6 +107,7 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
 
 	for (unsigned int i = 0; i < EEPROM_VARS_BATT_OCV; i++) {
 		VirtAddVarTab[ind++] = EEPROM_BASE_BATT_OCV + i;
+		VirtAddVarTab[ind++] = EEPROM_BASE_BATT_OCV_B + i;
 	}
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
@@ -570,30 +572,75 @@ bool conf_general_store_eeprom_var_batt_soc_mode(uint8_t mode, bool motors_activ
 	return eeprom_flash_run(write_batt_soc_mode_cb, &mode, motors_active_check);
 }
 
-bool conf_general_read_eeprom_batt_ocv(uint16_t slots[BATT_OCV_EE_SLOTS]) {
-	if (!slots || EE_ReadVariable(EEPROM_BASE_BATT_OCV, &slots[0]) != 0 ||
+static uint8_t m_batt_ocv_active_bank = 0U;
+static uint16_t m_batt_ocv_last_seq = 0U;
+static bool m_batt_ocv_bank_valid = false;
+
+static bool read_batt_ocv_bank(uint16_t base, uint16_t slots[BATT_OCV_EE_SLOTS]) {
+	if (EE_ReadVariable(base, &slots[0]) != 0 ||
 			(slots[0] & (uint16_t)~1U) != BATT_OCV_EE_MAGIC) {
 		return false;
 	}
 	for (uint16_t i = 1U; i < BATT_OCV_EE_SLOTS; i++) {
-		if (EE_ReadVariable((uint16_t)(EEPROM_BASE_BATT_OCV + i), &slots[i]) != 0) {
+		if (EE_ReadVariable((uint16_t)(base + i), &slots[i]) != 0) {
 			return false;
 		}
 	}
+	return batt_ocv_validate_encoded(slots);
+}
+
+bool conf_general_read_eeprom_batt_ocv(uint16_t slots[BATT_OCV_EE_SLOTS]) {
+	if (!slots) {
+		return false;
+	}
+	uint16_t buf_a[BATT_OCV_EE_SLOTS];
+	uint16_t buf_b[BATT_OCV_EE_SLOTS];
+	const bool ok_a = read_batt_ocv_bank(EEPROM_BASE_BATT_OCV, buf_a);
+	const bool ok_b = read_batt_ocv_bank(EEPROM_BASE_BATT_OCV_B, buf_b);
+	if (!ok_a && !ok_b) {
+		m_batt_ocv_bank_valid = false;
+		return false;
+	}
+	bool pick_b = ok_b && (!ok_a ||
+			(int16_t)(batt_ocv_get_encoded_seq(buf_b) - batt_ocv_get_encoded_seq(buf_a)) > 0);
+	const uint16_t *chosen = pick_b ? buf_b : buf_a;
+	memcpy(slots, chosen, BATT_OCV_EE_SLOTS * sizeof(uint16_t));
+	m_batt_ocv_active_bank = pick_b ? 1U : 0U;
+	m_batt_ocv_last_seq = batt_ocv_get_encoded_seq(chosen);
+	m_batt_ocv_bank_valid = true;
 	return true;
 }
 
 static bool write_batt_ocv_cb(void *ctx) {
 	const uint16_t *slots = (const uint16_t *)ctx;
 	if (!slots) {
-		return EE_WriteVariable(EEPROM_BASE_BATT_OCV, 0U) == FLASH_COMPLETE;
+		const bool ca = EE_WriteVariable(EEPROM_BASE_BATT_OCV, 0U) == FLASH_COMPLETE;
+		const bool cb = EE_WriteVariable(EEPROM_BASE_BATT_OCV_B, 0U) == FLASH_COMPLETE;
+		if (ca && cb) {
+			m_batt_ocv_bank_valid = false;
+		}
+		return ca && cb;
 	}
+	// Always write the inactive bank with incremented sequence, committing magic word last
+	// so a power loss at any point leaves the previous valid bank intact.
+	const uint8_t next_bank = m_batt_ocv_bank_valid ? (uint8_t)(m_batt_ocv_active_bank ^ 1U) : 0U;
+	const uint16_t base = next_bank ? EEPROM_BASE_BATT_OCV_B : EEPROM_BASE_BATT_OCV;
+	const uint16_t next_seq = (uint16_t)(m_batt_ocv_last_seq + 1U);
+	uint16_t framed[BATT_OCV_EE_SLOTS];
+	memcpy(framed, slots, sizeof(framed));
+	batt_ocv_set_encoded_seq(framed, next_seq);
 	for (uint16_t i = 1U; i < BATT_OCV_EE_SLOTS; i++) {
-		if (EE_WriteVariable((uint16_t)(EEPROM_BASE_BATT_OCV + i), slots[i]) != FLASH_COMPLETE) {
+		if (EE_WriteVariable((uint16_t)(base + i), framed[i]) != FLASH_COMPLETE) {
 			return false;
 		}
 	}
-	return EE_WriteVariable(EEPROM_BASE_BATT_OCV, slots[0]) == FLASH_COMPLETE;
+	if (EE_WriteVariable(base, framed[0]) != FLASH_COMPLETE) {
+		return false;
+	}
+	m_batt_ocv_active_bank = next_bank;
+	m_batt_ocv_last_seq = next_seq;
+	m_batt_ocv_bank_valid = true;
+	return true;
 }
 
 bool conf_general_store_eeprom_batt_ocv(const uint16_t *slots, bool motors_active_check) {
