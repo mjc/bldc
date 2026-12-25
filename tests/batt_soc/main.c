@@ -669,6 +669,22 @@ int main(void) {
 		fprintf(stderr, "batt_soc tests FAILED (%d failures)\n", g_failures);
 		return 1;
 	}
+	// Simulated CAN peer-set change: batt_esr_reset clears learned stats but preserves override.
+	{
+		batt_esr_state_t st_peer;
+		batt_esr_init(&st_peer);
+		for (int k = 0; k < 2000; k++) {
+			float ib = ((k / 100) % 2 == 0) ? 20.0f : 0.0f;
+			batt_esr_step_can(&st_peer, 48.0f - ib * 0.10f, ib, 0.01f, false);
+		}
+		ASSERT_TRUE(st_peer.est_valid && batt_esr_get_learned_resistance(&st_peer) > 0.05f);
+		batt_esr_set_override(&st_peer, true, 0.08f);
+		batt_esr_reset(&st_peer);
+		ASSERT_TRUE(!st_peer.est_valid && batt_esr_get_learned_resistance(&st_peer) == 0.0f);
+		ASSERT_TRUE(st_peer.override_enabled && fabsf(st_peer.r_override_ohm - 0.08f) < 1e-6f);
+		ASSERT_TRUE(st_peer.s_ii == 0.0f && st_peer.s_iv == 0.0f && st_peer.s_vv == 0.0f);
+	}
+
 	printf("batt_soc tests PASSED\n");
 	return 0;
 }

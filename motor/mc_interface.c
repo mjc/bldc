@@ -2930,6 +2930,8 @@ static volatile motor_if_state_t *motor_now(void) {
 
 #if CAN_ENABLE
 #define BATT_CAN_COMP_FRESH_S	1.000f
+// Pack voltage compatibility changes slowly; avoid flapping the peer set on brief STATUS_5 jitter.
+#define BATT_CAN_VOLT_FRESH_S	3.000f
 
 static bool is_local_controller_id(int id) {
 	if (!main_init_done()) {
@@ -2957,7 +2959,7 @@ static bool peer_voltage_compatible(int id, float v_local) {
 		// mc_interface_get_setup_values() until voltage telemetry says otherwise.
 		return true;
 	}
-	if (UTILS_AGE_S(msg5_snap.rx_time) >= BATT_CAN_COMP_FRESH_S || !isfinite(msg5_snap.v_in)) {
+	if (UTILS_AGE_S(msg5_snap.rx_time) >= BATT_CAN_VOLT_FRESH_S || !isfinite(msg5_snap.v_in)) {
 		return false;
 	}
 	const float tol = fmaxf(4.0f, 0.12f * v_local);
@@ -3137,7 +3139,8 @@ static __attribute__((noinline)) void run_batt_esr_task(void) {
 	}
 	if (local_voltage_valid &&
 			!peer_sets_equal(can_peer_ids, can_active, m_prev_can_peer_ids, m_prev_can_peers)) {
-		batt_esr_notify_discontinuity(&m_batt_esr);
+		// Peer join/drop changes the current denominator; clear learned ESR stats (keeps override).
+		batt_esr_reset(&m_batt_esr);
 		m_prev_can_peers = can_active;
 		memset(m_prev_can_peer_ids, 0, sizeof(m_prev_can_peer_ids));
 		if (can_active > 0) {
