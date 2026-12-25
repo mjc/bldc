@@ -213,7 +213,7 @@ static void(*pwn_done_func)(void) = 0;
 static void(* volatile send_func_sample)(unsigned char *data, unsigned int len) = 0;
 
 // Threads
-static THD_WORKING_AREA(timer_thread_wa, 768);
+static THD_WORKING_AREA(timer_thread_wa, 1024);
 static THD_FUNCTION(timer_thread, arg);
 static THD_WORKING_AREA(sample_send_thread_wa, 512);
 static THD_FUNCTION(sample_send_thread, arg);
@@ -2685,12 +2685,16 @@ static void run_timer_tasks(volatile motor_if_state_t *motor) {
 
 	if (is_motor_1) {
 		if (accumulate_batt_esr_1ms()) {
+			bool fault_now = m_motor_1.m_fault_now != FAULT_CODE_NONE;
+#ifdef HW_HAS_DUAL_MOTORS
+			fault_now = fault_now || (m_motor_2.m_fault_now != FAULT_CODE_NONE);
+#endif
 			mc_batt_step_100hz(&m_motor_1.m_input_voltage_filtered,
 					&m_motor_1.m_input_current_filtered, &m_motor_1.m_batt_isr_bad,
 #ifdef HW_HAS_DUAL_MOTORS
 					&m_motor_2.m_input_current_filtered, &m_motor_2.m_batt_isr_bad,
 #endif
-					&m_motor_1.m_input_voltage_filtered_slower);
+					&m_motor_1.m_input_voltage_filtered_slower, fault_now);
 		}
 		float voltage_fc = powf(2.0f, -(float)motor->m_conf.m_batt_filter_const * 0.25f);
 		if (UTILS_AGE_S(0) < 10) {

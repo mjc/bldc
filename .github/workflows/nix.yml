@@ -22,3 +22,11 @@ jobs:
       - uses: cachix/install-nix-action@v31
       - name: Build
         run: nix build
+
+  batt-soc-tests:
+    name: Battery Unit Tests (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests/batt_soc
+        run: make -C tests/batt_soc check
