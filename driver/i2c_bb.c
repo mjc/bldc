@@ -301,6 +301,10 @@ static bool i2c_read_bit(i2c_bb_state *s) {
 }
 
 static bool clock_stretch_timeout(i2c_bb_state *s) {
+	if (READ_SCL()) {
+		return true;
+	}
+
 	uint32_t time_start = timer_time_now();
 
 	while (READ_SCL() == 0) {
