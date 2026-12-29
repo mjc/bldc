@@ -54,16 +54,6 @@ static bool threads_ok(void) {
 	return ok;
 }
 
-static bool motors_off(void) {
-	int motor_last = mc_interface_get_motor_thread();
-	mc_interface_select_motor_thread(1);
-	bool off = mc_interface_get_state() == MC_STATE_OFF;
-	mc_interface_select_motor_thread(2);
-	off = off && mc_interface_get_state() == MC_STATE_OFF;
-	mc_interface_select_motor_thread(motor_last);
-	return off;
-}
-
 // Bounded, as a stuck flag would otherwise keep the system locked until the
 // watchdog resets it, which takes up to 60 s in slow mode.
 static void iwdg_wait_update(void) {
@@ -199,64 +189,73 @@ void timeout_configure_IWDT(void) {
 	iwdg_set(IWDG_Prescaler_4, 140);
 }
 
-// Serializes flash writers. Sampling is disabled and the motor is released before the
-// system is locked, as both can block.
-bool timeout_flash_lock(void) {
+static __attribute__((noinline)) bool flash_maintenance_enter(bool full_lock) {
 	chMtxLock(&flash_mtx);
 
-	SHUTDOWN_SET_SAMPLING_DISABLED(true);
-	mc_interface_ignore_input_both(5000);
-	mc_interface_release_motor_override_both();
-	bool ok = mc_interface_wait_for_motor_release_both(3.0);
+	if (full_lock) {
+		SHUTDOWN_SET_SAMPLING_DISABLED(true);
+	}
+	if (!mc_interface_maintenance_inhibit_acquire(3000U)) {
+		goto fail;
+	}
+
 	utils_sys_lock_cnt();
 
 	// Motor detection does not respect the input ignore, and the slow watchdog
 	// must not hide a stalled thread.
-	if (!ok || !motors_off() || (init_done && !threads_ok())) {
+	if (!mc_interface_maintenance_is_safe() || (full_lock && init_done && !threads_ok())) {
+		mc_interface_maintenance_inhibit_release(5000);
 		utils_sys_unlock_cnt();
-		SHUTDOWN_SET_SAMPLING_DISABLED(false);
-		chMtxUnlock(&flash_mtx);
-		return false;
+		goto fail;
 	}
 
-	iwdg_set(IWDG_Prescaler_256, 4000);
+	if (full_lock) {
+		iwdg_set(IWDG_Prescaler_256, 4000);
+	}
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 	return true;
+
+fail:
+	if (full_lock) {
+		SHUTDOWN_SET_SAMPLING_DISABLED(false);
+	}
+	chMtxUnlock(&flash_mtx);
+	return false;
+}
+
+static __attribute__((noinline)) void flash_maintenance_exit(bool full_lock, int ignore_ms) {
+	FLASH_Lock();
+	mc_interface_maintenance_inhibit_release(ignore_ms);
+	if (full_lock) {
+		iwdg_set(IWDG_Prescaler_4, 140);
+	}
+	utils_sys_unlock_cnt();
+	if (full_lock) {
+		SHUTDOWN_SET_SAMPLING_DISABLED(false);
+	}
+	chMtxUnlock(&flash_mtx);
+}
+
+// Serializes flash writers. Sampling is disabled and the motor is released before the
+// system is locked, as both can block.
+bool timeout_flash_lock(void) {
+	return flash_maintenance_enter(true);
 }
 
 void timeout_flash_unlock(int ignore_ms) {
-	FLASH_Lock();
-	mc_interface_ignore_input_both(ignore_ms);
-	iwdg_set(IWDG_Prescaler_4, 140);
-	utils_sys_unlock_cnt();
-	SHUTDOWN_SET_SAMPLING_DISABLED(false);
-	chMtxUnlock(&flash_mtx);
+	flash_maintenance_exit(true, ignore_ms);
 }
 
 // One word takes at most 100 us, so the watchdog and the interrupts are left as they are. The
 // motor must still be off, as the interrupts cannot read their vectors from flash meanwhile.
 bool timeout_flash_program_word(uint32_t address, uint32_t data) {
-	chMtxLock(&flash_mtx);
-
-	mc_interface_ignore_input_both(5000);
-	bool ok = motors_off();
-	if (!ok) {
-		mc_interface_release_motor_override_both();
-		ok = mc_interface_wait_for_motor_release_both(3.0);
+	if (!flash_maintenance_enter(false)) {
+		return false;
 	}
-
-	if (ok) {
-		FLASH_Unlock();
-		FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
-				FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
-		ok = FLASH_ProgramWord(address, data) == FLASH_COMPLETE;
-		FLASH_Lock();
-	}
-
-	mc_interface_ignore_input_both(100);
-	chMtxUnlock(&flash_mtx);
+	bool ok = FLASH_ProgramWord(address, data) == FLASH_COMPLETE;
+	flash_maintenance_exit(false, ok ? 100 : 5000);
 	return ok;
 }
 
