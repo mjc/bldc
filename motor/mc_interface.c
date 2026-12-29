@@ -153,7 +153,7 @@ static volatile fault_data_local m_fault_data = {0, FAULT_CODE_NONE, 0, 0, {0, 0
 static void update_override_limits(volatile motor_if_state_t *motor, volatile mc_configuration *conf);
 static void run_timer_tasks(volatile motor_if_state_t *motor);
 static void update_stats(volatile motor_if_state_t *motor);
-static void update_battery(float current);
+static void update_battery(void);
 static volatile motor_if_state_t *motor_now(void);
 
 // DC where the hardware can run it and the configuration selects it, FOC otherwise
@@ -2427,60 +2427,40 @@ static THD_FUNCTION(timer_thread, arg) {
 }
 
 /**
- * Update the charge of the battery with the average of about a second. The settings of motor 1 are used.
- *
- * @param current
- * The current of all motors out of the battery.
+ * Update the charge of the battery from voltage and current sampled at about 100 Hz and averaged
+ * over a second. The settings of motor 1 are used.
  */
-static void update_battery(float current) {
-	static float v_sum = 0.0f, i_sum = 0.0f;
-	static int samples = 0, starts = 0;
-	static uint32_t start = 0;
-	const volatile mc_configuration *conf = &m_motor_1.m_conf;
-	battery_t *b = &m_battery;
+static void update_battery(void) {
+	static uint32_t last = 0;
+	const uint32_t now = timer_time_now();
+	const float dt = timer_calc_diff(last, now);
+	last = now;
 
-	const float v_in = m_motor_1.m_input_voltage_filtered;
-	const int cells = MAX(conf->si_battery_cells, 1);
-	if (v_in < (float)cells) {
-		// Only powered from USB. The next battery can be another one.
-		samples = 0;
-		*b = (battery_t){0};
-		start = timer_time_now();
-		return;
+	// FOC returns raw bus current from mc_interface_get_tot_current_in_filtered().
+	// Use the 50 Hz current filter on FOC to stay close to the 45 Hz input voltage filter.
+	float current = IS_DC(&m_motor_1.m_conf) ?
+			mc_interface_get_tot_current_in_filtered() : m_motor_1.m_i_in_sign_filter;
+	bool has_can = false;
+	for (int i = 0; i < CAN_STATUS_MSGS_TO_STORE; i++) {
+		can_status_msg *msg = comm_can_get_status_msg_index(i);
+		if (msg->id >= 0 && UTILS_AGE_S(msg->rx_time) < 1.0f) {
+			can_status_msg_4 *msg4 = comm_can_get_status_msg_4_id(msg->id);
+			if (!msg4 || UTILS_AGE_S(msg4->rx_time) >= 1.0f) {
+				// Without a recent STATUS_4 from this motor, use voltage alone for the pack.
+				current = NAN;
+			}
+		}
+
+		can_status_msg_4 *msg4 = comm_can_get_status_msg_4_index(i);
+		if (msg4->id >= 0 && UTILS_AGE_S(msg4->rx_time) < 1.0f) {
+			current += msg4->current_in;
+			has_can = true;
+		}
 	}
 
-	if (samples == 0) {
-		v_sum = 0.0f;
-		i_sum = 0.0f;
-	}
-
-	v_sum += v_in;
-	i_sum += current;
-	samples++;
-
-	const float ah = conf->si_battery_ah > 0.1f ? conf->si_battery_ah : (float)MCCONF_SI_BATTERY_AH;
-	if (b->cells != cells || b->type != conf->si_battery_type || b->ah != ah) {
-		// A first result soon, and then a new start, because the voltage is a bit too low right after switching on
-		starts = 2;
-	}
-	const float dt = timer_seconds_elapsed_since(start);
-	if (dt < (starts == 2 ? 0.1f : 1.0f)) {
-		return;
-	}
-
-	const float v = v_sum / (float)samples;
-	backup_battery_t kept = *(backup_battery_t*)&g_backup.battery;
-	if (starts > 0) {
-		starts--;
-		battery_init(b, conf->si_battery_type, cells, ah, v, &kept);
-	}
-	// With a quarter of the current left the battery is as good as empty
-	battery_update(b, v, i_sum / (float)samples, 0.25f * conf->l_battery_cut_start + 0.75f * conf->l_battery_cut_end, dt);
-	samples = 0;
-	start = timer_time_now();
-
-	if (starts == 0) {
-		battery_keep(b, &kept);
+	backup_battery_t kept;
+	if (battery_step(&m_battery, &m_motor_1.m_conf, m_motor_1.m_input_voltage_filtered,
+			current, dt, has_can, &g_backup.battery, &kept)) {
 		utils_sys_lock_cnt();
 		*(backup_battery_t*)&g_backup.battery = kept;
 		utils_sys_unlock_cnt();
@@ -2494,7 +2474,7 @@ static void update_stats(volatile motor_if_state_t *motor) {
 	volatile setup_stats *s = stats_of(motor);
 
 	if (motor == &m_motor_1) {
-		update_battery(val.current_in_tot);
+		update_battery();
 	}
 
 	const double power = mc_interface_get_input_voltage_filtered() * fabsf(val.current_in_tot);

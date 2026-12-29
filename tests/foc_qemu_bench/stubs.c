@@ -294,6 +294,7 @@ void *comm_can_get_status_msg_index(int i) { (void)i; return NULL; }
 void *comm_can_get_status_msg_2_index(int i) { (void)i; return NULL; }
 void *comm_can_get_status_msg_3_index(int i) { (void)i; return NULL; }
 void *comm_can_get_status_msg_4_index(int i) { (void)i; return NULL; }
+void *comm_can_get_status_msg_4_id(int id) { (void)id; return NULL; }
 void commands_init_plot(char *x, char *y) { (void)x; (void)y; }
 void commands_plot_add_graph(char *n) { (void)n; }
 void commands_plot_set_graph(int g) { (void)g; }
