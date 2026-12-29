@@ -64,6 +64,7 @@
 // Global variables
 bool conf_general_permanent_nrf_found = false;
 __attribute__((section(".ram4"))) volatile backup_data g_backup;
+static MUTEX_DECL(m_eeprom_mtx);
 
 #ifdef HW_HAS_DUAL_MOTORS
 // Cache only the rates in valid EEPROM records. A live timer change can
@@ -72,8 +73,9 @@ static float stored_f_zv[2];
 #endif
 
 // Private functions
-static bool read_eeprom_var(eeprom_var *v, int address, uint16_t base);
-static bool store_eeprom_var(eeprom_var *v, int address, uint16_t base);
+static bool read_halfwords(uint16_t base, uint8_t *dst, unsigned int num_halfwords);
+static bool read_eeprom_var(eeprom_var *v, int address, bool is_hw);
+static bool store_eeprom_var(eeprom_var *v, int address, bool is_hw);
 
 /**
  * The virtual address of a variable in the emulated EEPROM. The EEPROM
@@ -117,70 +119,58 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
-	EE_Init();
+	uint32_t dcache_acr = eeprom_dcache_suspend();
+	uint16_t ee_init_status = EE_Init();
+	eeprom_dcache_resume(dcache_acr);
 	FLASH_Lock();
 
-	// Read backup data
-	bool is_ok = true;
-	backup_data backup_tmp;
-	uint8_t *data_addr = (uint8_t*)&backup_tmp;
-	uint16_t var;
-	memset(data_addr, 0, sizeof(backup_data));
+	// Verify the required backup prefix exists in EEPROM before touching
+	// RAM4 so a missing, partial, or failed EEPROM init can recover valid
+	// RAM4 fields and safely default uninitialized ones in place.
+	bool is_ok = (ee_init_status == FLASH_COMPLETE) &&
+			read_halfwords(EEPROM_BASE_BACKUP, NULL,
+					(offsetof(backup_data, temp_est) / 2U) + 1U);
 
-	for (unsigned int i = 0;i < BACKUP_VARS;i++) {
-		if (EE_ReadVariable(EEPROM_BASE_BACKUP + i, &var) == 0) {
-			data_addr[2 * i] = (var >> 8) & 0xFF;
-			data_addr[2 * i + 1] = var & 0xFF;
-		} else {
-			// Older firmware has stored less. Keep that, and the temperature estimate starts at zero.
-			is_ok = 2 * i > offsetof(backup_data, temp_est);
-			break;
+	// conf_general_init runs single-threaded at boot before motor/shutdown
+	// threads start, so access g_backup through a non-volatile pointer to
+	// avoid byte-split volatile stores on packed fields.
+	backup_data *b = (backup_data *)&g_backup;
+
+	if (is_ok) {
+		read_halfwords(EEPROM_BASE_BACKUP, (uint8_t *)b, BACKUP_VARS);
+	} else {
+		// If the missing data is a result of programming it might still be in RAM4.
+		// Keep valid values in place and clear/default the uninitialized fields.
+		if (b->odometer_init_flag != BACKUP_VAR_INIT_CODE) {
+			b->odometer = 0;
 		}
+		if (b->runtime_init_flag != BACKUP_VAR_INIT_CODE) {
+			b->runtime = 0;
+		}
+		if (b->hw_config_init_flag != BACKUP_VAR_INIT_CODE) {
+			memset(b->hw_config, 0, sizeof(b->hw_config));
+		}
+		if (b->enc_corr_init_flag != BACKUP_VAR_INIT_CODE) {
+			memset(b->enc_corr, 0, sizeof(b->enc_corr));
+			b->enc_corr_en = 0;
+		}
+		if (b->can_init_flag != BACKUP_VAR_INIT_CODE) {
+			b->can_baud = APPCONF_CAN_BAUD_RATE;
+			b->can_id = HW_DEFAULT_ID;
+		}
+		// temp_est has a check of its own, so preserve it in place.
+		b->dummy = 0;
 	}
 
-	if (!is_ok) {
-		memset(data_addr, 0, sizeof(backup_data));
+	b->odometer_init_flag = BACKUP_VAR_INIT_CODE;
+	b->runtime_init_flag = BACKUP_VAR_INIT_CODE;
+	b->hw_config_init_flag = BACKUP_VAR_INIT_CODE;
+	b->enc_corr_init_flag = BACKUP_VAR_INIT_CODE;
+	b->can_init_flag = BACKUP_VAR_INIT_CODE;
 
-		// If the missing data is a result of programming it might still be in RAM4. Check
-		// and recover the valid values one by one.
-
-		if (g_backup.odometer_init_flag == BACKUP_VAR_INIT_CODE) {
-			backup_tmp.odometer = g_backup.odometer;
-		}
-
-		if (g_backup.runtime_init_flag == BACKUP_VAR_INIT_CODE) {
-			backup_tmp.runtime = g_backup.runtime;
-		}
-
-		if (g_backup.hw_config_init_flag == BACKUP_VAR_INIT_CODE) {
-			memcpy((void*)backup_tmp.hw_config, (uint8_t*)g_backup.hw_config, sizeof(g_backup.hw_config));
-		}
-
-		if (g_backup.enc_corr_init_flag == BACKUP_VAR_INIT_CODE) {
-			memcpy((void*)backup_tmp.enc_corr, (uint8_t*)g_backup.enc_corr, sizeof(g_backup.enc_corr));
-			backup_tmp.enc_corr_en = g_backup.enc_corr_en;
-		}
-
-		if (g_backup.can_init_flag == BACKUP_VAR_INIT_CODE) {
-			backup_tmp.can_baud = g_backup.can_baud;
-			backup_tmp.can_id = g_backup.can_id;
-		} else {
-			backup_tmp.can_baud = APPCONF_CAN_BAUD_RATE;
-			backup_tmp.can_id = HW_DEFAULT_ID;
-		}
-
-		// This has a check of its own
-		memcpy((void*)backup_tmp.temp_est, (void*)g_backup.temp_est, sizeof(g_backup.temp_est));
+	if (ee_init_status == FLASH_COMPLETE) {
+		conf_general_store_backup_data();
 	}
-
-	backup_tmp.odometer_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.runtime_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.hw_config_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.enc_corr_init_flag = BACKUP_VAR_INIT_CODE;
-	backup_tmp.can_init_flag = BACKUP_VAR_INIT_CODE;
-
-	g_backup = backup_tmp;
-	conf_general_store_backup_data();
 }
 
 /*
@@ -190,27 +180,96 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
  * a page swap might longer than the capacitors have voltage left, which could make cause the motor and
  * app config to get lost.
  */
-__attribute__((section(".text2"))) bool conf_general_store_backup_data(void) {
+typedef struct {
+	const volatile void *data;
+	uint16_t base;
+	uint16_t count;
+	bool is_vars;
+} hw_src_t;
+
+static bool read_halfwords(uint16_t base, uint8_t *dst, unsigned int num_halfwords) {
+	uint16_t var;
+	for (unsigned int i = 0; i < num_halfwords; i++) {
+		if (EE_ReadVariable((uint16_t)(base + i), &var) != 0) {
+			return false;
+		}
+		if (dst != NULL) {
+			dst[2U * i] = (uint8_t)(var >> 8);
+			dst[2U * i + 1U] = (uint8_t)var;
+		}
+	}
+	return true;
+}
+
+static __attribute__((noinline)) uint32_t scan_or_write_halfwords(const hw_src_t *s, bool write) {
+	uint32_t res = 0;
+	for (unsigned int i = 0; i < s->count; i++) {
+		uint16_t var;
+		if (s->is_vars) {
+			uint32_t raw = ((const eeprom_var *)s->data)[i >> 1].as_u32;
+			var = (i & 1U) ? (uint16_t)raw : (uint16_t)(raw >> 16);
+		} else {
+			const volatile uint8_t *p = (const volatile uint8_t *)s->data + 2U * i;
+			var = (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+		}
+
+		uint16_t addr = (uint16_t)(s->base + i);
+		if (write) {
+			if (EE_WriteVariable(addr, var) != FLASH_COMPLETE) {
+				return 1U;
+			}
+		} else {
+			uint16_t old_val;
+			if (EE_ReadVariable(addr, &old_val) != 0 || old_val != var) {
+				res++;
+			}
+		}
+	}
+	return res;
+}
+
+static __attribute__((noinline)) bool store_halfwords_locked(uint16_t base,
+		const volatile void *data, uint16_t count, bool is_vars) {
+	const hw_src_t s = { data, base, count, is_vars };
+	// Read-only preflight: skip motor release, scheduler lock, IWDG slow mode,
+	// and flash unlock completely when no transfer is pending and every stored
+	// halfword is already identical.
+	if (!EE_HasPendingTransfer() && scan_or_write_halfwords(&s, false) == 0U) {
+		return true;
+	}
 	if (!timeout_flash_lock()) {
 		return false;
 	}
 
-	bool is_ok = true;
-	uint8_t *data_addr = (uint8_t*)&g_backup;
-	uint16_t var;
-
-	for (unsigned int i = 0;i < BACKUP_VARS;i++) {
-		var = (data_addr[2 * i] << 8) & 0xFF00;
-		var |= data_addr[2 * i + 1] & 0xFF;
-
-		if (EE_WriteVariable(EEPROM_BASE_BACKUP + i, var) != FLASH_COMPLETE) {
-			is_ok = false;
-			break;
-		}
+	bool is_ok = false;
+	uint32_t dcache_acr = eeprom_dcache_suspend();
+	if (EE_PrepareWrite(0U) == FLASH_COMPLETE) {
+		uint32_t needed = scan_or_write_halfwords(&s, false);
+		is_ok = (needed == 0U) ||
+				(EE_PrepareWrite(needed) == FLASH_COMPLETE &&
+				 scan_or_write_halfwords(&s, true) == 0U);
 	}
+	eeprom_dcache_resume(dcache_acr);
+	timeout_flash_unlock(is_ok ? 100 : 5000);
+	return is_ok;
+}
 
-	timeout_flash_unlock(100);
+static __attribute__((noinline)) void eeprom_lock(void) {
+	chMtxLock(&m_eeprom_mtx);
+}
 
+static __attribute__((noinline)) void eeprom_unlock(void) {
+	chMtxUnlock(&m_eeprom_mtx);
+}
+
+static bool store_backup_data_locked(void) {
+	return store_halfwords_locked(EEPROM_BASE_BACKUP, &g_backup, BACKUP_VARS, false);
+}
+
+__attribute__((section(".text2"))) bool conf_general_store_backup_data(void) {
+	eeprom_lock();
+	bool is_ok = store_backup_data_locked();
+	eeprom_unlock();
 	return is_ok;
 }
 
@@ -227,10 +286,7 @@ __attribute__((section(".text2"))) bool conf_general_store_backup_data(void) {
  * true for success, false if variable was not found.
  */
 __attribute__((section(".text2"))) bool conf_general_read_eeprom_var_hw(eeprom_var *v, int address) {
-	if (address < 0 || address >= EEPROM_VARS_HW) {
-		return false;
-	}
-	return read_eeprom_var(v, address, EEPROM_BASE_HW);
+	return read_eeprom_var(v, address, true);
 }
 
 /**
@@ -246,10 +302,7 @@ __attribute__((section(".text2"))) bool conf_general_read_eeprom_var_hw(eeprom_v
  * true for success, false if variable was not found.
  */
 __attribute__((section(".text2"))) bool conf_general_read_eeprom_var_custom(eeprom_var *v, int address) {
-	if (address < 0 || address >= EEPROM_VARS_CUSTOM) {
-		return false;
-	}
-	return read_eeprom_var(v, address, EEPROM_BASE_CUSTOM);
+	return read_eeprom_var(v, address, false);
 }
 
 /**
@@ -265,10 +318,7 @@ __attribute__((section(".text2"))) bool conf_general_read_eeprom_var_custom(eepr
  * true for success, false if something went wrong.
  */
 __attribute__((section(".text2"))) bool conf_general_store_eeprom_var_hw(eeprom_var *v, int address) {
-	if (address < 0 || address >= EEPROM_VARS_HW) {
-		return false;
-	}
-	return store_eeprom_var(v, address, EEPROM_BASE_HW);
+	return store_eeprom_var(v, address, true);
 }
 
 /**
@@ -284,50 +334,45 @@ __attribute__((section(".text2"))) bool conf_general_store_eeprom_var_hw(eeprom_
  * true for success, false if something went wrong.
  */
 __attribute__((section(".text2"))) bool conf_general_store_eeprom_var_custom(eeprom_var *v, int address) {
-	if (address < 0 || address >= EEPROM_VARS_CUSTOM) {
-		return false;
-	}
-	return store_eeprom_var(v, address, EEPROM_BASE_CUSTOM);
+	return store_eeprom_var(v, address, false);
 }
 
-__attribute__((section(".text2"))) static bool read_eeprom_var(eeprom_var *v, int address, uint16_t base) {
-	bool is_ok = true;
-	uint16_t var0, var1;
+__attribute__((section(".text2"))) static __attribute__((noinline)) uint16_t eeprom_var_addr(int address, bool is_hw) {
+	unsigned int limit = is_hw ? EEPROM_VARS_HW : EEPROM_VARS_CUSTOM;
+	if ((unsigned int)address >= limit) {
+		return 0U;
+	}
+	return (uint16_t)((is_hw ? EEPROM_BASE_HW : EEPROM_BASE_CUSTOM) +
+			2U * (unsigned int)address);
+}
 
-	if (EE_ReadVariable(base + 2 * address, &var0) == 0 &&
-			EE_ReadVariable(base + 2 * address + 1, &var1) == 0) {
-		uint32_t res = ((uint32_t)var0) << 16 | var1;
-		v->as_u32 = res;
-	} else {
-		is_ok = false;
+__attribute__((section(".text2"))) static bool read_eeprom_var(eeprom_var *v, int address, bool is_hw) {
+	uint16_t base = eeprom_var_addr(address, is_hw);
+	if (base == 0U) {
+		return false;
+	}
+
+	uint8_t buf[4];
+	eeprom_lock();
+	bool is_ok = read_halfwords(base, buf, 2U);
+	eeprom_unlock();
+	if (is_ok) {
+		v->as_u32 = ((uint32_t)buf[0] << 24) | ((uint32_t)buf[1] << 16) |
+				((uint32_t)buf[2] << 8) | buf[3];
 	}
 
 	return is_ok;
 }
 
-__attribute__((section(".text2"))) static bool store_eeprom_var(eeprom_var *v, int address, uint16_t base) {
-	bool is_ok = true;
-	uint16_t var0, var1;
-
-	var0 = v->as_u32 >> 16;
-	var1 = v->as_u32 & 0xFFFF;
-
-	if (!timeout_flash_lock()) {
+__attribute__((section(".text2"))) static __attribute__((noinline)) bool store_eeprom_var(eeprom_var *v, int address, bool is_hw) {
+	uint16_t base = eeprom_var_addr(address, is_hw);
+	if (v == NULL || base == 0U) {
 		return false;
 	}
 
-	if (EE_WriteVariable(base + address * 2, var0) != FLASH_COMPLETE) {
-		is_ok = false;
-	}
-
-	if (is_ok) {
-		if (EE_WriteVariable(base + address * 2 + 1, var1) != FLASH_COMPLETE) {
-			is_ok = false;
-		}
-	}
-
-	timeout_flash_unlock(100);
-
+	eeprom_lock();
+	bool is_ok = store_halfwords_locked(base, v, 2U, true);
+	eeprom_unlock();
 	return is_ok;
 }
 
@@ -338,30 +383,17 @@ __attribute__((section(".text2"))) static bool store_eeprom_var(eeprom_var *v, i
  * A pointer to a app_configuration struct to write the read configuration to.
  */
 __attribute__((section(".text2"))) void conf_general_read_app_configuration(app_configuration *conf) {
-	bool is_ok = true;
-	uint8_t *conf_addr = (uint8_t*)conf;
-	uint16_t var;
+	eeprom_lock();
 
-	for (unsigned int i = 0;i < (sizeof(app_configuration) / 2);i++) {
-		if (EE_ReadVariable(EEPROM_BASE_APPCONF + i, &var) == 0) {
-			conf_addr[2 * i] = (var >> 8) & 0xFF;
-			conf_addr[2 * i + 1] = var & 0xFF;
-		} else {
-			is_ok = false;
-			break;
-		}
-	}
+	bool is_ok = read_halfwords(EEPROM_BASE_APPCONF, (uint8_t *)conf,
+			sizeof(app_configuration) / 2);
 
 	// check CRC
 #ifdef TEST_BAD_APP_CRC
 	conf->crc++;
 #endif
-	if(conf->crc != app_calc_crc(conf)) {
+	if (is_ok && conf->crc != app_calc_crc(conf)) {
 		is_ok = false;
-//		mc_interface_fault_stop(FAULT_CODE_FLASH_CORRUPTION_APP_CFG, false, false);
-		fault_data f = {0};
-		f.fault = FAULT_CODE_FLASH_CORRUPTION_APP_CFG;
-		terminal_add_fault_data(&f);
 	}
 
 	// Set the default configuration
@@ -369,6 +401,15 @@ __attribute__((section(".text2"))) void conf_general_read_app_configuration(app_
 		confgenerator_set_defaults_appconf(conf);
 		conf->can_baud_rate = g_backup.can_baud;
 		conf->controller_id = g_backup.can_id;
+	}
+
+	eeprom_unlock();
+
+	if (!is_ok) {
+//		mc_interface_fault_stop(FAULT_CODE_FLASH_CORRUPTION_APP_CFG, false, false);
+		fault_data f = {0};
+		f.fault = FAULT_CODE_FLASH_CORRUPTION_APP_CFG;
+		terminal_add_fault_data(&f);
 	}
 }
 
@@ -379,13 +420,7 @@ __attribute__((section(".text2"))) void conf_general_read_app_configuration(app_
  * A pointer to the configuration that should be stored.
  */
 __attribute__((section(".text2"))) bool conf_general_store_app_configuration(app_configuration *conf) {
-	if (!timeout_flash_lock()) {
-		return false;
-	}
-
-	bool is_ok = true;
-	uint8_t *conf_addr = (uint8_t*)conf;
-	uint16_t var;
+	eeprom_lock();
 
 	// Some hardware does not have USB and/or UART broken out. On that hardware we always boot with
 	// VESC CAN mode to make it harder to lock yourself out of the device.
@@ -396,27 +431,45 @@ __attribute__((section(".text2"))) bool conf_general_store_app_configuration(app
 
 	conf->crc = app_calc_crc(conf);
 
-	for (unsigned int i = 0;i < (sizeof(app_configuration) / 2);i++) {
-		var = (conf_addr[2 * i] << 8) & 0xFF00;
-		var |= conf_addr[2 * i + 1] & 0xFF;
-
-		if (EE_WriteVariable(EEPROM_BASE_APPCONF + i, var) != FLASH_COMPLETE) {
-			is_ok = false;
-			break;
-		}
-	}
+	bool is_ok = store_halfwords_locked(EEPROM_BASE_APPCONF, conf,
+			sizeof(*conf) / 2, false);
 
 #ifdef HW_BOOT_VESC_CAN
 	conf->can_mode = can_mode_before;
 #endif
 
-	timeout_flash_unlock(100);
+	if (is_ok) {
+		utils_sys_lock_cnt();
+		g_backup.can_id = conf->controller_id;
+		g_backup.can_baud = conf->can_baud_rate;
+		utils_sys_unlock_cnt();
+		is_ok = store_backup_data_locked();
+	}
 
-	g_backup.can_id = conf->controller_id;
-	g_backup.can_baud = conf->can_baud_rate;
-	conf_general_store_backup_data();
+	eeprom_unlock();
 
 	return is_ok;
+}
+
+__attribute__((section(".text2"))) static bool read_mc_configuration_locked(mc_configuration *conf, bool is_motor_2) {
+	uint16_t base = is_motor_2 ? EEPROM_BASE_MCCONF_2 : EEPROM_BASE_MCCONF;
+	bool is_ok = read_halfwords(base, (uint8_t *)conf, sizeof(mc_configuration) / 2);
+
+	// check CRC
+#ifdef TEST_BAD_MC_CRC
+	conf->crc++;
+#endif
+	if (is_ok && conf->crc != mc_interface_calc_crc(conf, is_motor_2)) {
+		is_ok = false;
+	}
+
+	if (!is_ok) {
+		confgenerator_set_defaults_mcconf(conf);
+	}
+#ifdef HW_HAS_DUAL_MOTORS
+	stored_f_zv[is_motor_2] = is_ok ? conf->foc_f_zv : 0.f;
+#endif
+	return !is_ok;
 }
 
 /**
@@ -426,57 +479,24 @@ __attribute__((section(".text2"))) bool conf_general_store_app_configuration(app
  * A pointer to a mc_configuration struct to write the read configuration to.
  */
 __attribute__((section(".text2"))) void conf_general_read_mc_configuration(mc_configuration *conf, bool is_motor_2) {
-	bool is_ok = true;
-	uint8_t *conf_addr = (uint8_t*)conf;
-	uint16_t var;
-	unsigned int base = is_motor_2 ? EEPROM_BASE_MCCONF_2 : EEPROM_BASE_MCCONF;
+	eeprom_lock();
+	bool crc_mismatch = read_mc_configuration_locked(conf, is_motor_2);
+	eeprom_unlock();
 
-	for (unsigned int i = 0;i < (sizeof(mc_configuration) / 2);i++) {
-		if (EE_ReadVariable(base + i, &var) == 0) {
-			conf_addr[2 * i] = (var >> 8) & 0xFF;
-			conf_addr[2 * i + 1] = var & 0xFF;
-		} else {
-			is_ok = false;
-			break;
-		}
-	}
-
-	// check CRC
-#ifdef TEST_BAD_MC_CRC
-	conf->crc++;
-#endif
-	if(conf->crc != mc_interface_calc_crc(conf, is_motor_2)) {
-		is_ok = false;
+	if (crc_mismatch) {
 //		mc_interface_fault_stop(FAULT_CODE_FLASH_CORRUPTION_MC_CFG, is_motor_2, false);
 		fault_data f = {0};
 		f.fault = FAULT_CODE_FLASH_CORRUPTION_MC_CFG;
 		terminal_add_fault_data(&f);
 	}
-
-	if (!is_ok) {
-		confgenerator_set_defaults_mcconf(conf);
-	}
-#ifdef HW_HAS_DUAL_MOTORS
-	stored_f_zv[is_motor_2] = is_ok ? conf->foc_f_zv : 0.f;
-#endif
 }
 
-__attribute__((section(".text2"))) static bool write_mc_configuration(mc_configuration *conf, bool is_motor_2) {
-	bool is_ok = true;
-	uint8_t *conf_addr = (uint8_t*)conf;
+__attribute__((section(".text2"))) static bool write_mc_configuration_locked(mc_configuration *conf, bool is_motor_2) {
 	unsigned int base = is_motor_2 ? EEPROM_BASE_MCCONF_2 : EEPROM_BASE_MCCONF;
-
 	conf->crc = mc_interface_calc_crc(conf, is_motor_2);
 
-	for (unsigned int i = 0;i < (sizeof(mc_configuration) / 2);i++) {
-		uint16_t var = (conf_addr[2 * i] << 8) & 0xFF00;
-		var |= conf_addr[2 * i + 1] & 0xFF;
-
-		if (EE_WriteVariable(base + i, var) != FLASH_COMPLETE) {
-			is_ok = false;
-			break;
-		}
-	}
+	bool is_ok = store_halfwords_locked((uint16_t)base, conf,
+			sizeof(mc_configuration) / 2, false);
 
 #ifdef HW_HAS_DUAL_MOTORS
 	stored_f_zv[is_motor_2] = is_ok ? conf->foc_f_zv : 0.f;
@@ -491,29 +511,44 @@ __attribute__((section(".text2"))) static bool write_mc_configuration(mc_configu
  * A pointer to the configuration that should be stored.
  */
 __attribute__((section(".text2"))) bool conf_general_store_mc_configuration(mc_configuration *conf, bool is_motor_2) {
-	if (!timeout_flash_lock()) {
-		return false;
-	}
+	eeprom_lock();
+
+	// Snapshot caller-supplied conf before CRC and preflight because callers
+	// such as terminal.c foc_dc_cal pass live m_conf mutated by timer_thread.
+	mc_configuration *snap = mempools_alloc_mcconf();
+	bool is_ok = false;
+#ifdef HW_HAS_DUAL_MOTORS
+	bool other_crc_mismatch = false;
+#endif
+	if (snap != NULL) {
+		*snap = *conf;
 
 #ifdef HW_HAS_DUAL_MOTORS
-	// Both motors share one PWM frequency. Mirror only that field in the
-	// saved record, never the other motor's temporary limits or overrides.
-	bool mirror = stored_f_zv[!is_motor_2] != conf->foc_f_zv;
-	mc_configuration *other = mirror ? mempools_alloc_mcconf() : NULL;
-	bool is_ok = (!mirror || other) && write_mc_configuration(conf, is_motor_2);
-	if (other) {
-		if (is_ok) {
-			conf_general_read_mc_configuration(other, !is_motor_2);
-			other->foc_f_zv = conf->foc_f_zv;
-			is_ok = write_mc_configuration(other, !is_motor_2);
+		// Both motors share one PWM frequency. Mirror only that field in the
+		// saved record, never the other motor's temporary limits or overrides.
+		// Reuse snap after saving the target motor to avoid holding two pool slots.
+		float f_zv = snap->foc_f_zv;
+		is_ok = write_mc_configuration_locked(snap, is_motor_2);
+		if (is_ok && stored_f_zv[!is_motor_2] != f_zv) {
+			other_crc_mismatch = read_mc_configuration_locked(snap, !is_motor_2);
+			snap->foc_f_zv = f_zv;
+			is_ok = write_mc_configuration_locked(snap, !is_motor_2);
 		}
-		mempools_free_mcconf(other);
-	}
 #else
-	bool is_ok = write_mc_configuration(conf, is_motor_2);
+		is_ok = write_mc_configuration_locked(snap, is_motor_2);
 #endif
 
-	timeout_flash_unlock(100);
+		mempools_free_mcconf(snap);
+	}
+	eeprom_unlock();
+
+#ifdef HW_HAS_DUAL_MOTORS
+	if (other_crc_mismatch) {
+		fault_data f = {0};
+		f.fault = FAULT_CODE_FLASH_CORRUPTION_MC_CFG;
+		terminal_add_fault_data(&f);
+	}
+#endif
 
 	return is_ok;
 }
