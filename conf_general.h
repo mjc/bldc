@@ -27,6 +27,7 @@
 #define FW_TEST_VERSION_NUMBER		1
 
 #include "datatypes.h"
+#include <stddef.h>
 
 // Disable hardware limits on configuration parameters
 //#define DISABLE_HW_LIMITS
@@ -231,6 +232,8 @@ bool conf_general_read_eeprom_var_hw(eeprom_var *v, int address);
 bool conf_general_read_eeprom_var_custom(eeprom_var *v, int address);
 bool conf_general_store_eeprom_var_hw(eeprom_var *v, int address);
 bool conf_general_store_eeprom_var_custom(eeprom_var *v, int address);
+/* Thread-only, non-atomic sequential storage. Never call from an ISR. */
+bool conf_general_store_eeprom_vars_custom(const eeprom_var *values, int start_address, size_t count);
 void conf_general_read_app_configuration(app_configuration *conf);
 bool conf_general_store_app_configuration(app_configuration *conf);
 void conf_general_read_mc_configuration(mc_configuration *conf, bool is_motor_2);

@@ -75,7 +75,7 @@ static float stored_f_zv[2];
 // Private functions
 static bool read_halfwords(uint16_t base, uint8_t *dst, unsigned int num_halfwords);
 static bool read_eeprom_var(eeprom_var *v, int address, bool is_hw);
-static bool store_eeprom_var(eeprom_var *v, int address, bool is_hw);
+static bool store_eeprom_vars(const eeprom_var *values, int start_address, size_t count, bool is_hw);
 
 /**
  * The virtual address of a variable in the emulated EEPROM. The EEPROM
@@ -318,7 +318,7 @@ __attribute__((section(".text2"))) bool conf_general_read_eeprom_var_custom(eepr
  * true for success, false if something went wrong.
  */
 __attribute__((section(".text2"))) bool conf_general_store_eeprom_var_hw(eeprom_var *v, int address) {
-	return store_eeprom_var(v, address, true);
+	return store_eeprom_vars(v, address, 1U, true);
 }
 
 /**
@@ -334,12 +334,18 @@ __attribute__((section(".text2"))) bool conf_general_store_eeprom_var_hw(eeprom_
  * true for success, false if something went wrong.
  */
 __attribute__((section(".text2"))) bool conf_general_store_eeprom_var_custom(eeprom_var *v, int address) {
-	return store_eeprom_var(v, address, false);
+	return store_eeprom_vars(v, address, 1U, false);
 }
 
-__attribute__((section(".text2"))) static __attribute__((noinline)) uint16_t eeprom_var_addr(int address, bool is_hw) {
-	unsigned int limit = is_hw ? EEPROM_VARS_HW : EEPROM_VARS_CUSTOM;
-	if ((unsigned int)address >= limit) {
+__attribute__((section(".text2"))) bool conf_general_store_eeprom_vars_custom(const eeprom_var *values,
+		int start_address, size_t count) {
+	return store_eeprom_vars(values, start_address, count, false);
+}
+
+__attribute__((section(".text2"))) static __attribute__((noinline)) uint16_t eeprom_var_addr(int address,
+		size_t count, bool is_hw) {
+	size_t limit = is_hw ? EEPROM_VARS_HW : EEPROM_VARS_CUSTOM;
+	if ((size_t)address >= limit || count > limit - (size_t)address) {
 		return 0U;
 	}
 	return (uint16_t)((is_hw ? EEPROM_BASE_HW : EEPROM_BASE_CUSTOM) +
@@ -347,7 +353,7 @@ __attribute__((section(".text2"))) static __attribute__((noinline)) uint16_t eep
 }
 
 __attribute__((section(".text2"))) static bool read_eeprom_var(eeprom_var *v, int address, bool is_hw) {
-	uint16_t base = eeprom_var_addr(address, is_hw);
+	uint16_t base = eeprom_var_addr(address, 1U, is_hw);
 	if (base == 0U) {
 		return false;
 	}
@@ -364,14 +370,21 @@ __attribute__((section(".text2"))) static bool read_eeprom_var(eeprom_var *v, in
 	return is_ok;
 }
 
-__attribute__((section(".text2"))) static __attribute__((noinline)) bool store_eeprom_var(eeprom_var *v, int address, bool is_hw) {
-	uint16_t base = eeprom_var_addr(address, is_hw);
-	if (v == NULL || base == 0U) {
+__attribute__((section(".text2"))) static __attribute__((noinline)) bool store_eeprom_vars(
+		const eeprom_var *values, int start_address, size_t count, bool is_hw) {
+	uint16_t base = eeprom_var_addr(start_address, count, is_hw);
+	if (base == 0U) {
+		return false;
+	}
+	if (count == 0U) {
+		return true;
+	}
+	if (values == NULL) {
 		return false;
 	}
 
 	eeprom_lock();
-	bool is_ok = store_halfwords_locked(base, v, 2U, true);
+	bool is_ok = store_halfwords_locked(base, values, (uint16_t)(count * 2U), true);
 	eeprom_unlock();
 	return is_ok;
 }
