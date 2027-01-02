@@ -34,6 +34,10 @@ void imu_thread_set_device(imu_device_t *dev, uint16_t rate_hz, drdy_t *drdy);
 void imu_thread_start(void (*cb)(float *accel, float *gyro, float *mag, float dt));
 
 // Stop the IMU thread and wait for it to exit.
-void imu_thread_stop(void);
+// Returns false without changing state if called from the active IMU worker thread.
+bool imu_thread_stop(void);
+
+// True if the caller is executing on the active IMU worker thread.
+bool imu_thread_is_current(void);
 
 #endif /* IMU_THREAD_H_ */
