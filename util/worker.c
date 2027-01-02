@@ -34,9 +34,7 @@ static THD_WORKING_AREA(work_thread_wa, 768);
 static THD_FUNCTION(work_thread, arg);
 
 void worker_execute(void(*func)(void *arg), void *arg) {
-	if (m_tp) {
-		chThdWait(m_tp);
-	}
+	worker_wait();
 	m_wa.func = func;
 	m_wa.arg = arg;
 	// Kept by the caller and not by the worker: a wait that comes before
