@@ -656,12 +656,19 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	chSysLock();
 	bool published = (m_att_gen == att_gen);
 	if (published) {
+		if (!mark_ready) {
+			att.acc_confidence_decay = m_att.acc_confidence_decay;
+			att.kp = m_att.kp;
+			att.ki = m_att.ki;
+			att.beta = m_att.beta;
+		}
 		m_att = att;
 		memcpy(m_accel, accel_f, sizeof(m_accel));
 		memcpy(m_gyro, gyro_f, sizeof(m_gyro));
 		memcpy(m_mag, mag_f, sizeof(m_mag));
 		if (mark_ready) {
 			imu_ready = true;
+			configure_ahrs();
 		}
 		if (seeded_now) {
 			m_att_seeded = true;
