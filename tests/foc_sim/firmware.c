@@ -122,6 +122,7 @@ can_status_msg *comm_can_get_status_msg_index(int index) { static can_status_msg
 can_status_msg_2 *comm_can_get_status_msg_2_index(int index) { static can_status_msg_2 none = {.id = -1}; (void)index; return &none; }
 can_status_msg_3 *comm_can_get_status_msg_3_index(int index) { static can_status_msg_3 none = {.id = -1}; (void)index; return &none; }
 can_status_msg_4 *comm_can_get_status_msg_4_index(int index) { static can_status_msg_4 none = {.id = -1}; (void)index; return &none; }
+can_status_msg_4 *comm_can_get_status_msg_4_id(int id) { (void)id; return NULL; }
 void events_add(const char *name, float param) { (void)name; (void)param; }
 void shutdown_reset_timer(void) {}
 void terminal_add_fault_data(fault_data *data) {
