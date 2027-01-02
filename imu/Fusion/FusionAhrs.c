@@ -85,6 +85,7 @@ void FusionAhrsInitialise(FusionAhrs * const fusionAhrs, const float gain, const
     fusionAhrs->maximumMagneticFieldSquared = FLT_MAX;
     fusionAhrs->quaternion = FUSION_QUATERNION_IDENTITY;
     fusionAhrs->linearAcceleration = FUSION_VECTOR3_ZERO;
+    fusionAhrs->accMagP = 1.0f;
 }
 
 /**
@@ -254,6 +255,7 @@ FusionVector3 FusionAhrsGetEarthAcceleration(const FusionAhrs * const fusionAhrs
 void FusionAhrsReinitialise(FusionAhrs * const fusionAhrs) {
     fusionAhrs->quaternion = FUSION_QUATERNION_IDENTITY;
     fusionAhrs->linearAcceleration = FUSION_VECTOR3_ZERO;
+    fusionAhrs->accMagP = 1.0f;
 }
 
 /**
