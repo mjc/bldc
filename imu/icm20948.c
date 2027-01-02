@@ -76,13 +76,13 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	m_configured = false;
 
 	dev->dev_addr = m_is_spi ? 0 : ICM20948_I2C_ADDR1;
-	reset_init_icm(dev);
+	bool init_ok = reset_init_icm(dev);
 
 	uint8_t who = 0;
 	if (!read_reg(dev, ICM20948_WHO_AM_I, &who, 1) || who != ICM20948_WHO_AM_I_VAL) {
 		if (!m_is_spi) {
 			dev->dev_addr = ICM20948_I2C_ADDR2;
-			reset_init_icm(dev);
+			init_ok = reset_init_icm(dev);
 			who = 0;
 			if (!read_reg(dev, ICM20948_WHO_AM_I, &who, 1) || who != ICM20948_WHO_AM_I_VAL) {
 				m_configured = false;
@@ -92,6 +92,11 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 			m_configured = false;
 			return false;
 		}
+	}
+
+	if (!init_ok) {
+		m_configured = false;
+		return false;
 	}
 
 	return true;
