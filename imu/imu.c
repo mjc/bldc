@@ -57,13 +57,18 @@ static transport_t m_transport;
 static drdy_t m_drdy;
 #endif
 static imu_device_t m_dev;
+static MUTEX_DECL(m_config_mtx);
 static imu_config m_settings;
+static imu_config m_pending_settings;
+static bool m_update_pending;
 static systime_t init_time;
 static bool imu_ready;
 static bool m_att_seeded;
 static Biquad acc_x_biquad, acc_y_biquad, acc_z_biquad, gyro_x_biquad, gyro_y_biquad, gyro_z_biquad;
 
 // Private functions
+static void start_device(const imu_config *set);
+static bool stop_device(void);
 static void imu_read_callback(float *accel, float *gyro, float *mag, float dt);
 
 // Function pointers
@@ -176,28 +181,32 @@ static void configure_ahrs(void) {
 }
 
 void imu_init(imu_config *set) {
+	// A callback must never wait for a caller that is joining the IMU thread.
+	bool from_imu = imu_thread_is_current();
+	if (!from_imu) {
+		chMtxLock(&m_config_mtx);
+	}
+
+	chSysLock();
 	bool imu_changed = set->sample_rate_hz != m_settings.sample_rate_hz ||
 		set->type != m_settings.type || set->filter != m_settings.filter ||
 		set->use_magnetometer != m_settings.use_magnetometer;
-
-	if (imu_changed && imu_thread_is_current()) {
-		return;
-	}
-
-	m_settings = *set;
-
 	if (!imu_changed) {
-		// The device is unchanged, only the filter parameters may have changed.
-		configure_biquads(m_dev.sample_rate_hz);
-		// If IMU isn't ready yet, don't overwrite the temporary startup gains.
-		// The configured ones will be applied when the startup is done.
-		if (imu_ready) {
-			configure_ahrs();
-		}
-		return;
+		m_pending_settings = *set;
+		m_update_pending = true;
 	}
+	chSysUnlock();
 
-	imu_stop();
+	if (!from_imu) {
+		if (imu_changed && stop_device()) {
+			start_device(set);
+		}
+		chMtxUnlock(&m_config_mtx);
+	}
+}
+
+static void start_device(const imu_config *set) {
+	m_settings = *set;
 	imu_reset_orientation();
 
 	if (m_settings.sample_rate_hz <= 0) {
@@ -293,9 +302,7 @@ void imu_init(imu_config *set) {
 			chThdSleepMilliseconds(IMU_SETTLE_MS);
 			imu_thread_start(imu_read_callback);
 		} else {
-			imu_stop();
-			// Reapplying the same settings should probe the device again.
-			m_settings.type = IMU_TYPE_OFF;
+			stop_device();
 		}
 	}
 }
@@ -313,15 +320,26 @@ i2c_bb_state *imu_get_i2c(void) {
 	return &m_transport.bus.i2c_bb;
 }
 
+static bool stop_device(void) {
+	if (!imu_thread_stop()) {
+		return false;
+	}
+	transport_deinit(&m_transport);
+	m_dev = (imu_device_t){0};
+	m_update_pending = false;
+	// Reapplying the same settings should probe the device again.
+	m_settings.type = IMU_TYPE_OFF;
+	return true;
+}
+
 void imu_stop(void) {
 	if (imu_thread_is_current()) {
 		return;
 	}
-	if (!imu_thread_stop()) {
-		return;
-	}
-	transport_deinit(&m_transport);
-	m_dev = (imu_device_t){0};
+
+	chMtxLock(&m_config_mtx);
+	stop_device();
+	chMtxUnlock(&m_config_mtx);
 }
 
 bool imu_startup_done(void) {
@@ -410,6 +428,22 @@ void imu_set_read_callback(void (*func)(float *acc, float *gyro, float *mag, flo
 }
 
 static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
+	// Apply live settings between samples, before using the filters.
+	chSysLock();
+	bool update = m_update_pending;
+	if (update) {
+		m_settings = m_pending_settings;
+		m_update_pending = false;
+	}
+	chSysUnlock();
+
+	if (update) {
+		configure_biquads(m_dev.sample_rate_hz);
+		if (imu_ready) {
+			configure_ahrs();
+		}
+	}
+
 	// Once seeded, the high-gain init window only needs to smooth out seed noise
 	// and sensor turn-on; 1000 ms is the fallback if no plausible accel arrives.
 	systime_t window_ms = m_att_seeded ? 200 : 1000;
