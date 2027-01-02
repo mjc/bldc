@@ -47,6 +47,7 @@
 #include "hfi_saturation.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -116,6 +117,7 @@ static uint64_t m_runtime_last;
 FOC_CCMRAM static volatile motor_if_state_t m_motor_2;
 static volatile setup_stats m_stats_2;
 #endif
+static volatile uint8_t m_flash_inhibit = 0;
 
 static inline volatile setup_stats *stats_of(volatile motor_if_state_t *motor) {
 #ifdef HW_HAS_DUAL_MOTORS
@@ -789,7 +791,7 @@ void mc_interface_set_openloop_phase(float current, float phase){
  * event and takes no lock. Ignored while the motor is locked.
  */
 void mc_interface_update_openloop_phase(float current, float phase) {
-	if (motor_now()->m_lock_enabled) {
+	if (m_flash_inhibit > 0U || motor_now()->m_lock_enabled) {
 		return;
 	}
 
@@ -852,13 +854,19 @@ void mc_interface_release_motor(void) {
 }
 
 void mc_interface_release_motor_override(void) {
+	bool is_off = (mc_interface_get_state() == MC_STATE_OFF);
+
 	if (IS_DC(&motor_now()->m_conf)) {
-		mcpwm_dc_release_motor();
-	} else {
+		if (mcpwm_dc_init_done()) {
+			mcpwm_dc_release_motor();
+		}
+	} else if (mcpwm_foc_init_done()) {
 		mcpwm_foc_release_motor();
 	}
 
-	events_add("release_motor_override", 0.0);
+	if (!is_off) {
+		events_add("release_motor_override", 0.0);
+	}
 }
 
 bool mc_interface_wait_for_motor_release(float timeout) {
@@ -1496,22 +1504,29 @@ uint64_t mc_interface_get_odometer(void) {
 	return g_backup.odometer;
 }
 
+static void ignore_input_motor(volatile motor_if_state_t *motor, int time_ms) {
+	utils_sys_lock_cnt();
+	if (time_ms > motor->m_ignore_iterations) {
+		motor->m_ignore_iterations = time_ms;
+	}
+	utils_sys_unlock_cnt();
+}
+
 /**
  * Ignore motor control commands for this amount of time.
  */
 void mc_interface_ignore_input(int time_ms) {
-	volatile motor_if_state_t *motor = motor_now();
-	motor->m_ignore_iterations = time_ms;
+	ignore_input_motor(motor_now(), time_ms);
 }
 
 /**
  * Ignore motor control commands for this amount of time on both motors.
  */
 void mc_interface_ignore_input_both(int time_ms) {
-	m_motor_1.m_ignore_iterations = time_ms;
+	ignore_input_motor(&m_motor_1, time_ms);
 
 #ifdef HW_HAS_DUAL_MOTORS
-	m_motor_2.m_ignore_iterations = time_ms;
+	ignore_input_motor(&m_motor_2, time_ms);
 #endif
 }
 
@@ -1548,6 +1563,53 @@ bool mc_interface_wait_for_motor_release_both(float timeout) {
 	return true;
 }
 
+static bool motors_released(void) {
+#ifdef HW_HAS_DUAL_MOTORS
+	int motor_last = mc_interface_get_motor_thread();
+	mc_interface_select_motor_thread(1);
+	bool m1_off = (mc_interface_get_state() == MC_STATE_OFF) && !mcpwm_foc_is_shorted(false);
+	mc_interface_select_motor_thread(2);
+	bool m2_off = (mc_interface_get_state() == MC_STATE_OFF) && !mcpwm_foc_is_shorted(true);
+	mc_interface_select_motor_thread(motor_last);
+	return m1_off && m2_off;
+#else
+	return mc_interface_get_state() == MC_STATE_OFF && !mcpwm_foc_is_shorted(false);
+#endif
+}
+
+bool mc_interface_maintenance_is_safe(void) {
+	return m_flash_inhibit > 0U && motors_released();
+}
+
+bool mc_interface_maintenance_inhibit_acquire(uint32_t timeout_ms) {
+	utils_sys_lock_cnt();
+	m_flash_inhibit++;
+	utils_sys_unlock_cnt();
+
+	systime_t timeout_ticks = MS2ST(timeout_ms);
+	systime_t time_start = chVTGetSystemTimeX();
+	for (;;) {
+		mc_interface_release_motor_override_both();
+		if (mc_interface_maintenance_is_safe()) {
+			return true;
+		}
+		if (chVTTimeElapsedSinceX(time_start) >= timeout_ticks) {
+			mc_interface_maintenance_inhibit_release(5000);
+			return false;
+		}
+		chThdSleepMilliseconds(1);
+	}
+}
+
+void mc_interface_maintenance_inhibit_release(int post_ignore_ms) {
+	utils_sys_lock_cnt();
+	mc_interface_ignore_input_both(post_ignore_ms);
+	if (m_flash_inhibit > 0U) {
+		m_flash_inhibit--;
+	}
+	utils_sys_unlock_cnt();
+}
+
 void mc_interface_set_current_off_delay(float delay_sec) {
 	if (mc_interface_try_input()) {
 		return;
@@ -1578,17 +1640,22 @@ void mc_interface_override_temp_motor(float temp) {
  *
  */
 int mc_interface_try_input(void) {
-	int retval = motor_now()->m_ignore_iterations;
+	if (m_flash_inhibit) {
+		return 1;
+	}
 
-	if (!motor_now()->m_ignore_iterations && motor_now()->m_lock_enabled) {
-		if (!motor_now()->m_lock_override_once) {
+	volatile motor_if_state_t *motor = motor_now();
+	int retval = motor->m_ignore_iterations;
+
+	if (!retval && motor->m_lock_enabled) {
+		if (!motor->m_lock_override_once) {
 			retval = 1;
 		} else {
-			motor_now()->m_lock_override_once = false;
+			motor->m_lock_override_once = false;
 		}
 	}
 
-	if (IS_DC(&motor_now()->m_conf)) {
+	if (IS_DC(&motor->m_conf)) {
 		if (!mcpwm_dc_init_done()) {
 			retval = 1;
 		}
@@ -2609,7 +2676,7 @@ static THD_FUNCTION(fault_stop_thread, arg) {
 		mc_interface_select_motor_thread(fault_data_copy.is_second_motor ? 2 : 1);
 
 		if (motor->m_fault_now == fault_data_copy.fault_code) {
-			motor->m_ignore_iterations = motor->m_conf.m_fault_stop_time_ms;
+			ignore_input_motor(motor, motor->m_conf.m_fault_stop_time_ms);
 			continue;
 		}
 
@@ -2655,7 +2722,7 @@ static THD_FUNCTION(fault_stop_thread, arg) {
 			terminal_add_fault_data(&fdata);
 		}
 
-		motor->m_ignore_iterations = motor->m_conf.m_fault_stop_time_ms;
+		ignore_input_motor(motor, motor->m_conf.m_fault_stop_time_ms);
 
 		if (IS_DC(&motor->m_conf)) {
 			mcpwm_dc_stop_pwm();

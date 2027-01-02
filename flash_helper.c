@@ -239,7 +239,9 @@ uint16_t flash_helper_code_flags(int ind) {
 void flash_helper_jump_to_bootloader(void) {
 	typedef void (*pFunction)(void);
 
-	mc_interface_release_motor_override();
+	if (!mc_interface_maintenance_inhibit_acquire(3000U)) {
+		return;
+	}
 	usbDisconnectBus(&USBD1);
 	usbStop(&USBD1);
 
