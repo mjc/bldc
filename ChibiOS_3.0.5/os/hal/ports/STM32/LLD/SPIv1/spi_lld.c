@@ -135,6 +135,55 @@ static void spi_lld_clear_ovr(SPIDriver *spip) {
   }
 }
 
+/* Bounded ISR wait for an in-flight frame (max active: 16-bit at 1.3125 MHz
+   on SPI3 = ~12 us/frame, ~24 us with TX buffer). */
+#define SPI_LLD_DMA_ERROR_BSY_SPINS         1024U
+
+/**
+ * @brief   Resets the SPI peripheral and restores its configured registers.
+ *
+ * @param[in] spip      pointer to the @p SPIDriver object
+ */
+static void spi_lld_reset_peripheral(SPIDriver *spip) {
+  osalSysLockFromISR();
+#if STM32_SPI_USE_SPI1
+  if (&SPID1 == spip) {
+    rccResetSPI1();
+  }
+#endif
+#if STM32_SPI_USE_SPI2
+  if (&SPID2 == spip) {
+    rccResetSPI2();
+  }
+#endif
+#if STM32_SPI_USE_SPI3
+  if (&SPID3 == spip) {
+    rccResetSPI3();
+  }
+#endif
+#if STM32_SPI_USE_SPI4
+  if (&SPID4 == spip) {
+    rccResetSPI4();
+  }
+#endif
+#if STM32_SPI_USE_SPI5
+  if (&SPID5 == spip) {
+    rccResetSPI5();
+  }
+#endif
+#if STM32_SPI_USE_SPI6
+  if (&SPID6 == spip) {
+    rccResetSPI6();
+  }
+#endif
+  osalSysUnlockFromISR();
+
+  spip->spi->CR1  = spip->config->cr1 | SPI_CR1_MSTR | SPI_CR1_SSM |
+                    SPI_CR1_SSI;
+  spip->spi->CR2  = SPI_CR2_SSOE | SPI_CR2_RXDMAEN | SPI_CR2_TXDMAEN;
+  spip->spi->CR1 |= SPI_CR1_SPE;
+}
+
 /**
  * @brief   Stops DMA streams, clears SPI overrun state, notifies error hook,
  *          and completes the active SPI transfer.
@@ -145,10 +194,13 @@ static void spi_lld_handle_dma_error(SPIDriver *spip) {
   dmaStreamDisable(spip->dmatx);
   dmaStreamDisable(spip->dmarx);
 
-  /* Wait briefly for any in-flight shift-register byte before draining DR/OVR. */
+  /* Wait briefly for an in-flight frame before draining DR/OVR; reset if stuck. */
   for (uint32_t spins = 0;
-       spins < 100000U && (spip->spi->SR & SPI_SR_BSY) != 0U;
+       spins < SPI_LLD_DMA_ERROR_BSY_SPINS && (spip->spi->SR & SPI_SR_BSY) != 0U;
        spins++) {
+  }
+  if ((spip->spi->SR & SPI_SR_BSY) != 0U) {
+    spi_lld_reset_peripheral(spip);
   }
   spi_lld_clear_ovr(spip);
 
