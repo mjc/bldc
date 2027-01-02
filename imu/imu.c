@@ -266,7 +266,7 @@ void imu_init(imu_config *set) {
 		bool configured = m_dev.interface->configure(&m_dev, m_settings.filter, m_settings.use_magnetometer);
 
 #ifdef IMU_FALLBACK_COM
-		if (!configured) {
+		if (!configured && set->type == IMU_TYPE_INTERNAL) {
 			// No response on the primary bus. Some hardware revisions wire the
 			// same IMU to a different bus, so re-bind to the fallback transport
 			// and try once more.
@@ -276,7 +276,7 @@ void imu_init(imu_config *set) {
 			com = IMU_FALLBACK_COM;
 			m_dev = imu_device_create(dev, com, &m_transport);
 			rate_hz = MIN(m_settings.sample_rate_hz, transport_max_sample_rate(&m_transport));
-			imu_thread_set_device(&m_dev, rate_hz, drdy);
+			imu_thread_set_device(&m_dev, rate_hz, NULL);
 			configured = m_dev.interface->configure(&m_dev, m_settings.filter, m_settings.use_magnetometer);
 		}
 #endif
