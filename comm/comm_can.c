@@ -1885,15 +1885,17 @@ static void decode_msg(uint32_t eid, uint8_t *data8, int len, bool is_replaced) 
 			int res = conf_general_detect_apply_all_foc(max_power_loss, true, false);
 			if (res >= 0 && activate_status) {
 				app_configuration *appconf = mempools_alloc_appconf();
-				*appconf = *app_get_configuration();
+				if (appconf) {
+					*appconf = *app_get_configuration();
 
-				if (appconf->can_status_msgs_r1 != 0b00001111) {
-					appconf->can_status_msgs_r1 = 0b00001111;
-					conf_general_store_app_configuration(appconf);
-					app_set_configuration(appconf);
+					if (appconf->can_status_msgs_r1 != 0b00001111) {
+						appconf->can_status_msgs_r1 = 0b00001111;
+						conf_general_store_app_configuration(appconf);
+						app_set_configuration(appconf);
+					}
+
+					mempools_free_appconf(appconf);
 				}
-
-				mempools_free_appconf(appconf);
 			}
 
 			int8_t buffer[1];
@@ -1918,6 +1920,9 @@ static void decode_msg(uint32_t eid, uint8_t *data8, int len, bool is_replaced) 
 			float max = buffer_get_float32(data8, 1e3, &ind);
 
 			mc_configuration *mcconf = mempools_alloc_mcconf();
+			if (!mcconf) {
+				break;
+			}
 			*mcconf = *mc_interface_get_configuration();
 
 			if (mcconf->l_current_min != min || mcconf->l_current_max != max) {
@@ -1942,6 +1947,9 @@ static void decode_msg(uint32_t eid, uint8_t *data8, int len, bool is_replaced) 
 			float max = buffer_get_float32(data8, 1e3, &ind);
 
 			mc_configuration *mcconf = mempools_alloc_mcconf();
+			if (!mcconf) {
+				break;
+			}
 			*mcconf = *mc_interface_get_configuration();
 
 			if (mcconf->l_in_current_min != min || mcconf->l_in_current_max != max) {
@@ -1966,6 +1974,9 @@ static void decode_msg(uint32_t eid, uint8_t *data8, int len, bool is_replaced) 
 			float foc_sl_erpm = buffer_get_float32(data8, 1e3, &ind);
 
 			mc_configuration *mcconf = mempools_alloc_mcconf();
+			if (!mcconf) {
+				break;
+			}
 			*mcconf = *mc_interface_get_configuration();
 
 			if (mcconf->foc_openloop_rpm != foc_openloop_rpm ||
