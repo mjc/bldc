@@ -200,9 +200,19 @@ void imu_thread_start(void (*cb)(float *accel, float *gyro, float *mag, float dt
 	// transport allows it (is not CPU-heavy).
 	tprio_t prio = m_dev->transport->interface->cpu_bound ? NORMALPRIO : NORMALPRIO + 2;
 	m_dev_ready = true;
-	thread_t *thd = chThdCreateStatic(m_wa, sizeof(m_wa), prio, thread_func, NULL);
+#if CH_DBG_FILL_THREADS == TRUE
+	_thread_memfill((uint8_t *)m_wa,
+			(uint8_t *)m_wa + sizeof(thread_t),
+			CH_DBG_THREAD_FILL_VALUE);
+	_thread_memfill((uint8_t *)m_wa + sizeof(thread_t),
+			(uint8_t *)m_wa + sizeof(m_wa),
+			CH_DBG_STACK_FILL_VALUE);
+#endif
+	// Publish m_thd before waking the thread so a higher-priority worker sees
+	// imu_thread_is_current() == true immediately upon preemption.
 	chSysLock();
-	m_thd = thd;
+	m_thd = chThdCreateI(m_wa, sizeof(m_wa), prio, thread_func, NULL);
+	chSchWakeupS(m_thd, MSG_OK);
 	chSysUnlock();
 	chMtxUnlock(&m_dev_mtx);
 	chMtxUnlock(&m_lifecycle_mtx);
@@ -248,7 +258,6 @@ bool imu_thread_stop(void) {
 	}
 
 	m_dev = NULL;
-	m_dev_ready = false;
 	m_drdy = NULL;
 	m_drdy_active = false;
 	chMtxUnlock(&m_dev_mtx);
