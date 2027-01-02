@@ -548,8 +548,54 @@ mc_control_mode mc_interface_get_control_mode(void) {
 	return ret;
 }
 
-void mc_interface_set_duty(float dutyCycle) {
-	if (fabsf(dutyCycle) > 0.001) {
+typedef enum {
+	MC_CMD_DUTY = 0,
+	MC_CMD_DUTY_NORAMP,
+	MC_CMD_PID_SPEED,
+	MC_CMD_CURRENT,
+	MC_CMD_BRAKE_CURRENT,
+	MC_CMD_HANDBRAKE,
+	MC_CMD_OPENLOOP_CURRENT,
+	MC_CMD_OPENLOOP_PHASE,
+	MC_CMD_OPENLOOP_DUTY,
+	MC_CMD_OPENLOOP_DUTY_PHASE,
+} mc_cmd_id_t;
+
+typedef struct {
+	union {
+		void (*f1)(float);
+		void (*f2)(float, float);
+	} foc;
+	const char *event;
+} mc_cmd_t;
+
+static const mc_cmd_t mc_cmds[] = {
+	[MC_CMD_DUTY]                = { { .f1 = mcpwm_foc_set_duty },               "set_duty" },
+	[MC_CMD_DUTY_NORAMP]         = { { .f1 = mcpwm_foc_set_duty_noramp },        "set_duty_noramp" },
+	[MC_CMD_PID_SPEED]           = { { .f1 = mcpwm_foc_set_pid_speed },          "set_pid_speed" },
+	[MC_CMD_CURRENT]             = { { .f1 = mcpwm_foc_set_current },            "set_current" },
+	[MC_CMD_BRAKE_CURRENT]       = { { .f1 = mcpwm_foc_set_brake_current },      "set_current_brake" },
+	[MC_CMD_HANDBRAKE]           = { { .f1 = mcpwm_foc_set_handbrake },          "set_handbrake" },
+	[MC_CMD_OPENLOOP_CURRENT]    = { { .f2 = mcpwm_foc_set_openloop_current },   "set_openloop_current" },
+	[MC_CMD_OPENLOOP_PHASE]      = { { .f2 = mcpwm_foc_set_openloop_phase },     "set_openloop_phase" },
+	[MC_CMD_OPENLOOP_DUTY]       = { { .f2 = mcpwm_foc_set_openloop_duty },      "set_openloop_duty" },
+	[MC_CMD_OPENLOOP_DUTY_PHASE] = { { .f2 = mcpwm_foc_set_openloop_duty_phase }, "set_openloop_duty_phase" },
+};
+
+#if MCPWM_DC_SUPPORTED
+static void (*const mc_dc_cmds[MC_CMD_OPENLOOP_CURRENT])(float) = {
+	[MC_CMD_DUTY]          = mcpwm_dc_set_duty,
+	[MC_CMD_DUTY_NORAMP]   = mcpwm_dc_set_duty_noramp,
+	[MC_CMD_PID_SPEED]     = mcpwm_dc_set_pid_speed,
+	[MC_CMD_CURRENT]       = mcpwm_dc_set_current,
+	[MC_CMD_BRAKE_CURRENT] = mcpwm_dc_set_brake_current,
+	// TODO: DC handbrake not implemented yet, use brake mode for now.
+	[MC_CMD_HANDBRAKE]     = mcpwm_dc_set_brake_current,
+};
+#endif
+
+static __attribute__((noinline)) void set_cmd(mc_cmd_id_t id, float a, float b) {
+	if (fabsf(a) > 0.001f) {
 		SHUTDOWN_RESET();
 	}
 
@@ -557,49 +603,42 @@ void mc_interface_set_duty(float dutyCycle) {
 		return;
 	}
 
-	if (IS_DC(&motor_now()->m_conf)) {
-		mcpwm_dc_set_duty(DIR_MULT * dutyCycle);
-	} else {
-		mcpwm_foc_set_duty(DIR_MULT * dutyCycle);
+	const mc_cmd_t *c = &mc_cmds[id];
+	volatile motor_if_state_t *motor = motor_now();
+	bool inv = motor->m_conf.m_invert_direction;
+	// Handbrake and openloop_duty_phase omit DIR_MULT.
+	if (id < MC_CMD_OPENLOOP_CURRENT) {
+		float v = (inv && id != MC_CMD_HANDBRAKE) ? -a : a;
+#if MCPWM_DC_SUPPORTED
+		if (IS_DC(&motor->m_conf)) {
+			mc_dc_cmds[id](v);
+		} else
+#endif
+		{
+			c->foc.f1(v);
+		}
+	} else if (!IS_DC(&motor->m_conf)) {
+		c->foc.f2(a, (inv && id != MC_CMD_OPENLOOP_DUTY_PHASE) ? -b : b);
 	}
 
-	events_add("set_duty", dutyCycle);
+	events_add(c->event,
+			(id == MC_CMD_OPENLOOP_PHASE || id == MC_CMD_OPENLOOP_DUTY_PHASE) ? b : a);
+}
+
+static __attribute__((noinline)) void set_cmd_1(mc_cmd_id_t id, float val) {
+	set_cmd(id, val, 0.0f);
+}
+
+void mc_interface_set_duty(float dutyCycle) {
+	set_cmd_1(MC_CMD_DUTY, dutyCycle);
 }
 
 void mc_interface_set_duty_noramp(float dutyCycle) {
-	if (fabsf(dutyCycle) > 0.001) {
-		SHUTDOWN_RESET();
-	}
-
-	if (mc_interface_try_input()) {
-		return;
-	}
-
-	if (IS_DC(&motor_now()->m_conf)) {
-		mcpwm_dc_set_duty_noramp(DIR_MULT * dutyCycle);
-	} else {
-		mcpwm_foc_set_duty_noramp(DIR_MULT * dutyCycle);
-	}
-
-	events_add("set_duty_noramp", dutyCycle);
+	set_cmd_1(MC_CMD_DUTY_NORAMP, dutyCycle);
 }
 
 void mc_interface_set_pid_speed(float rpm) {
-	if (fabsf(rpm) > 0.001) {
-		SHUTDOWN_RESET();
-	}
-
-	if (mc_interface_try_input()) {
-		return;
-	}
-
-	if (IS_DC(&motor_now()->m_conf)) {
-		mcpwm_dc_set_pid_speed(DIR_MULT * rpm);
-	} else {
-		mcpwm_foc_set_pid_speed(DIR_MULT * rpm);
-	}
-
-	events_add("set_pid_speed", rpm);
+	set_cmd_1(MC_CMD_PID_SPEED, rpm);
 }
 
 void mc_interface_set_pid_pos(float pos) {
@@ -634,39 +673,34 @@ void mc_interface_set_pid_pos(float pos) {
 }
 
 void mc_interface_set_current(float current) {
-	if (fabsf(current) > 0.001) {
-		SHUTDOWN_RESET();
-	}
-
-	if (mc_interface_try_input()) {
-		return;
-	}
-
-	if (IS_DC(&motor_now()->m_conf)) {
-		mcpwm_dc_set_current(DIR_MULT * current);
-	} else {
-		mcpwm_foc_set_current(DIR_MULT * current);
-	}
-
-	events_add("set_current", current);
+	set_cmd_1(MC_CMD_CURRENT, current);
 }
 
 void mc_interface_set_brake_current(float current) {
-	if (fabsf(current) > 0.001) {
+	set_cmd_1(MC_CMD_BRAKE_CURRENT, current);
+}
+
+static __attribute__((noinline)) void set_rel_cmd(mc_cmd_id_t id, float val) {
+	if (fabsf(val) > 0.001f) {
 		SHUTDOWN_RESET();
 	}
 
-	if (mc_interface_try_input()) {
-		return;
+	volatile mc_configuration *cfg = &motor_now()->m_conf;
+	float scale = fabsf(cfg->lo_current_min);
+	float delay_scale = scale;
+	if (id == MC_CMD_CURRENT) {
+		float duty = mc_interface_get_duty_cycle_now();
+		if (fabsf(duty) < 0.02f || ((val < 0.0f) == (duty < 0.0f))) {
+			scale = cfg->lo_current_max;
+		}
+		delay_scale = cfg->l_abs_current_max;
 	}
 
-	if (IS_DC(&motor_now()->m_conf)) {
-		mcpwm_dc_set_brake_current(DIR_MULT * current);
-	} else {
-		mcpwm_foc_set_brake_current(DIR_MULT * current);
-	}
+	set_cmd_1(id, val * scale);
 
-	events_add("set_current_brake", current);
+	if (id != MC_CMD_HANDBRAKE && fabsf(val * delay_scale) > cfg->cc_min_current) {
+		mc_interface_set_current_off_delay(0.1f);
+	}
 }
 
 /**
@@ -676,22 +710,7 @@ void mc_interface_set_brake_current(float current) {
  * The relative current value, range [-1.0 1.0]
  */
 void mc_interface_set_current_rel(float val) {
-	if (fabsf(val) > 0.001) {
-		SHUTDOWN_RESET();
-	}
-
-	volatile mc_configuration *cfg = &motor_now()->m_conf;
-	float duty = mc_interface_get_duty_cycle_now();
-
-	if (fabsf(duty) < 0.02 || SIGN(val) == SIGN(duty)) {
-		mc_interface_set_current(val * cfg->lo_current_max);
-	} else {
-		mc_interface_set_current(val * fabsf(cfg->lo_current_min));
-	}
-
-	if (fabsf(val * cfg->l_abs_current_max) > cfg->cc_min_current) {
-		mc_interface_set_current_off_delay(0.1);
-	}
+	set_rel_cmd(MC_CMD_CURRENT, val);
 }
 
 /**
@@ -701,16 +720,7 @@ void mc_interface_set_current_rel(float val) {
  * The relative current value, range [0.0 1.0]
  */
 void mc_interface_set_brake_current_rel(float val) {
-	if (fabsf(val) > 0.001) {
-		SHUTDOWN_RESET();
-	}
-
-	volatile mc_configuration *cfg = &motor_now()->m_conf;
-
-	mc_interface_set_brake_current(val * fabsf(cfg->lo_current_min));
-	if (fabsf(val * cfg->lo_current_min) > cfg->cc_min_current) {
-		mc_interface_set_current_off_delay(0.1);
-	}
+	set_rel_cmd(MC_CMD_BRAKE_CURRENT, val);
 }
 
 /**
@@ -720,22 +730,7 @@ void mc_interface_set_brake_current_rel(float val) {
  * The current value.
  */
 void mc_interface_set_handbrake(float current) {
-	if (fabsf(current) > 0.001) {
-		SHUTDOWN_RESET();
-	}
-
-	if (mc_interface_try_input()) {
-		return;
-	}
-
-	if (IS_DC(&motor_now()->m_conf)) {
-		// TODO: Not implemented yet, use brake mode for now.
-		mcpwm_dc_set_brake_current(current);
-	} else {
-		mcpwm_foc_set_handbrake(current);
-	}
-
-	events_add("set_handbrake", current);
+	set_cmd_1(MC_CMD_HANDBRAKE, current);
 }
 
 /**
@@ -745,42 +740,14 @@ void mc_interface_set_handbrake(float current) {
  * The relative current value, range [0.0 1.0]
  */
 void mc_interface_set_handbrake_rel(float val) {
-	if (fabsf(val) > 0.001) {
-		SHUTDOWN_RESET();
-	}
-
-	mc_interface_set_handbrake(val * fabsf(motor_now()->m_conf.lo_current_min));
+	set_rel_cmd(MC_CMD_HANDBRAKE, val);
 }
 
 void mc_interface_set_openloop_current(float current, float rpm) {
-	if (fabsf(current) > 0.001) {
-		SHUTDOWN_RESET();
-	}
-
-	if (mc_interface_try_input()) {
-		return;
-	}
-
-	if (!IS_DC(&motor_now()->m_conf)) {
-		mcpwm_foc_set_openloop_current(current, DIR_MULT * rpm);
-	}
-
-	events_add("set_openloop_current", current);
+	set_cmd(MC_CMD_OPENLOOP_CURRENT, current, rpm);
 }
 void mc_interface_set_openloop_phase(float current, float phase){
-	if (fabsf(current) > 0.001) {
-		SHUTDOWN_RESET();
-	}
-
-	if (mc_interface_try_input()) {
-		return;
-	}
-
-	if (!IS_DC(&motor_now()->m_conf)) {
-		mcpwm_foc_set_openloop_phase(current, DIR_MULT * phase);
-	}
-
-	events_add("set_openloop_phase", phase);
+	set_cmd(MC_CMD_OPENLOOP_PHASE, current, phase);
 }
 
 /**
@@ -798,34 +765,10 @@ void mc_interface_update_openloop_phase(float current, float phase) {
 	}
 }
 void mc_interface_set_openloop_duty(float dutyCycle, float rpm){
-	if (fabsf(dutyCycle) > 0.001) {
-		SHUTDOWN_RESET();
-	}
-
-	if (mc_interface_try_input()) {
-		return;
-	}
-
-	if (!IS_DC(&motor_now()->m_conf)) {
-		mcpwm_foc_set_openloop_duty(dutyCycle, DIR_MULT * rpm);
-	}
-
-	events_add("set_openloop_duty", dutyCycle);
+	set_cmd(MC_CMD_OPENLOOP_DUTY, dutyCycle, rpm);
 }
 void mc_interface_set_openloop_duty_phase(float dutyCycle, float phase){
-	if (fabsf(dutyCycle) > 0.001) {
-		SHUTDOWN_RESET();
-	}
-
-	if (mc_interface_try_input()) {
-		return;
-	}
-
-	if (!IS_DC(&motor_now()->m_conf)) {
-		mcpwm_foc_set_openloop_duty_phase(dutyCycle, phase); // Should this use DIR_MULT?
-	}
-
-	events_add("set_openloop_duty_phase", phase);
+	set_cmd(MC_CMD_OPENLOOP_DUTY_PHASE, dutyCycle, phase);
 }
 
 void mc_interface_brake_now(void) {
