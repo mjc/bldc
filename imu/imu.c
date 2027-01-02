@@ -292,6 +292,10 @@ void imu_init(imu_config *set) {
 			configure_biquads(m_dev.sample_rate_hz);
 			chThdSleepMilliseconds(IMU_SETTLE_MS);
 			imu_thread_start(imu_read_callback);
+		} else {
+			imu_stop();
+			// Reapplying the same settings should probe the device again.
+			m_settings.type = IMU_TYPE_OFF;
 		}
 	}
 }
@@ -317,6 +321,7 @@ void imu_stop(void) {
 		return;
 	}
 	transport_deinit(&m_transport);
+	m_dev = (imu_device_t){0};
 }
 
 bool imu_startup_done(void) {
