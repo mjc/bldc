@@ -62,7 +62,7 @@ static bool string_tok_valid = false;
 static volatile lbm_uint *image_ptr = 0;
 static int image_max_ind = 0;
 
-static thread_t *eval_tp = 0;
+static thread_t *volatile eval_tp = 0;
 static THD_FUNCTION(eval_thread, arg);
 __attribute__((section(".ram4"))) static THD_WORKING_AREA(eval_thread_wa, 2560);
 static volatile bool lisp_thd_running = false;
@@ -706,7 +706,7 @@ static void done_callback(eval_context_t *ctx) {
 }
 
 void lispif_stop(void) {
-	if (!lisp_thd_running) {
+	if (!eval_tp) {
 		return;
 	}
 
@@ -714,10 +714,14 @@ void lispif_stop(void) {
 
 	lispif_lock_lbm();
 
-	lbm_kill_eval();
-	while (lisp_thd_running) {
+	if (eval_tp) {
 		lbm_kill_eval();
-		chThdSleepMilliseconds(1);
+		while (lisp_thd_running) {
+			lbm_kill_eval();
+			chThdSleepMilliseconds(1);
+		}
+		chThdWait(eval_tp);
+		eval_tp = 0;
 	}
 
 	lispif_unlock_lbm();
@@ -790,8 +794,8 @@ bool lispif_restart(bool print, bool load_code) {
 		lbm_add_eval_symbols();
 		lbm_eval_init_events(30);
 
-		chThdCreateStatic(eval_thread_wa, sizeof(eval_thread_wa), NORMALPRIO - 1, eval_thread, NULL);
 		lisp_thd_running = true;
+		eval_tp = chThdCreateStatic(eval_thread_wa, sizeof(eval_thread_wa), NORMALPRIO - 1, eval_thread, NULL);
 
 		lbm_pause_eval();
 		while (lbm_get_eval_state() != EVAL_CPS_STATE_PAUSED) {
@@ -890,9 +894,7 @@ static bool image_write(uint32_t w, int32_t ix, bool const_heap) {
 
 static THD_FUNCTION(eval_thread, arg) {
 	(void)arg;
-	eval_tp = chThdGetSelfX();
 	chRegSetThreadName("Lisp Eval");
 	lbm_run_eval();
 	lisp_thd_running = false;
-	eval_tp = 0;
 }

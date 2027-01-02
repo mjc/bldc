@@ -76,8 +76,6 @@ static THD_FUNCTION(serial_process_thread, arg) {
 
 	chRegSetThreadName("USB process");
 
-	process_tp = chThdGetSelfX();
-
 	for(;;) {
 		chEvtWaitAny((eventmask_t) 1);
 
@@ -123,8 +121,8 @@ void comm_usb_init(void) {
 	chMtxObjectInit(&send_mutex);
 
 	// Threads
+	process_tp = chThdCreateStatic(serial_process_thread_wa, sizeof(serial_process_thread_wa), NORMALPRIO, serial_process_thread, NULL);
 	chThdCreateStatic(serial_read_thread_wa, sizeof(serial_read_thread_wa), NORMALPRIO, serial_read_thread, NULL);
-	chThdCreateStatic(serial_process_thread_wa, sizeof(serial_process_thread_wa), NORMALPRIO, serial_process_thread, NULL);
 
 	comm_usb_serial_connect();
 }
