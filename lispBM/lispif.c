@@ -171,7 +171,7 @@ static void prof_thd_wrapper(void *v) {
 }
 
 static bool pause_eval(uint32_t num_free, uint32_t timeout_ms) {
-	if (!eval_tp) {
+	if (!lisp_thd_running) {
 		return false;
 	}
 
@@ -308,11 +308,11 @@ void lispif_process_cmd(unsigned char *data, unsigned int len,
 			return;
 		}
 
-		if (!eval_tp) {
+		if (!lisp_thd_running) {
 			lispif_restart(true, false);
 		}
 
-		if (eval_tp) {
+		if (lisp_thd_running) {
 			lispif_lock_lbm();
 			char *str = (char*)data;
 
@@ -534,7 +534,7 @@ void lispif_process_cmd(unsigned char *data, unsigned int len,
 		static int16_t result_last = -1;
 
 		if (offset == 0) {
-			if (!eval_tp) {
+			if (!lisp_thd_running) {
 				lispif_restart(true, restart == 2 ? true : false);
 			} else if (restart == 1) {
 				lispif_restart(true, false);
@@ -556,7 +556,7 @@ void lispif_process_cmd(unsigned char *data, unsigned int len,
 
 		offset_last = offset;
 
-		if (!eval_tp) {
+		if (!lisp_thd_running) {
 			result_last = -1;
 			offset_last = -1;
 			buffer_append_int16(send_buffer, result_last, &send_ind);
@@ -716,7 +716,7 @@ void lispif_stop(void) {
 
 	if (eval_tp) {
 		lbm_kill_eval();
-		while (lbm_get_eval_state() != EVAL_CPS_STATE_DEAD || lisp_thd_running) {
+		while (lisp_thd_running) {
 			lbm_kill_eval();
 			chThdSleepMilliseconds(1);
 		}

@@ -6889,10 +6889,12 @@ void lispif_load_vesc_extensions(bool main_found) {
 	if (event_tp == NULL) {
 		chMtxObjectInit(&rmsg_mutex);
 
+		chMtxLock(&rmsg_mutex);
 		for (int i = 0;i < RMSG_SLOT_NUM;i++) {
 			rmsg_slots[i].cid = -1;
 			rmsg_slots[i].timeout_secs = -1.0;
 		}
+		chMtxUnlock(&rmsg_mutex);
 
 		event_tp = chThdCreateStatic(event_thread_wa, sizeof(event_thread_wa), NORMALPRIO - 2, event_thread, NULL);
 	}
