@@ -124,25 +124,115 @@ static uint16_t dummyrx;
 /*===========================================================================*/
 
 /**
+ * @brief   Clears SPI overrun and residual RX data flags (DR then SR read).
+ *
+ * @param[in] spip      pointer to the @p SPIDriver object
+ */
+static void spi_lld_clear_ovr(SPIDriver *spip) {
+  if ((spip->spi->SR & (SPI_SR_OVR | SPI_SR_RXNE)) != 0U) {
+    (void)spip->spi->DR;
+    (void)spip->spi->SR;
+  }
+}
+
+/* Bounded ISR wait for an in-flight frame (max active: 16-bit at 1.3125 MHz
+   on SPI3 = ~12 us/frame, ~24 us with TX buffer). */
+#define SPI_LLD_DMA_ERROR_BSY_SPINS         1024U
+
+/**
+ * @brief   Resets the SPI peripheral and restores its configured registers.
+ *
+ * @param[in] spip      pointer to the @p SPIDriver object
+ */
+static void spi_lld_reset_peripheral(SPIDriver *spip) {
+  osalSysLockFromISR();
+#if STM32_SPI_USE_SPI1
+  if (&SPID1 == spip) {
+    rccResetSPI1();
+  }
+#endif
+#if STM32_SPI_USE_SPI2
+  if (&SPID2 == spip) {
+    rccResetSPI2();
+  }
+#endif
+#if STM32_SPI_USE_SPI3
+  if (&SPID3 == spip) {
+    rccResetSPI3();
+  }
+#endif
+#if STM32_SPI_USE_SPI4
+  if (&SPID4 == spip) {
+    rccResetSPI4();
+  }
+#endif
+#if STM32_SPI_USE_SPI5
+  if (&SPID5 == spip) {
+    rccResetSPI5();
+  }
+#endif
+#if STM32_SPI_USE_SPI6
+  if (&SPID6 == spip) {
+    rccResetSPI6();
+  }
+#endif
+  osalSysUnlockFromISR();
+
+  spip->spi->CR1  = spip->config->cr1 | SPI_CR1_MSTR | SPI_CR1_SSM |
+                    SPI_CR1_SSI;
+  spip->spi->CR2  = SPI_CR2_SSOE | SPI_CR2_RXDMAEN | SPI_CR2_TXDMAEN;
+  spip->spi->CR1 |= SPI_CR1_SPE;
+}
+
+/**
+ * @brief   Stops DMA streams, clears SPI overrun state, notifies error hook,
+ *          and completes the active SPI transfer.
+ *
+ * @param[in] spip      pointer to the @p SPIDriver object
+ */
+static void spi_lld_handle_dma_error(SPIDriver *spip) {
+  dmaStreamDisable(spip->dmatx);
+  dmaStreamDisable(spip->dmarx);
+
+  /* Wait briefly for an in-flight frame before draining DR/OVR; reset if stuck. */
+  for (uint32_t spins = 0;
+       spins < SPI_LLD_DMA_ERROR_BSY_SPINS && (spip->spi->SR & SPI_SR_BSY) != 0U;
+       spins++) {
+  }
+  if ((spip->spi->SR & SPI_SR_BSY) != 0U) {
+    spi_lld_reset_peripheral(spip);
+  }
+  spi_lld_clear_ovr(spip);
+
+#if defined(STM32_SPI_DMA_ERROR_HOOK)
+  STM32_SPI_DMA_ERROR_HOOK(spip);
+#endif
+
+  _spi_isr_code(spip);
+}
+
+/**
  * @brief   Shared end-of-rx service routine.
  *
  * @param[in] spip      pointer to the @p SPIDriver object
  * @param[in] flags     pre-shifted content of the ISR register
  */
 static void spi_lld_serve_rx_interrupt(SPIDriver *spip, uint32_t flags) {
+  if (spip->state != SPI_ACTIVE ||
+      (flags & (STM32_DMA_ISR_TCIF | STM32_DMA_ISR_TEIF | STM32_DMA_ISR_DMEIF)) == 0U) {
+    return;
+  }
 
   /* DMA errors handling.*/
-#if defined(STM32_SPI_DMA_ERROR_HOOK)
-  if ((flags & (STM32_DMA_ISR_TEIF | STM32_DMA_ISR_DMEIF)) != 0) {
-    STM32_SPI_DMA_ERROR_HOOK(spip);
+  if ((flags & (STM32_DMA_ISR_TEIF | STM32_DMA_ISR_DMEIF)) != 0U) {
+    spi_lld_handle_dma_error(spip);
+    return;
   }
-#else
-  (void)flags;
-#endif
 
   /* Stop everything.*/
   dmaStreamDisable(spip->dmatx);
   dmaStreamDisable(spip->dmarx);
+  spi_lld_clear_ovr(spip);
 
   /* Portable SPI ISR code defined in the high level driver, note, it is
      a macro.*/
@@ -156,17 +246,14 @@ static void spi_lld_serve_rx_interrupt(SPIDriver *spip, uint32_t flags) {
  * @param[in] flags     pre-shifted content of the ISR register
  */
 static void spi_lld_serve_tx_interrupt(SPIDriver *spip, uint32_t flags) {
+  if (spip->state != SPI_ACTIVE) {
+    return;
+  }
 
   /* DMA errors handling.*/
-#if defined(STM32_SPI_DMA_ERROR_HOOK)
-  (void)spip;
-  if ((flags & (STM32_DMA_ISR_TEIF | STM32_DMA_ISR_DMEIF)) != 0) {
-    STM32_SPI_DMA_ERROR_HOOK(spip);
+  if ((flags & (STM32_DMA_ISR_TEIF | STM32_DMA_ISR_DMEIF)) != 0U) {
+    spi_lld_handle_dma_error(spip);
   }
-#else
-  (void)spip;
-  (void)flags;
-#endif
 }
 
 /*===========================================================================*/
