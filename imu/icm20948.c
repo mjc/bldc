@@ -73,33 +73,19 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	(void)filter;
 	(void)use_mag;
 
-	m_configured = false;
-
-	dev->dev_addr = m_is_spi ? 0 : ICM20948_I2C_ADDR1;
-	bool init_ok = reset_init_icm(dev);
-
-	uint8_t who = 0;
-	if (!read_reg(dev, ICM20948_WHO_AM_I, &who, 1) || who != ICM20948_WHO_AM_I_VAL) {
-		if (!m_is_spi) {
-			dev->dev_addr = ICM20948_I2C_ADDR2;
-			init_ok = reset_init_icm(dev);
-			who = 0;
-			if (!read_reg(dev, ICM20948_WHO_AM_I, &who, 1) || who != ICM20948_WHO_AM_I_VAL) {
-				m_configured = false;
-				return false;
-			}
-		} else {
-			m_configured = false;
-			return false;
+	static const uint8_t i2c_addrs[] = { ICM20948_I2C_ADDR1, ICM20948_I2C_ADDR2 };
+	for (int i = 0; i < (m_is_spi ? 1 : 2); i++) {
+		dev->dev_addr = m_is_spi ? 0 : i2c_addrs[i];
+		bool init_ok = reset_init_icm(dev);
+		uint8_t who = 0;
+		if (read_reg(dev, ICM20948_WHO_AM_I, &who, 1) && who == ICM20948_WHO_AM_I_VAL) {
+			m_configured = init_ok;
+			return init_ok;
 		}
 	}
 
-	if (!init_ok) {
-		m_configured = false;
-		return false;
-	}
-
-	return true;
+	m_configured = false;
+	return false;
 }
 
 static bool read_sample(imu_device_t *dev, float accel[3], float gyro[3], float mag[3]) {
