@@ -252,9 +252,6 @@ static void i2c_write_bit(i2c_bb_state *s, bool bit) {
 	// Set SCL high to indicate a new valid SDA value is available
 	SCL_HIGH();
 
-	// Wait for SDA value to be read by slave, minimum of 4us for standard mode
-	i2c_delay(rate2secs(s));
-
 	if (!clock_stretch_timeout(s)) {
 		SDA_HIGH();
 		return;
@@ -267,6 +264,9 @@ static void i2c_write_bit(i2c_bb_state *s, bool bit) {
 //		arbitration_lost();
 		s->has_error = true;
 	}
+
+	// Wait for SDA value to be read by slave, minimum of 4us for standard mode
+	i2c_delay(rate2secs(s));
 
 	// Clear the SCL to low in preparation for next change
 	SCL_LOW();
@@ -301,6 +301,10 @@ static bool i2c_read_bit(i2c_bb_state *s) {
 }
 
 static bool clock_stretch_timeout(i2c_bb_state *s) {
+	if (READ_SCL()) {
+		return true;
+	}
+
 	uint32_t time_start = timer_time_now();
 
 	while (READ_SCL() == 0) {
