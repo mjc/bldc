@@ -2263,8 +2263,6 @@ static THD_FUNCTION(blocking_thread, arg) {
 
 	chRegSetThreadName("comm_block");
 
-	blocking_tp = chThdGetSelfX();
-
 	// Wait for main to finish
 	while(!main_init_done()) {
 		chThdSleepMilliseconds(10);
