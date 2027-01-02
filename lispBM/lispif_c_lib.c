@@ -110,6 +110,10 @@ void lispif_reap_lib_threads(void) {
 	}
 }
 
+_Static_assert(sizeof(vesc_c_if) <= sizeof(cif.pad),
+		"vesc_c_if ABI size exceeds the .libif region");
+
+
 static void lib_sleep_ms(uint32_t ms) {
 	chThdSleepMilliseconds(ms);
 }
@@ -1214,6 +1218,7 @@ lbm_value ext_load_native_lib(lbm_value *args, lbm_uint argn) {
 		cif.cif.mc_get_state = mc_interface_get_state;
 		cif.cif.set_command_handler = commands_set_command_handler;
 		cif.cif.mc_get_input_voltage = lib_mc_get_input_voltage;
+		cif.cif.store_eeprom_vars = conf_general_store_eeprom_vars_custom;
 
 		lib_init_done = true;
 	}

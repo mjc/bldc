@@ -796,6 +796,7 @@ typedef struct {
 	// The input voltage of the last ADC sample, also from the PWM callback. mc_get_input_voltage_filtered
 	// is too slow for the ripple.
 	float (*mc_get_input_voltage)(void);
+	bool (*store_eeprom_vars)(const eeprom_var *values, int start_address, size_t count);
 } vesc_c_if;
 
 typedef struct {
