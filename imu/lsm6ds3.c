@@ -21,6 +21,7 @@
 
 #include "lsm6ds3.h"
 #include "commands.h"
+#include "timer.h"
 
 /*
  * Anti-alias low-pass cutoffs at different IMU_FILTER values:
@@ -105,6 +106,29 @@ static uint8_t odr_index(uint16_t rate_hz, uint16_t max_hz) {
 	return i;
 }
 
+static bool reset_device(imu_device_t *dev) {
+	bool ok = write_reg(dev, LSM6DS3_ACC_GYRO_CTRL1_XL, LSM6DS3_ACC_GYRO_ODR_XL_POWER_DOWN) &&
+			write_reg(dev, LSM6DS3_ACC_GYRO_CTRL2_G, LSM6DS3_ACC_GYRO_ODR_G_POWER_DOWN) &&
+			write_reg(dev, LSM6DS3_ACC_GYRO_CTRL3_C,
+					LSM6DS3_ACC_GYRO_SW_RESET_RESET_DEVICE);
+	if (!ok) {
+		return false;
+	}
+
+	timer_sleep(50e-6f);
+	for (int i = 0; i < 10; i++) {
+		uint8_t ctrl3 = 0;
+		if (!read_reg(dev, LSM6DS3_ACC_GYRO_CTRL3_C, &ctrl3)) {
+			return false;
+		}
+		if (!(ctrl3 & LSM6DS3_ACC_GYRO_SW_RESET_RESET_DEVICE)) {
+			return write_reg(dev, LSM6DS3_ACC_GYRO_INT1_CTRL, 0);
+		}
+		timer_sleep(50e-6f);
+	}
+	return false;
+}
+
 static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	(void)use_mag;
 
@@ -127,6 +151,7 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 		is_trc = true;
 		dev->variant = "TR-C";
 	}
+	ok = ok && reset_device(dev);
 
 	// The non-TR-C gyro tops out at 1660 Hz; the TR-C gyro reaches the accel's 6660 Hz.
 	uint16_t gyro_max = is_trc ? 6660 : 1660;
@@ -242,6 +267,9 @@ static bool configure(imu_device_t *dev, IMU_FILTER filter, bool use_mag) {
 	#define LSM6DS3_ACC_GYRO_DRDY_MASK 0x08 // CTRL4_C: hold DRDY off until the filters settle
 	if (dev->use_drdy) {
 		regv |= LSM6DS3_ACC_GYRO_DRDY_MASK;
+	}
+	if (transport_is_spi(dev->transport)) {
+		regv |= LSM6DS3_ACC_GYRO_I2C_DISABLE_SPI_ONLY;
 	}
 	ok = ok && write_reg(dev, LSM6DS3_ACC_GYRO_CTRL4_C, regv);
 
