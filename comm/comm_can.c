@@ -1351,9 +1351,15 @@ static void process_frame_vesc(CANRxFrame rxmsg) {
 
 		if (!eid_cb_used) {
 			if (!bms_process_can_frame(rxmsg.EID, rxmsg.data8, rxmsg.DLC, true)) {
+#ifdef USE_LISPBM
+				// decode_msg() dispatches handlers that can modify data8 in place.
+				uint8_t lisp_data[sizeof(rxmsg.data8)];
+				memcpy(lisp_data, rxmsg.data8, sizeof(lisp_data));
+#endif
 				decode_msg(rxmsg.EID, rxmsg.data8, rxmsg.DLC, false);
 #ifdef USE_LISPBM
-				lispif_process_can(rxmsg.EID, rxmsg.data8, rxmsg.DLC, true);
+				int lisp_dlc = rxmsg.DLC > (int)sizeof(lisp_data) ? (int)sizeof(lisp_data) : rxmsg.DLC;
+				lispif_process_can(rxmsg.EID, lisp_data, lisp_dlc, true);
 #endif
 			}
 		}
