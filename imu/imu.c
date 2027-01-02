@@ -62,7 +62,6 @@ static systime_t init_time;
 static bool imu_ready;
 static bool m_att_seeded;
 static uint32_t m_att_gen;
-static bool m_fusion_reinit_pending;
 static bool m_fusion_yaw_pending;
 static float m_fusion_yaw_deg;
 static Biquad acc_x_biquad, acc_y_biquad, acc_z_biquad, gyro_x_biquad, gyro_y_biquad, gyro_z_biquad;
@@ -179,16 +178,14 @@ static void configure_biquads(float rate_hz) {
 	}
 }
 
-static void configure_ahrs(void) {
-	ahrs_update_all_parameters(
-			&m_att,
-			m_settings.accel_confidence_decay,
-			m_settings.mahony_kp,
-			m_settings.mahony_ki,
-			m_settings.madgwick_beta);
-
-	FusionAhrsSetGain(&m_fusionAhrs, m_settings.madgwick_beta);
-	FusionAhrsSetAccConfDecay(&m_fusionAhrs, m_settings.accel_confidence_decay);
+// Caller must hold chSysLock(); writes only scalar gain fields.
+static void imu_apply_ahrs_params_locked(void) {
+	m_att.acc_confidence_decay = m_settings.accel_confidence_decay;
+	m_att.kp = m_settings.mahony_kp;
+	m_att.ki = m_settings.mahony_ki;
+	m_att.beta = m_settings.madgwick_beta;
+	m_fusionAhrs.gain = m_settings.madgwick_beta;
+	m_fusionAhrs.acc_conf_decay = m_settings.accel_confidence_decay;
 }
 
 void imu_init(imu_config *set) {
@@ -196,16 +193,18 @@ void imu_init(imu_config *set) {
 		set->type != m_settings.type || set->filter != m_settings.filter ||
 		set->use_magnetometer != m_settings.use_magnetometer;
 
+	chSysLock();
 	m_settings = *set;
+	// If IMU isn't ready yet, don't overwrite the temporary startup gains.
+	// The configured ones will be applied when the startup is done.
+	if (!imu_changed && imu_ready) {
+		imu_apply_ahrs_params_locked();
+	}
+	chSysUnlock();
 
 	if (!imu_changed) {
 		// The device is unchanged, only the filter parameters may have changed.
 		configure_biquads(m_dev.sample_rate_hz);
-		// If IMU isn't ready yet, don't overwrite the temporary startup gains.
-		// The configured ones will be applied when the startup is done.
-		if (imu_ready) {
-			configure_ahrs();
-		}
 		return;
 	}
 
@@ -311,12 +310,12 @@ void imu_reset_orientation(void) {
 	m_att_seeded = false;
 	init_time = chVTGetSystemTimeX();
 	ahrs_init_attitude_info(&m_att);
+	FusionAhrsInitialise(&m_fusionAhrs, 10.0f, 1.0f);
 	ahrs_update_all_parameters(&m_att, 1.0, 10.0, 0.0, 2.0);
 	m_att_gen++;
 	memset(m_accel, 0, sizeof(m_accel));
 	memset(m_gyro, 0, sizeof(m_gyro));
 	memset(m_mag, 0, sizeof(m_mag));
-	m_fusion_reinit_pending = true;
 	m_fusion_yaw_pending = false;
 	chSysUnlock();
 }
@@ -445,16 +444,37 @@ void imu_set_read_callback(void (*func)(float *acc, float *gyro, float *mag, flo
 }
 
 static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
+	// Rotate axes (ZYX). The mounting angles only change with the configuration, so the
+	// matrix is kept until one of them does. Starts as identity (all angles 0).
+	static float yaw = 0.0, pitch = 0.0, roll = 0.0;
+	static float m11 = 1.0, m12 = 0.0, m13 = 0.0;
+	static float m21 = 0.0, m22 = 1.0, m23 = 0.0;
+	static float m31 = 0.0, m32 = 0.0, m33 = 1.0;
+
 	ATTITUDE_INFO att;
+	float accel_off[3];
+	float gyro_off[3];
+	bool rot_changed = false;
+
 	chSysLock();
 	uint32_t att_gen = m_att_gen;
 	att = m_att;
 	bool ready = imu_ready;
 	bool seeded = m_att_seeded;
 	systime_t start_time = init_time;
-	imu_config settings = m_settings;
-	bool fusion_reinit = m_fusion_reinit_pending;
-	m_fusion_reinit_pending = false;
+	AHRS_MODE mode = m_settings.mode;
+	if (yaw != m_settings.rot_yaw || pitch != m_settings.rot_pitch || roll != m_settings.rot_roll) {
+		yaw = m_settings.rot_yaw;
+		pitch = m_settings.rot_pitch;
+		roll = m_settings.rot_roll;
+		rot_changed = true;
+	}
+	memcpy(accel_off, m_settings.accel_offsets, sizeof(accel_off));
+	memcpy(gyro_off, m_settings.gyro_offsets, sizeof(gyro_off));
+	bool filter_ax = m_settings.accel_lowpass_filter_x > 0;
+	bool filter_ay = m_settings.accel_lowpass_filter_y > 0;
+	bool filter_az = m_settings.accel_lowpass_filter_z > 0;
+	bool filter_gyro = m_settings.gyro_lowpass_filter > 0;
 	bool fusion_yaw = m_fusion_yaw_pending;
 	float fusion_yaw_deg = m_fusion_yaw_deg;
 	m_fusion_yaw_pending = false;
@@ -465,9 +485,6 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	bool mark_ready = false;
 	bool seeded_now = false;
 
-	if (fusion_reinit) {
-		FusionAhrsInitialise(&m_fusionAhrs, 10.0, 1.0);
-	}
 	if (fusion_yaw) {
 		FusionAhrsSetYaw(&m_fusionAhrs, fusion_yaw_deg);
 	}
@@ -475,16 +492,6 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	// and sensor turn-on; 1000 ms is the fallback if no plausible accel arrives.
 	systime_t window_ms = seeded ? 200 : 1000;
 	if (!ready && ST2MS(chVTGetSystemTimeX() - start_time) > window_ms) {
-		ahrs_update_all_parameters(
-				&att,
-				settings.accel_confidence_decay,
-				settings.mahony_kp,
-				settings.mahony_ki,
-				settings.madgwick_beta);
-
-		FusionAhrsSetGain(&m_fusionAhrs, settings.madgwick_beta);
-		FusionAhrsSetAccConfDecay(&m_fusionAhrs, settings.accel_confidence_decay);
-
 		mark_ready = true;
 		ready = true;
 	}
@@ -547,18 +554,7 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	mag[1] = m0_old;
 #endif
 
-	// Rotate axes (ZYX). The mounting angles only change with the configuration, so the
-	// matrix is kept until one of them does. Starts as identity (all angles 0).
-	static float yaw = 0.0, pitch = 0.0, roll = 0.0;
-	static float m11 = 1.0, m12 = 0.0, m13 = 0.0;
-	static float m21 = 0.0, m22 = 1.0, m23 = 0.0;
-	static float m31 = 0.0, m32 = 0.0, m33 = 1.0;
-
-	if (yaw != settings.rot_yaw || pitch != settings.rot_pitch || roll != settings.rot_roll) {
-		yaw = settings.rot_yaw;
-		pitch = settings.rot_pitch;
-		roll = settings.rot_roll;
-
+	if (rot_changed) {
 		float s1 = sinf(DEG2RAD_f(yaw));
 		float c1 = cosf(DEG2RAD_f(yaw));
 		float s2 = sinf(DEG2RAD_f(pitch));
@@ -585,8 +581,8 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 
 	// Accelerometer and Gyro offset compensation and estimation
 	for (int i = 0; i < 3; i++) {
-		accel_f[i] -= settings.accel_offsets[i];
-		gyro_f[i] -= settings.gyro_offsets[i];
+		accel_f[i] -= accel_off[i];
+		gyro_f[i] -= gyro_off[i];
 	}
 
 	// Seed the attitude from gravity instead of converging from identity.
@@ -607,16 +603,16 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	}
 
 	// Apply filters
-	if(settings.accel_lowpass_filter_x > 0){
+	if(filter_ax){
 		accel_f[0] = biquad_process(&acc_x_biquad, accel_f[0]);
 	}
-	if(settings.accel_lowpass_filter_y > 0){
+	if(filter_ay){
 		accel_f[1] = biquad_process(&acc_y_biquad, accel_f[1]);
 	}
-	if(settings.accel_lowpass_filter_z > 0){
+	if(filter_az){
 		accel_f[2] = biquad_process(&acc_z_biquad, accel_f[2]);
 	}
-	if(settings.gyro_lowpass_filter > 0){
+	if(filter_gyro){
 		gyro_f[0] = biquad_process(&gyro_x_biquad, gyro_f[0]);
 		gyro_f[1] = biquad_process(&gyro_y_biquad, gyro_f[1]);
 		gyro_f[2] = biquad_process(&gyro_z_biquad, gyro_f[2]);
@@ -627,7 +623,7 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	gyro_rad[1] = DEG2RAD_f(gyro_f[1]);
 	gyro_rad[2] = DEG2RAD_f(gyro_f[2]);
 
-	switch (settings.mode) {
+	switch (mode) {
 		case AHRS_MODE_MADGWICK:
 			ahrs_update_madgwick_imu(gyro_rad, accel_f, dt, &att);
 			break;
@@ -656,24 +652,25 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	chSysLock();
 	bool published = (m_att_gen == att_gen);
 	if (published) {
-		if (!mark_ready) {
-			att.acc_confidence_decay = m_att.acc_confidence_decay;
-			att.kp = m_att.kp;
-			att.ki = m_att.ki;
-			att.beta = m_att.beta;
-		}
+		att.acc_confidence_decay = m_att.acc_confidence_decay;
+		att.kp = m_att.kp;
+		att.ki = m_att.ki;
+		att.beta = m_att.beta;
 		m_att = att;
 		memcpy(m_accel, accel_f, sizeof(m_accel));
 		memcpy(m_gyro, gyro_f, sizeof(m_gyro));
 		memcpy(m_mag, mag_f, sizeof(m_mag));
-		if (mark_ready) {
+		if (mark_ready && !imu_ready) {
 			imu_ready = true;
-			configure_ahrs();
+			imu_apply_ahrs_params_locked();
 		}
 		if (seeded_now) {
 			m_att_seeded = true;
 			init_time = start_time;
 		}
+	} else if (!imu_ready) {
+		// Undo any in-flight Fusion writes raced by imu_reset_orientation().
+		FusionAhrsInitialise(&m_fusionAhrs, 10.0f, 1.0f);
 	}
 	chSysUnlock();
 
