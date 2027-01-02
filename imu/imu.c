@@ -57,13 +57,18 @@ static transport_t m_transport;
 static drdy_t m_drdy;
 #endif
 static imu_device_t m_dev;
+static MUTEX_DECL(m_config_mtx);
 static imu_config m_settings;
+static bool m_update_pending;
+static uint8_t m_biquad_active;
 static systime_t init_time;
 static bool imu_ready;
 static bool m_att_seeded;
 static Biquad acc_x_biquad, acc_y_biquad, acc_z_biquad, gyro_x_biquad, gyro_y_biquad, gyro_z_biquad;
 
 // Private functions
+static void start_device(const imu_config *set);
+static bool stop_device(void);
 static void imu_read_callback(float *accel, float *gyro, float *mag, float dt);
 
 // Function pointers
@@ -144,60 +149,88 @@ static void imu_ext_transport_init(void) {
 // actual sample rate. A non-positive rate (no active device) leaves them untouched.
 static void configure_biquads(float rate_hz) {
 	if (rate_hz <= 0) {
+		m_biquad_active = 0;
 		return;
 	}
-	if (m_settings.accel_lowpass_filter_x > 0) {
-		biquad_config(&acc_x_biquad, BQ_LOWPASS, m_settings.accel_lowpass_filter_x / rate_hz);
+
+	chSysLock();
+	float acc_x_fc = m_settings.accel_lowpass_filter_x;
+	float acc_y_fc = m_settings.accel_lowpass_filter_y;
+	float acc_z_fc = m_settings.accel_lowpass_filter_z;
+	float gyro_fc = m_settings.gyro_lowpass_filter;
+	chSysUnlock();
+
+	uint8_t active = 0;
+	if (acc_x_fc > 0) {
+		biquad_config(&acc_x_biquad, BQ_LOWPASS, acc_x_fc / rate_hz);
+		active |= (1u << 0);
 	}
-	if (m_settings.accel_lowpass_filter_y > 0) {
-		biquad_config(&acc_y_biquad, BQ_LOWPASS, m_settings.accel_lowpass_filter_y / rate_hz);
+	if (acc_y_fc > 0) {
+		biquad_config(&acc_y_biquad, BQ_LOWPASS, acc_y_fc / rate_hz);
+		active |= (1u << 1);
 	}
-	if (m_settings.accel_lowpass_filter_z > 0) {
-		biquad_config(&acc_z_biquad, BQ_LOWPASS, m_settings.accel_lowpass_filter_z / rate_hz);
+	if (acc_z_fc > 0) {
+		biquad_config(&acc_z_biquad, BQ_LOWPASS, acc_z_fc / rate_hz);
+		active |= (1u << 2);
 	}
-	if (m_settings.gyro_lowpass_filter > 0) {
-		float fc = m_settings.gyro_lowpass_filter / rate_hz;
+	if (gyro_fc > 0) {
+		float fc = gyro_fc / rate_hz;
 		biquad_config(&gyro_x_biquad, BQ_LOWPASS, fc);
 		biquad_config(&gyro_y_biquad, BQ_LOWPASS, fc);
 		biquad_config(&gyro_z_biquad, BQ_LOWPASS, fc);
+		active |= (1u << 3);
 	}
+	m_biquad_active = active;
 }
 
 static void configure_ahrs(void) {
+	chSysLock();
+	float acc_conf_decay = m_settings.accel_confidence_decay;
+	float mahony_kp = m_settings.mahony_kp;
+	float mahony_ki = m_settings.mahony_ki;
+	float madgwick_beta = m_settings.madgwick_beta;
+	chSysUnlock();
+
 	ahrs_update_all_parameters(
 			&m_att,
-			m_settings.accel_confidence_decay,
-			m_settings.mahony_kp,
-			m_settings.mahony_ki,
-			m_settings.madgwick_beta);
+			acc_conf_decay,
+			mahony_kp,
+			mahony_ki,
+			madgwick_beta);
 
-	FusionAhrsSetGain(&m_fusionAhrs, m_settings.madgwick_beta);
-	FusionAhrsSetAccConfDecay(&m_fusionAhrs, m_settings.accel_confidence_decay);
+	FusionAhrsSetGain(&m_fusionAhrs, madgwick_beta);
+	FusionAhrsSetAccConfDecay(&m_fusionAhrs, acc_conf_decay);
 }
 
 void imu_init(imu_config *set) {
+	// A callback must never wait for a caller that is joining the IMU thread.
+	bool from_imu = imu_thread_is_current();
+	if (!from_imu) {
+		chMtxLock(&m_config_mtx);
+	}
+
+	chSysLock();
 	bool imu_changed = set->sample_rate_hz != m_settings.sample_rate_hz ||
 		set->type != m_settings.type || set->filter != m_settings.filter ||
 		set->use_magnetometer != m_settings.use_magnetometer;
-
-	if (imu_changed && imu_thread_is_current()) {
-		return;
-	}
-
-	m_settings = *set;
-
 	if (!imu_changed) {
-		// The device is unchanged, only the filter parameters may have changed.
-		configure_biquads(m_dev.sample_rate_hz);
-		// If IMU isn't ready yet, don't overwrite the temporary startup gains.
-		// The configured ones will be applied when the startup is done.
-		if (imu_ready) {
-			configure_ahrs();
-		}
-		return;
+		m_settings = *set;
+		m_update_pending = (m_dev.sample_rate_hz > 0);
 	}
+	chSysUnlock();
 
-	imu_stop();
+	if (!from_imu) {
+		if (imu_changed && stop_device()) {
+			start_device(set);
+		}
+		chMtxUnlock(&m_config_mtx);
+	}
+}
+
+static void start_device(const imu_config *set) {
+	chSysLock();
+	m_settings = *set;
+	chSysUnlock();
 	imu_reset_orientation();
 
 	if (m_settings.sample_rate_hz <= 0) {
@@ -290,9 +323,11 @@ void imu_init(imu_config *set) {
 			chThdSleepMilliseconds(IMU_SETTLE_MS);
 			imu_thread_start(imu_read_callback);
 		} else {
-			imu_stop();
+			stop_device();
 			// Reapplying the same settings should probe the device again.
+			chSysLock();
 			m_settings.type = IMU_TYPE_OFF;
+			chSysUnlock();
 		}
 	}
 }
@@ -310,15 +345,27 @@ i2c_bb_state *imu_get_i2c(void) {
 	return &m_transport.bus.i2c_bb;
 }
 
+static bool stop_device(void) {
+	if (!imu_thread_stop()) {
+		return false;
+	}
+	transport_deinit(&m_transport);
+	m_dev = (imu_device_t){0};
+	chSysLock();
+	m_update_pending = false;
+	chSysUnlock();
+	m_biquad_active = 0;
+	return true;
+}
+
 void imu_stop(void) {
 	if (imu_thread_is_current()) {
 		return;
 	}
-	if (!imu_thread_stop()) {
-		return;
-	}
-	transport_deinit(&m_transport);
-	m_dev = (imu_device_t){0};
+
+	chMtxLock(&m_config_mtx);
+	stop_device();
+	chMtxUnlock(&m_config_mtx);
 }
 
 bool imu_startup_done(void) {
@@ -407,6 +454,33 @@ void imu_set_read_callback(void (*func)(float *acc, float *gyro, float *mag, flo
 }
 
 static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
+	// Apply live settings between samples, before using the filters.
+	chSysLock();
+	bool update = m_update_pending;
+	m_update_pending = false;
+	float cfg_yaw = m_settings.rot_yaw;
+	float cfg_pitch = m_settings.rot_pitch;
+	float cfg_roll = m_settings.rot_roll;
+	float acc_off[3] = {
+		m_settings.accel_offsets[0],
+		m_settings.accel_offsets[1],
+		m_settings.accel_offsets[2],
+	};
+	float gyro_off[3] = {
+		m_settings.gyro_offsets[0],
+		m_settings.gyro_offsets[1],
+		m_settings.gyro_offsets[2],
+	};
+	AHRS_MODE mode = m_settings.mode;
+	chSysUnlock();
+
+	if (update) {
+		configure_biquads(m_dev.sample_rate_hz);
+		if (imu_ready) {
+			configure_ahrs();
+		}
+	}
+
 	// Once seeded, the high-gain init window only needs to smooth out seed noise
 	// and sensor turn-on; 1000 ms is the fallback if no plausible accel arrives.
 	systime_t window_ms = m_att_seeded ? 200 : 1000;
@@ -480,10 +554,10 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	static float m21 = 0.0, m22 = 1.0, m23 = 0.0;
 	static float m31 = 0.0, m32 = 0.0, m33 = 1.0;
 
-	if (yaw != m_settings.rot_yaw || pitch != m_settings.rot_pitch || roll != m_settings.rot_roll) {
-		yaw = m_settings.rot_yaw;
-		pitch = m_settings.rot_pitch;
-		roll = m_settings.rot_roll;
+	if (yaw != cfg_yaw || pitch != cfg_pitch || roll != cfg_roll) {
+		yaw = cfg_yaw;
+		pitch = cfg_pitch;
+		roll = cfg_roll;
 
 		float s1 = sinf(DEG2RAD_f(yaw));
 		float c1 = cosf(DEG2RAD_f(yaw));
@@ -511,8 +585,8 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 
 	// Accelerometer and Gyro offset compensation and estimation
 	for (int i = 0; i < 3; i++) {
-		m_accel[i] -= m_settings.accel_offsets[i];
-		m_gyro[i] -= m_settings.gyro_offsets[i];
+		m_accel[i] -= acc_off[i];
+		m_gyro[i] -= gyro_off[i];
 	}
 
 	// Seed the attitude from gravity instead of converging from identity.
@@ -533,16 +607,16 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	}
 
 	// Apply filters
-	if(m_settings.accel_lowpass_filter_x > 0){
+	if (m_biquad_active & (1u << 0)) {
 		m_accel[0] = biquad_process(&acc_x_biquad, m_accel[0]);
 	}
-	if(m_settings.accel_lowpass_filter_y > 0){
+	if (m_biquad_active & (1u << 1)) {
 		m_accel[1] = biquad_process(&acc_y_biquad, m_accel[1]);
 	}
-	if(m_settings.accel_lowpass_filter_z > 0){
+	if (m_biquad_active & (1u << 2)) {
 		m_accel[2] = biquad_process(&acc_z_biquad, m_accel[2]);
 	}
-	if(m_settings.gyro_lowpass_filter > 0){
+	if (m_biquad_active & (1u << 3)) {
 		m_gyro[0] = biquad_process(&gyro_x_biquad, m_gyro[0]);
 		m_gyro[1] = biquad_process(&gyro_y_biquad, m_gyro[1]);
 		m_gyro[2] = biquad_process(&gyro_z_biquad, m_gyro[2]);
@@ -553,7 +627,7 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	gyro_rad[1] = DEG2RAD_f(m_gyro[1]);
 	gyro_rad[2] = DEG2RAD_f(m_gyro[2]);
 
-	switch (m_settings.mode) {
+	switch (mode) {
 		case AHRS_MODE_MADGWICK:
 			ahrs_update_madgwick_imu(gyro_rad, m_accel, dt, (ATTITUDE_INFO *)&m_att);
 			break;
