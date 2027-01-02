@@ -29,7 +29,7 @@
 
 // Settings
 #define MAG_DIV					10
-#define FAIL_DELAY_US			1000
+#define FAIL_DELAY_MS			1
 #define MAX_IDENTICAL_READS		5
 #define MPU_ADDR1				0x68
 #define MPU_ADDR2				0x69
@@ -193,9 +193,9 @@ static bool read_sample(imu_device_t *dev, float accel[3], float gyro[3], float 
 	return true;
 }
 
-static void on_read_fail(imu_device_t *dev) {
-	chThdSleepMicroseconds(FAIL_DELAY_US);
+static uint32_t on_read_fail(imu_device_t *dev) {
 	reset_init_mpu(dev);
+	return FAIL_DELAY_MS;
 }
 
 static const imu_device_interface_t mpu9150_interface = {

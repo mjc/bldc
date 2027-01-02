@@ -94,9 +94,9 @@ static bool read_sample(imu_device_t *dev, float accel[3], float gyro[3], float 
 	return true;
 }
 
-static void on_read_fail(imu_device_t *dev) {
+static uint32_t on_read_fail(imu_device_t *dev) {
 	reset_init_icm(dev);
-	chThdSleepMilliseconds(10);
+	return 10;
 }
 
 static const imu_device_interface_t icm20948_interface = {

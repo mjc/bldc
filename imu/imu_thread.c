@@ -290,13 +290,14 @@ static THD_FUNCTION(thread_func, arg) {
 		float accel[3], gyro[3], mag[3];
 		bool read_ok = false;
 		bool frozen = false;
+		uint32_t backoff_ms = 0;
 
 		chMtxLock(&m_dev_mtx);
 		read_ok = m_dev->interface->read_sample(m_dev, accel, gyro, mag);
 		if (!read_ok) {
 			m_read_fails++;
 			if (m_dev->interface->on_read_fail) {
-				m_dev->interface->on_read_fail(m_dev);
+				backoff_ms = m_dev->interface->on_read_fail(m_dev);
 			}
 		} else {
 			// Detect a dead bus by a run of bit-identical samples and skip calling the
@@ -316,8 +317,12 @@ static THD_FUNCTION(thread_func, arg) {
 		chMtxUnlock(&m_dev_mtx);
 
 		if (!read_ok) {
-			// Always yield at least a tick so a lightweight on_read_fail can't busy-spin.
-			chThdSleep(1);
+			if (backoff_ms > 0) {
+				chThdSleepMilliseconds(backoff_ms);
+			} else {
+				// Always yield at least a tick so a lightweight on_read_fail can't busy-spin.
+				chThdSleep(1);
+			}
 			if (!m_drdy_active) {
 				deadline = chVTGetSystemTimeX();
 			}

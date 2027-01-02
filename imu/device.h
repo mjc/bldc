@@ -39,8 +39,9 @@ typedef struct {
 	// Read one sample into accel/gyro/mag (engineering units). false if the read failed.
 	bool (*read_sample)(imu_device_t *dev, float accel[3], float gyro[3], float mag[3]);
 
-	// Optional: failure policy, e.g. re-init. (NULL = just retry after a short sleep)
-	void (*on_read_fail)(imu_device_t *dev);
+	// Optional: failure policy, e.g. re-init; returns backoff delay in ms (0 = yield 1 tick).
+	// Called under m_dev_mtx, so backoff sleeps happen in imu_thread after unlocking.
+	uint32_t (*on_read_fail)(imu_device_t *dev);
 
 	// Optional: enable the IMU data-ready signal on its INT pin. (NULL = timed read)
 	void (*enable_drdy_output)(imu_device_t *dev, bool enable);
