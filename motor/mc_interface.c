@@ -41,6 +41,7 @@
 #include "mempools.h"
 #include "crc.h"
 #include "bms.h"
+#include "battery.h"
 #include "events.h"
 #include "timer.h"
 #include "confgenerator.h"
@@ -98,7 +99,6 @@ typedef struct {
 	float m_temp_motor;
 	float m_motor_current_unbalance;
 	float m_motor_current_unbalance_error_rate;
-	float m_input_voltage_filtered_slower;
 	float m_temp_override;
 	int m_ignore_iterations;
 	int m_drv_fault_iterations;
@@ -109,6 +109,7 @@ typedef struct {
 
 // Private variables
 FOC_CCMRAM static volatile motor_if_state_t m_motor_1;
+FOC_CCMRAM static battery_t m_battery;
 static volatile setup_stats m_stats_1;
 static uint64_t m_odometer_last;
 static uint64_t m_runtime_last;
@@ -152,6 +153,7 @@ static volatile fault_data_local m_fault_data = {0, FAULT_CODE_NONE, 0, 0, {0, 0
 static void update_override_limits(volatile motor_if_state_t *motor, volatile mc_configuration *conf);
 static void run_timer_tasks(volatile motor_if_state_t *motor);
 static void update_stats(volatile motor_if_state_t *motor);
+static void update_battery(void);
 static volatile motor_if_state_t *motor_now(void);
 
 // DC where the hardware can run it and the configuration selects it, FOC otherwise
@@ -249,10 +251,8 @@ void mc_interface_init(bool reset_conf) {
 	// Seed the filters from live reading so consumers don't see them slowly
 	// converge from 0 after boot.
 	m_motor_1.m_input_voltage_filtered = GET_INPUT_VOLTAGE();
-	m_motor_1.m_input_voltage_filtered_slower = m_motor_1.m_input_voltage_filtered;
 #ifdef HW_HAS_DUAL_MOTORS
 	m_motor_2.m_input_voltage_filtered = m_motor_1.m_input_voltage_filtered;
-	m_motor_2.m_input_voltage_filtered_slower = m_motor_1.m_input_voltage_filtered;
 #endif
 
 	bms_init((bms_config*)&m_motor_1.m_conf.bms);
@@ -1323,8 +1323,8 @@ float mc_interface_temp_motor_filtered(void) {
 }
 
 /**
- * Get the battery level, based on battery settings in configuration. Notice that
- * this function is based on remaining watt hours, and not amp hours.
+ * Get the battery level, see battery.c. Notice that this function is based on
+ * remaining watt hours, and not amp hours.
  *
  * @param wh_left
  * Pointer to where to store the remaining watt hours, can be null.
@@ -1333,51 +1333,11 @@ float mc_interface_temp_motor_filtered(void) {
  * Battery level, range 0 to 1
  */
 float mc_interface_get_battery_level(float *wh_left) {
-	const volatile mc_configuration *conf = mc_interface_get_configuration();
-	const float v_in = motor_now()->m_input_voltage_filtered_slower;
-	float battery_avg_voltage = 0.0;
-	float battery_avg_voltage_left = 0.0;
-	float ah_left = 0;
-	float ah_tot = conf->si_battery_ah;
-
-	switch (conf->si_battery_type) {
-	case BATTERY_TYPE_LIION_3_0__4_2:
-		battery_avg_voltage = ((3.2 + 4.2) / 2.0) * (float)(conf->si_battery_cells);
-		battery_avg_voltage_left = ((3.2 * (float)(conf->si_battery_cells) + v_in) / 2.0);
-		float batt_left = utils_map(v_in / (float)(conf->si_battery_cells),
-									3.2, 4.2, 0.0, 1.0);
-		batt_left = utils_batt_liion_norm_v_to_capacity(batt_left);
-		ah_tot *= 0.85; // 0.85 because the battery is not fully depleted at 3.2V / cell
-		ah_left = batt_left * ah_tot;
-		break;
-
-	case BATTERY_TYPE_LIIRON_2_6__3_6:
-		battery_avg_voltage = ((2.8 + 3.6) / 2.0) * (float)(conf->si_battery_cells);
-		battery_avg_voltage_left = ((2.8 * (float)(conf->si_battery_cells) + v_in) / 2.0);
-		ah_left = utils_map(v_in / (float)(conf->si_battery_cells),
-				2.6, 3.6, 0.0, conf->si_battery_ah);
-		break;
-
-	case BATTERY_TYPE_LEAD_ACID:
-		// TODO: This does not really work for lead-acid batteries
-		battery_avg_voltage = ((2.1 + 2.36) / 2.0) * (float)(conf->si_battery_cells);
-		battery_avg_voltage_left = ((2.1 * (float)(conf->si_battery_cells) + v_in) / 2.0);
-		ah_left = utils_map(v_in / (float)(conf->si_battery_cells),
-				2.1, 2.36, 0.0, conf->si_battery_ah);
-		break;
-
-	default:
-		break;
-	}
-
-	const float wh_batt_tot = ah_tot * battery_avg_voltage;
-	const float wh_batt_left = ah_left * battery_avg_voltage_left;
-
 	if (wh_left) {
-		*wh_left = wh_batt_left;
+		*wh_left = m_battery.wh_left;
 	}
 
-	return wh_batt_left / wh_batt_tot;
+	return m_battery.level;
 }
 
 /**
@@ -2260,13 +2220,6 @@ static void run_timer_tasks(volatile motor_if_state_t *motor) {
 	bool is_motor_1 = motor == &m_motor_1;
 	mc_interface_select_motor_thread(is_motor_1 ? 1 : 2);
 
-	float voltage_fc = powf(2.0, -(float)motor->m_conf.m_batt_filter_const * 0.25);
-	if (UTILS_AGE_S(0) < 10) {
-		// Run the filter faster in the beginning to avoid convergence latency at boot
-		voltage_fc = 0.01;
-	}
-	motor->m_input_voltage_filtered_slower = ema_next(motor->m_input_voltage_filtered_slower, motor->m_input_voltage_filtered, voltage_fc);
-
 	// Update backup data (for motor 1 only)
 	if (is_motor_1) {
 		uint64_t odometer = mc_interface_get_distance_abs();
@@ -2473,11 +2426,56 @@ static THD_FUNCTION(timer_thread, arg) {
 	}
 }
 
+/**
+ * Update the charge of the battery from voltage and current sampled at about 100 Hz and averaged
+ * over a second. The settings of motor 1 are used.
+ */
+static void update_battery(void) {
+	static uint32_t last = 0;
+	const uint32_t now = timer_time_now();
+	const float dt = timer_calc_diff(last, now);
+	last = now;
+
+	// FOC returns raw bus current from mc_interface_get_tot_current_in_filtered().
+	// Use the 50 Hz current filter on FOC to stay close to the 45 Hz input voltage filter.
+	float current = IS_DC(&m_motor_1.m_conf) ?
+			mc_interface_get_tot_current_in_filtered() : m_motor_1.m_i_in_sign_filter;
+	bool has_can = false;
+	for (int i = 0; i < CAN_STATUS_MSGS_TO_STORE; i++) {
+		can_status_msg *msg = comm_can_get_status_msg_index(i);
+		if (msg->id >= 0 && UTILS_AGE_S(msg->rx_time) < 1.0f) {
+			can_status_msg_4 *msg4 = comm_can_get_status_msg_4_id(msg->id);
+			if (!msg4 || UTILS_AGE_S(msg4->rx_time) >= 1.0f) {
+				// Without a recent STATUS_4 from this motor, use voltage alone for the pack.
+				current = NAN;
+			}
+		}
+
+		can_status_msg_4 *msg4 = comm_can_get_status_msg_4_index(i);
+		if (msg4->id >= 0 && UTILS_AGE_S(msg4->rx_time) < 1.0f) {
+			current += msg4->current_in;
+			has_can = true;
+		}
+	}
+
+	backup_battery_t kept;
+	if (battery_step(&m_battery, &m_motor_1.m_conf, m_motor_1.m_input_voltage_filtered,
+			current, dt, has_can, &g_backup.battery, &kept)) {
+		utils_sys_lock_cnt();
+		*(backup_battery_t*)&g_backup.battery = kept;
+		utils_sys_unlock_cnt();
+	}
+}
+
 static void update_stats(volatile motor_if_state_t *motor) {
 	mc_interface_select_motor_thread(motor == (&m_motor_1) ? 1 : 2);
 
 	setup_values val = mc_interface_get_setup_values();
 	volatile setup_stats *s = stats_of(motor);
+
+	if (motor == &m_motor_1) {
+		update_battery();
+	}
 
 	const double power = mc_interface_get_input_voltage_filtered() * fabsf(val.current_in_tot);
 	const double speed = mc_interface_get_speed();
