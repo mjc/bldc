@@ -48,6 +48,14 @@
 // The gyro turn-on (70+ ms) is left to the high-gain AHRS init window.
 #define IMU_SETTLE_MS 30
 
+// Cap the AHRS integration step after long read outages so a single recovered sample
+// doesn't extrapolate gyro rate or scale feedback terms across the whole gap. The
+// 10 ms floor matches where ema_alpha() at 8 Hz saturates and avoids clipping single
+// read-fail recoveries at high rates; scaling by 3 nominal periods leaves headroom
+// over imu_thread's 2-period DRDY timeout at low rates.
+#define AHRS_DT_LIMIT_FLOOR_S	0.010f
+#define AHRS_DT_LIMIT_PERIODS	3.0f
+
 // Private variables
 static ATTITUDE_INFO m_att;
 static FusionAhrs m_fusionAhrs;
@@ -61,6 +69,7 @@ static imu_config m_settings;
 static systime_t init_time;
 static bool imu_ready;
 static bool m_att_seeded;
+static float m_max_ahrs_dt = AHRS_DT_LIMIT_FLOOR_S;
 static Biquad acc_x_biquad, acc_y_biquad, acc_z_biquad, gyro_x_biquad, gyro_y_biquad, gyro_z_biquad;
 
 // Private functions
@@ -283,6 +292,13 @@ void imu_init(imu_config *set) {
 
 		if (configured) {
 			configure_biquads(m_dev.sample_rate_hz);
+			m_max_ahrs_dt = AHRS_DT_LIMIT_FLOOR_S;
+			if (m_dev.sample_rate_hz > 0) {
+				float period_limit = AHRS_DT_LIMIT_PERIODS / m_dev.sample_rate_hz;
+				if (period_limit > m_max_ahrs_dt) {
+					m_max_ahrs_dt = period_limit;
+				}
+			}
 			chThdSleepMilliseconds(IMU_SETTLE_MS);
 			imu_thread_start(imu_read_callback);
 		}
@@ -539,12 +555,14 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	gyro_rad[1] = DEG2RAD_f(m_gyro[1]);
 	gyro_rad[2] = DEG2RAD_f(m_gyro[2]);
 
+	float ahrs_dt = (dt > m_max_ahrs_dt) ? m_max_ahrs_dt : dt;
+
 	switch (m_settings.mode) {
 		case AHRS_MODE_MADGWICK:
-			ahrs_update_madgwick_imu(gyro_rad, m_accel, dt, (ATTITUDE_INFO *)&m_att);
+			ahrs_update_madgwick_imu(gyro_rad, m_accel, ahrs_dt, (ATTITUDE_INFO *)&m_att);
 			break;
 		case AHRS_MODE_MAHONY:
-			ahrs_update_mahony_imu(gyro_rad, m_accel, dt, (ATTITUDE_INFO *)&m_att);
+			ahrs_update_mahony_imu(gyro_rad, m_accel, ahrs_dt, (ATTITUDE_INFO *)&m_att);
 			break;
 		case AHRS_MODE_MADGWICK_FUSION: {
 			FusionVector3 calibratedGyroscope = {
@@ -557,7 +575,7 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 					.axis.y = m_accel[1],
 					.axis.z = m_accel[2],
 			};
-			FusionAhrsUpdateWithoutMagnetometer(&m_fusionAhrs, calibratedGyroscope, calibratedAccelerometer, dt);
+			FusionAhrsUpdateWithoutMagnetometer(&m_fusionAhrs, calibratedGyroscope, calibratedAccelerometer, ahrs_dt);
 			m_att.q0 = m_fusionAhrs.quaternion.element.w;
 			m_att.q1 = m_fusionAhrs.quaternion.element.x;
 			m_att.q2 = m_fusionAhrs.quaternion.element.y;
