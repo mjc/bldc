@@ -52,12 +52,6 @@
 static ATTITUDE_INFO m_att;
 static FusionAhrs m_fusionAhrs;
 static float m_accel[3], m_gyro[3], m_mag[3];
-typedef struct {
-	ATTITUDE_INFO att;
-	float accel[3];
-	float gyro[3];
-	float mag[3];
-} imu_snapshot_t;
 static transport_t m_transport;
 #if defined(IMU_DRDY_GPIO) || defined(IMU_EXT_DRDY_GPIO)
 static drdy_t m_drdy;
@@ -82,27 +76,10 @@ static void imu_read_att(ATTITUDE_INFO *att) {
 	chSysRestoreStatusX(sts);
 }
 
-static void imu_read_snapshot(imu_snapshot_t *snapshot) {
-	syssts_t sts = chSysGetStatusAndLockX();
-	snapshot->att = m_att;
-	memcpy(snapshot->accel, m_accel, sizeof(m_accel));
-	memcpy(snapshot->gyro, m_gyro, sizeof(m_gyro));
-	memcpy(snapshot->mag, m_mag, sizeof(m_mag));
-	chSysRestoreStatusX(sts);
-}
-
 static void imu_copy_vec3(float *out, const float *in) {
 	syssts_t sts = chSysGetStatusAndLockX();
 	memcpy(out, in, sizeof(float) * 3);
 	chSysRestoreStatusX(sts);
-}
-
-static void reset_att_and_vectors_locked(void) {
-	ahrs_init_attitude_info(&m_att);
-	m_att_gen++;
-	memset(m_accel, 0, sizeof(m_accel));
-	memset(m_gyro, 0, sizeof(m_gyro));
-	memset(m_mag, 0, sizeof(m_mag));
 }
 
 // Function pointers
@@ -333,8 +310,12 @@ void imu_reset_orientation(void) {
 	imu_ready = false;
 	m_att_seeded = false;
 	init_time = chVTGetSystemTimeX();
-	reset_att_and_vectors_locked();
+	ahrs_init_attitude_info(&m_att);
 	ahrs_update_all_parameters(&m_att, 1.0, 10.0, 0.0, 2.0);
+	m_att_gen++;
+	memset(m_accel, 0, sizeof(m_accel));
+	memset(m_gyro, 0, sizeof(m_gyro));
+	memset(m_mag, 0, sizeof(m_mag));
 	m_fusion_reinit_pending = true;
 	m_fusion_yaw_pending = false;
 	chSysUnlock();
@@ -419,20 +400,25 @@ void imu_derotate(const float *input, float *output) {
 	imu_derotate_with_rpy(input, rpy, output);
 }
 
-void imu_get_accel_derotated(float *accel) {
-	imu_snapshot_t snapshot;
-	imu_read_snapshot(&snapshot);
+static void imu_get_vec3_derotated(const float *src, float *out) {
+	ATTITUDE_INFO att;
+	float vec[3];
+	syssts_t sts = chSysGetStatusAndLockX();
+	att = m_att;
+	memcpy(vec, src, sizeof(vec));
+	chSysRestoreStatusX(sts);
+
 	float rpy[3];
-	ahrs_get_roll_pitch_yaw(rpy, &snapshot.att);
-	imu_derotate_with_rpy(snapshot.accel, rpy, accel);
+	ahrs_get_roll_pitch_yaw(rpy, &att);
+	imu_derotate_with_rpy(vec, rpy, out);
+}
+
+void imu_get_accel_derotated(float *accel) {
+	imu_get_vec3_derotated(m_accel, accel);
 }
 
 void imu_get_gyro_derotated(float *gyro) {
-	imu_snapshot_t snapshot;
-	imu_read_snapshot(&snapshot);
-	float rpy[3];
-	ahrs_get_roll_pitch_yaw(rpy, &snapshot.att);
-	imu_derotate_with_rpy(snapshot.gyro, rpy, gyro);
+	imu_get_vec3_derotated(m_gyro, gyro);
 }
 
 void imu_get_quaternions(float *q) {
@@ -480,11 +466,7 @@ static void imu_read_callback(float *accel, float *gyro, float *mag, float dt) {
 	bool seeded_now = false;
 
 	if (fusion_reinit) {
-		if (!ready) {
-			FusionAhrsInitialise(&m_fusionAhrs, 10.0, 1.0);
-		} else {
-			FusionAhrsReinitialise(&m_fusionAhrs);
-		}
+		FusionAhrsInitialise(&m_fusionAhrs, 10.0, 1.0);
 	}
 	if (fusion_yaw) {
 		FusionAhrsSetYaw(&m_fusionAhrs, fusion_yaw_deg);
