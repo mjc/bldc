@@ -48,14 +48,19 @@ static bool read_reg(transport_t *t, uint8_t dev_addr, uint8_t reg, uint8_t *rx,
 		return false;
 	}
 	SPIDriver *spid = dev_of(t);
+	volatile bool err = false;
+
+	spiAcquireBus(spid);
+	if (spid->state != SPI_READY) {
+		spiReleaseBus(spid);
+		return false;
+	}
 	uint8_t *txd = t->bus.spi_hw.txd;
 	uint8_t *rxd = t->bus.spi_hw.rxd;
-
 	txd[0] = reg | SPI_READ_BIT;
-	memset(txd + 1, 0, len);
-
-	volatile bool err = false;
-	spiAcquireBus(spid);
+	if (len > 0) {
+		memset(txd + 1, 0, len);
+	}
 	spid->app_arg = (void *)&err;
 	spiSelect(spid);
 	// One full-duplex exchange (address byte + len bytes read back), not a separate
@@ -64,13 +69,12 @@ static bool read_reg(transport_t *t, uint8_t dev_addr, uint8_t reg, uint8_t *rx,
 	spiExchange(spid, 1 + len, txd, rxd);
 	spiUnselect(spid);
 	spid->app_arg = NULL;
+	if (!err && len > 0) {
+		memcpy(rx, rxd + 1, len);
+	}
 	spiReleaseBus(spid);
 
-	if (err) {
-		return false;
-	}
-	memcpy(rx, rxd + 1, len);
-	return true;
+	return !err;
 }
 
 static bool write_reg(transport_t *t, uint8_t dev_addr, uint8_t reg, const uint8_t *tx, size_t len) {
@@ -79,13 +83,18 @@ static bool write_reg(transport_t *t, uint8_t dev_addr, uint8_t reg, const uint8
 		return false;
 	}
 	SPIDriver *spid = dev_of(t);
-	uint8_t *txd = t->bus.spi_hw.txd;
-
-	txd[0] = reg & ~SPI_READ_BIT;
-	memcpy(txd + 1, tx, len);
-
 	volatile bool err = false;
+
 	spiAcquireBus(spid);
+	if (spid->state != SPI_READY) {
+		spiReleaseBus(spid);
+		return false;
+	}
+	uint8_t *txd = t->bus.spi_hw.txd;
+	txd[0] = reg & ~SPI_READ_BIT;
+	if (len > 0) {
+		memcpy(txd + 1, tx, len);
+	}
 	spid->app_arg = (void *)&err;
 	spiSelect(spid);
 	spiSend(spid, 1 + len, txd);
@@ -102,7 +111,12 @@ static uint16_t max_sample_rate(transport_t *t) {
 }
 
 static void deinit(transport_t *t) {
-	spiStop(dev_of(t));
+	SPIDriver *spid = dev_of(t);
+	spiAcquireBus(spid);
+	spiStop(spid);
+	spid->err_cb = NULL;
+	spid->app_arg = NULL;
+	spiReleaseBus(spid);
 }
 
 static const transport_interface_t spi_hw_interface = {
@@ -148,6 +162,8 @@ void transport_spi_hw_init(transport_t *t, SPIDriver *spid, uint32_t af,
 	t->interface = &spi_hw_interface;
 	t->bus.spi_hw.spid = spid;
 
+	// Drive NSS high before enabling push-pull output to avoid an active-low CS glitch.
+	palSetPad(nss_gpio, nss_pin);
 	palSetPadMode(nss_gpio, nss_pin,
 			PAL_MODE_OUTPUT_PUSHPULL | PAL_STM32_OSPEED_HIGHEST);
 	palSetPadMode(sck_gpio, sck_pin,
@@ -161,6 +177,7 @@ void transport_spi_hw_init(transport_t *t, SPIDriver *spid, uint32_t af,
 		NULL, nss_gpio, nss_pin,
 		(uint16_t)((hz_to_cr1br(spid, bus_hz) << 3) | SPI_MODE_3 | SPI_DATASIZE_8BIT)
 	};
+	spid->app_arg = NULL;
 	spid->err_cb = spi_err_cb;
 	spiStart(spid, &t->bus.spi_hw.cfg);
 }
