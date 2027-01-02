@@ -39,14 +39,26 @@
 // short duplicate runs of a poll transiently outrunning the ODR.
 #define FROZEN_SAMPLES_LIMIT 32
 
+// Wall-time window for measuring delivered sample rate.
+#define RATE_WINDOW_S 0.5f
+
 static THD_FUNCTION(thread_func, arg);
+
+typedef struct {
+	uint32_t read_fails;
+	uint32_t frozen_streak;
+	uint32_t overruns;
+	float actual_rate_hz;
+	float avg_work_s;
+	float max_work_s;
+	bool rate_valid;
+} imu_stats_t;
 
 static stkalign_t m_wa[THD_WORKING_AREA_SIZE(1024) / sizeof(stkalign_t)];
 static thread_t *m_thd = NULL;
 static imu_device_t *m_dev;
 static drdy_t *m_drdy;
-static volatile uint32_t m_read_fails;
-static volatile uint32_t m_frozen_streak;
+static imu_stats_t m_stats;
 static float m_prev_sample[6];
 static bool m_drdy_active = false;
 static void (*m_cb)(float *accel, float *gyro, float *mag, float dt);
@@ -84,36 +96,69 @@ static void terminal_status(int argc, const char **argv) {
 	(void)argc;
 	(void)argv;
 
-	if (!m_dev) {
+	chSysLock();
+	imu_device_t *dev = m_dev;
+	if (!dev) {
+		chSysUnlock();
 		commands_printf("No active IMU.");
 		return;
 	}
-
-	commands_printf("Model         : %s", m_dev->interface->name);
-	if (m_dev->variant) {
-		commands_printf("Variant       : %s", m_dev->variant);
+	const char *model = dev->interface->name;
+	const char *variant = dev->variant;
+	const char *transport = dev->transport->interface->name;
+	uint16_t sample_rate_hz = dev->sample_rate_hz;
+	bool running_thd = (m_thd != NULL);
+	imu_stats_t s = m_stats;
+	bool drdy_active = m_drdy_active;
+	uint32_t drdy_ints = 0;
+	uint32_t drdy_timeouts = 0;
+	if (drdy_active && m_drdy) {
+		drdy_ints = drdy_interrupt_count(m_drdy);
+		drdy_timeouts = drdy_timeout_count(m_drdy);
 	}
-	const char *running = m_thd ? "yes" : "no";
-	if (m_thd && m_frozen_streak >= FROZEN_SAMPLES_LIMIT) {
+	chSysUnlock();
+
+	commands_printf("Model         : %s", model);
+	if (variant) {
+		commands_printf("Variant       : %s", variant);
+	}
+
+	const char *running = running_thd ? "yes" : "no";
+	if (running_thd && s.frozen_streak >= FROZEN_SAMPLES_LIMIT) {
 		running = "frozen";
 	}
 
+	bool show_rate = running_thd && s.rate_valid;
+	bool degraded = show_rate && (s.actual_rate_hz < (float)sample_rate_hz * 0.90f);
+
 	commands_printf(
 			"Transport     : %s\n"
-			"Running       : %s\n"
-			"Sample Rate   : %d Hz\n"
-			"Read fails    : %u",
-			m_dev->transport->interface->name,
-			running,
-			m_dev->sample_rate_hz,
-			m_read_fails);
+			"Running       : %s",
+			transport,
+			running);
+	if (show_rate) {
+		commands_printf("Sample Rate   : %d Hz (actual: %.1f Hz%s)",
+				sample_rate_hz,
+				(double)s.actual_rate_hz,
+				degraded ? " DEGRADED" : "");
+	} else {
+		commands_printf("Sample Rate   : %d Hz", sample_rate_hz);
+	}
+	if (s.max_work_s > 0.0f) {
+		commands_printf("Sample work   : avg %u us, max %u us (read+cb)",
+				(unsigned)(s.avg_work_s * 1e6f + 0.5f),
+				(unsigned)(s.max_work_s * 1e6f + 0.5f));
+	}
+	commands_printf("Read fails    : %u", s.read_fails);
 
-	if (m_drdy_active) {
+	if (drdy_active) {
 		commands_printf(
 				"DRDY ints     : %u\n"
 				"DRDY timeouts : %u\n",
-				drdy_interrupt_count(m_drdy),
-				drdy_timeout_count(m_drdy));
+				drdy_ints,
+				drdy_timeouts);
+	} else {
+		commands_printf("Overruns      : %u", s.overruns);
 	}
 }
 
@@ -125,8 +170,9 @@ static systime_t loop_interval(uint16_t rate_hz) {
 void imu_thread_set_device(imu_device_t *dev, uint16_t rate_hz, drdy_t *drdy) {
 	m_dev = dev;
 	m_drdy = drdy;
-	m_read_fails = 0;
-	m_frozen_streak = 0;
+	chSysLock();
+	m_stats = (imu_stats_t){0};
+	chSysUnlock();
 
 	// Interrupt mode only when both a DRDY pin is wired to this device and the device can
 	// route its data-ready to it; otherwise the timed loop runs and the pin stays unused.
@@ -187,6 +233,21 @@ void imu_thread_stop(void) {
 	m_drdy_active = false;
 }
 
+static bool update_rate_window(uint32_t now_ts, bool delivered,
+		uint32_t *win_start_ts, uint32_t *win_delivered, float *rate_out) {
+	if (delivered) {
+		(*win_delivered)++;
+	}
+	float elapsed = timer_calc_diff(*win_start_ts, now_ts);
+	if (elapsed >= RATE_WINDOW_S) {
+		*rate_out = (float)(*win_delivered) / elapsed;
+		*win_start_ts = now_ts;
+		*win_delivered = 0;
+		return true;
+	}
+	return false;
+}
+
 static THD_FUNCTION(thread_func, arg) {
 	(void)arg;
 	chRegSetThreadName("IMU");
@@ -198,6 +259,12 @@ static THD_FUNCTION(thread_func, arg) {
 	systime_t deadline = chVTGetSystemTimeX();
 	bool first_sample = true;
 
+	uint32_t win_start_ts = last_ts;
+	uint32_t win_delivered = 0;
+	uint32_t frozen_streak = 0;
+	float avg_work_s = 0.0f;
+	float max_work_s = 0.0f;
+
 	while (!chThdShouldTerminateX()) {
 		bool drdy = false;
 		if (m_drdy_active) {
@@ -208,58 +275,104 @@ static THD_FUNCTION(thread_func, arg) {
 		}
 
 		uint32_t ts = drdy ? drdy_timestamp(m_drdy) : timer_time_now();
+		uint32_t work_start = drdy ? timer_time_now() : ts;
 
 		float accel[3], gyro[3], mag[3];
-		if (!m_dev->interface->read_sample(m_dev, accel, gyro, mag)) {
-			m_read_fails++;
+		bool read_ok = m_dev->interface->read_sample(m_dev, accel, gyro, mag);
+		bool delivered = false;
+		uint32_t now_ts;
+
+		if (!read_ok) {
 			if (m_dev->interface->on_read_fail) {
 				m_dev->interface->on_read_fail(m_dev);
 			}
+			now_ts = timer_time_now();
+		} else {
+			// Detect a dead bus by a run of bit-identical samples and stop calling the
+			// callback until it changes again (mag is left out of the comparison).
+			if (memcmp(m_prev_sample, accel, sizeof(accel)) == 0 &&
+					memcmp(m_prev_sample + 3, gyro, sizeof(gyro)) == 0) {
+				if (frozen_streak < FROZEN_SAMPLES_LIMIT) {
+					frozen_streak++;
+				}
+			} else {
+				frozen_streak = 0;
+				memcpy(m_prev_sample, accel, sizeof(accel));
+				memcpy(m_prev_sample + 3, gyro, sizeof(gyro));
+			}
+			bool frozen = frozen_streak >= FROZEN_SAMPLES_LIMIT;
+
+			// An edge stamp can be older than the previous iteration's timeout-fallback stamp
+			// (edge fired right after the timeout expired), keep dt from wrapping to negative.
+			if (!first_sample && (int32_t)(ts - last_ts) <= 0) {
+				ts = timer_time_now();
+			}
+
+			if (m_cb && !frozen) {
+				float dt = first_sample ? 1.0f / m_dev->sample_rate_hz : timer_calc_diff(last_ts, ts);
+				m_cb(accel, gyro, mag, dt);
+			}
+			first_sample = false;
+			last_ts = ts;
+
+			now_ts = timer_time_now();
+			delivered = !frozen;
+			if (delivered) {
+				float work_s = timer_calc_diff(work_start, now_ts);
+				if (avg_work_s == 0.0f) {
+					avg_work_s = work_s;
+				} else {
+					avg_work_s += 0.02f * (work_s - avg_work_s);
+				}
+				if (work_s > max_work_s) {
+					max_work_s = work_s;
+				}
+			}
+		}
+
+		float new_rate = 0.0f;
+		bool rate_ready = update_rate_window(now_ts, delivered,
+				&win_start_ts, &win_delivered, &new_rate);
+
+		// In DRDY mode the next edge wakes the loop, we only sleep in timed mode
+		bool overrun = false;
+		systime_t remaining = 0;
+		if (!m_drdy_active) {
+			systime_t now = chVTGetSystemTimeX();
+			deadline += interval;
+			remaining = deadline - now;
+			if (remaining == 0 || remaining > interval) {
+				// Too late for this deadline, restart the schedule
+				overrun = true;
+				deadline = now + 1;
+				remaining = 1;
+			}
+		}
+
+		chSysLock();
+		if (!read_ok) {
+			m_stats.read_fails++;
+		} else {
+			m_stats.frozen_streak = frozen_streak;
+			m_stats.avg_work_s = avg_work_s;
+			m_stats.max_work_s = max_work_s;
+		}
+		if (rate_ready) {
+			m_stats.actual_rate_hz = new_rate;
+			m_stats.rate_valid = true;
+		}
+		if (overrun) {
+			m_stats.overruns++;
+		}
+		chSysUnlock();
+
+		if (!read_ok) {
 			// Always yield at least a tick so a lightweight on_read_fail can't busy-spin.
 			chThdSleep(1);
 			if (!m_drdy_active) {
 				deadline = chVTGetSystemTimeX();
 			}
-			continue;
-		}
-
-		// Detect a dead bus by a run of bit-identical samples and stop calling the
-		// callback until it changes again (mag is left out of the comparison).
-		if (memcmp(m_prev_sample, accel, sizeof(accel)) == 0 &&
-				memcmp(m_prev_sample + 3, gyro, sizeof(gyro)) == 0) {
-			if (m_frozen_streak < FROZEN_SAMPLES_LIMIT) {
-				m_frozen_streak++;
-			}
-		} else {
-			m_frozen_streak = 0;
-			memcpy(m_prev_sample, accel, sizeof(accel));
-			memcpy(m_prev_sample + 3, gyro, sizeof(gyro));
-		}
-		bool frozen = m_frozen_streak >= FROZEN_SAMPLES_LIMIT;
-
-		// An edge stamp can be older than the previous iteration's timeout-fallback stamp
-		// (edge fired right after the timeout expired), keep dt from wrapping to negative.
-		if (!first_sample && (int32_t)(ts - last_ts) <= 0) {
-			ts = timer_time_now();
-		}
-
-		if (m_cb && !frozen) {
-			float dt = first_sample ? 1.0f / m_dev->sample_rate_hz : timer_calc_diff(last_ts, ts);
-			m_cb(accel, gyro, mag, dt);
-		}
-		first_sample = false;
-		last_ts = ts;
-
-		// In DRDY mode the next edge wakes the loop, we only sleep in timed mode
-		if (!m_drdy_active) {
-			systime_t now = chVTGetSystemTimeX();
-			deadline += interval;
-			systime_t remaining = deadline - now;
-			if (remaining == 0 || remaining > interval) {
-				// Too late for this deadline, restart the schedule
-				deadline = now + 1;
-				remaining = 1;
-			}
+		} else if (!m_drdy_active) {
 			chThdSleep(remaining);
 		}
 	}
