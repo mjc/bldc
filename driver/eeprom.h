@@ -25,6 +25,8 @@
 #define __EEPROM_H
 
 /* Includes ------------------------------------------------------------------*/
+#include <stdbool.h>
+#include <stdint.h>
 #include "stm32f4xx_conf.h"
 #include "datatypes.h"
 
@@ -77,6 +79,11 @@
 /* Exported macro ------------------------------------------------------------*/
 /* Exported functions ------------------------------------------------------- */
 uint16_t EE_Init(void);
+/* EEPROM maintenance APIs are thread-only; never call them from an ISR. */
+uint32_t eeprom_dcache_suspend(void);
+void eeprom_dcache_resume(uint32_t acr);
+bool EE_HasPendingTransfer(void);
+uint16_t EE_PrepareWrite(uint32_t needed);
 uint16_t EE_ReadVariable(uint16_t VirtAddress, uint16_t* Data);
 uint16_t EE_WriteVariable(uint16_t VirtAddress, uint16_t Data);
 
