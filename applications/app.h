@@ -59,6 +59,10 @@ typedef enum {
 	UART_PORT_EXTRA_HEADER
 } UART_PORT;
 
+static inline bool app_imu_is_external(IMU_TYPE type) {
+	return type != IMU_TYPE_OFF && type != IMU_TYPE_INTERNAL;
+}
+
 void app_uartcomm_initialize(void);
 void app_uartcomm_start(UART_PORT port_number);
 void app_uartcomm_stop(UART_PORT port_number);
